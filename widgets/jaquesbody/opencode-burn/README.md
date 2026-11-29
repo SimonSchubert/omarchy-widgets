@@ -60,7 +60,7 @@ sets up the provider you pointed it at. There is no model switching.
 
 ## Requires
 
-`sqlite`, `curl`, `jq`, `openssh`, `coreutils`, `gawk`, `sed`, `gzip` and
+`sqlite`, `curl`, `jq`, `openssh`, `coreutils`, `gawk`, `sed` and
 `procps-ng`, an OpenCode install on this phone, and optionally a paid provider
 whose node answers the balance API.
 
