@@ -7,7 +7,7 @@ keeps the week in view, and the daily goal can be changed right on the tile.
 ![Preview of the 3x1 tile with live data](preview.png)
 
 This is version 2.2, based on the original `islate1/water` widget. Full source,
-documentation and release notes: <https://github.com/edevsiv/water_wiget_plus>.
+documentation and release notes: <https://github.com/edevsiv/water_widget_plus>.
 
 ## Features
 
@@ -43,7 +43,7 @@ The whole widget is one OWL file (owl 23) in this folder. Run the store checker 
 repository root:
 
 ```sh
-java -jar tools/owl.jar review . widgets/edevsiv/water-wiget-plus/widget.owl
+java -jar tools/owl.jar review . widgets/edevsiv/water-widget-plus/widget.owl
 ```
 
 Licensed under MIT; see the `meta` block in `widget.owl` and the licence in the source repository.
