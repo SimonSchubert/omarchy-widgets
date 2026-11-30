@@ -28,7 +28,7 @@ widget "pihole" {
   // prints one JSON line per poll; it reuses its session after a restart and closes it when stopped.
   // With --blocking on|off|SECONDS it resumes or pauses blocking instead, on the same session.
   let bridge = """
-import json, os, signal, ssl, sys, time, urllib.error, urllib.request
+import fcntl, json, os, signal, ssl, sys, time, urllib.error, urllib.request
 
 # Pi-hole v6 bridge: logs in with the password in ~/.config/pihole-face/password,
 # polls /api/padd and prints one JSON line per poll.
@@ -38,6 +38,37 @@ import json, os, signal, ssl, sys, time, urllib.error, urllib.request
 
 PWFILE = os.path.expanduser("~/.config/pihole-face/password")
 SIDFILE = os.path.expanduser("~/.config/pihole-face/session")  # reused after a restart, so no seat leaks
+LOGINS = os.path.expanduser("~/.config/pihole-face/logins")  # shared with DNS Invaders
+MAXLOGINS, WINDOW = 3, 1800  # Pi-hole frees an idle seat after 30 min, so this caps our seats at 3
+
+
+def login_wait(who):
+    # The hard cap on new API sessions: at most MAXLOGINS logins in WINDOW seconds for each caller,
+    # counted on disk before the login is sent, so no crash, kill or retry loop can get past it.
+    # Returns 0 (and counts the login) when one is allowed, else the seconds until one is.
+    try:
+        os.makedirs(os.path.dirname(LOGINS), exist_ok=True)
+        old = os.umask(0o077)
+        with open(LOGINS + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                with open(LOGINS) as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                d = {}
+            now = time.time()
+            mine = [t for t in d.get(who) or [] if now - WINDOW < t < now + 60]
+            if len(mine) >= MAXLOGINS:
+                os.umask(old)
+                return int(mine[0] + WINDOW - now) + 1
+            d[who] = mine + [now]
+            with open(LOGINS + ".tmp", "w") as f:
+                json.dump(d, f)
+            os.replace(LOGINS + ".tmp", LOGINS)
+        os.umask(old)
+        return 0
+    except OSError:
+        return 60  # can't count: don't log in
 
 
 def emit(o):
@@ -132,8 +163,8 @@ def why(e):
     return "can't reach " + host + ":" + str(port)
 
 
-def login():
-    # returns an error message, or None once sess["sid"] is set
+def login(who="pihole", keep=True):
+    # returns an error message, or None once sess["sid"] is set; keep=False doesn't save it for others
     sess["mtime"] = pw_mtime()
     try:
         with open(PWFILE) as f:
@@ -143,6 +174,9 @@ def login():
     if not pw:
         return "no password set"
     sess["sid"] = None
+    wait = login_wait(who)
+    if wait:
+        return "too many logins, next try in %d min (this keeps the Pi-hole's API seats free)" % (wait // 60 + 1)
     try:
         sid = get(req("POST", "auth", {"password": pw}), "session", "sid")
     except Exception as e:
@@ -150,7 +184,8 @@ def login():
     if not sid:
         return "authentication rejected (check password)"
     sess["sid"] = sid
-    save_sid()
+    if keep:
+        save_sid()
     return None
 
 
@@ -162,15 +197,22 @@ if action:
         body = {"blocking": True, "timer": None}
     else:
         body = {"blocking": False, "timer": int(action) if action.isdigit() else None}
+    fresh = False  # a session of its own, given back when done (the widget's stays the widget's)
     for attempt in range(2):
         if not sess["sid"]:
-            err = login()
+            err = login("pihole-button", keep=False)
             if err:
                 print("error: " + err)
                 sys.exit(1)
+            fresh = True
         try:
             req("POST", "dns/blocking", body)
             print("ok " + ("resumed" if action == "on" else "paused"))
+            if fresh:
+                try:
+                    req("DELETE", "auth", timeout=3)
+                except Exception:
+                    pass
             sys.exit(0)
         except urllib.error.HTTPError as e:
             if e.code == 401 and attempt == 0:
@@ -184,12 +226,15 @@ if action:
 
 
 def close_session():
-    # give the seat back, as the plasmoid does
+    # give the seat back, as the plasmoid does; if that fails, keep the session for the next start
     if sess["sid"]:
         try:
             req("DELETE", "auth", timeout=3)
+        except urllib.error.HTTPError as e:
+            if e.code != 401:  # 401: it had expired already
+                return
         except Exception:
-            pass
+            return
         sess["sid"] = None
     save_sid()
 
@@ -202,6 +247,11 @@ def bye(*_):
 signal.signal(signal.SIGTERM, bye)
 signal.signal(signal.SIGINT, bye)
 signal.signal(signal.SIGHUP, bye)
+
+# one live bridge at a time: a new one waits for the old one to give its seat back
+_lock = open(SIDFILE + ".lock", "a")
+fcntl.flock(_lock, fcntl.LOCK_EX)
+load_sid()
 
 
 def version(d, part):
