@@ -4,7 +4,7 @@ face "Central de Gerenciamento de IA" {
   meta {
     owl: 27
     description: "Privacy-first OpenCode dashboard with opt-in session, usage, and system telemetry"
-    version: "2.4.3"
+    version: "2.4.4"
     license: "MIT"
     category: "productivity"
   }
@@ -16,6 +16,7 @@ face "Central de Gerenciamento de IA" {
   state consentOpenCode = false persist
   state consentSystem = false persist
   state consentAndroidBattery = false persist
+  state consentNetwork = false persist
   state consentExchange = false persist
   state consentOpenAI = false persist
   state consentAnthropic = false persist
@@ -38,6 +39,7 @@ face "Central de Gerenciamento de IA" {
   source swapInfo = cmd(dashboardEnabled && consentSystem ? "awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{print 0,0,t*1024,(t-f)*1024}' /proc/meminfo" : "printf ''") every 2s optional
   source gpuInfo = cmd(dashboardEnabled && consentSystem ? "for f in /sys/class/kgsl/kgsl-3d0/gpubusy /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage /sys/class/devfreq/*gpu*/load; do [ -r \"$f\" ] || continue; v=$(cat \"$f\" 2>/dev/null); case \"$f\" in */gpubusy) printf 'ticks %s\\n' \"$v\";; *) printf 'percent %s\\n' \"$v\";; esac; exit; done" : "printf ''") every 2s optional
   source androidBatteryData = cmd(dashboardEnabled && consentAndroidBattery ? "omalauncher battery" : "printf '{}'" ) every 30s json optional
+  source networkTraffic = android.network every 2s
   state refreshSeconds = 10 persist
   state energySaver = true persist
   state hibernating = false
@@ -46,6 +48,11 @@ face "Central de Gerenciamento de IA" {
   state memoryHistory = []
   state netDownHistory = []
   state netUpHistory = []
+  state networkBaselineRx = null
+  state networkBaselineTx = null
+  state networkBaselineUptime = null
+  state networkDownRate = null
+  state networkUpRate = null
   state swapHistory = []
   state hardwareHistory = []
   state currency = "USD" persist
@@ -58,14 +65,47 @@ face "Central de Gerenciamento de IA" {
 
   on consentSystem {
     if !value {
-      cpuHistory = []; gpuHistory = []; memoryHistory = []; netDownHistory = []
-      netUpHistory = []; swapHistory = []; hardwareHistory = []
+      cpuHistory = []; gpuHistory = []; memoryHistory = []; swapHistory = []; hardwareHistory = []
+    }
+  }
+  on consentNetwork {
+    if value {
+      networkBaselineRx = num(networkTraffic.rx ?? null)
+      networkBaselineTx = num(networkTraffic.tx ?? null)
+      networkBaselineUptime = num(networkTraffic.uptime ?? null)
+      networkDownRate = null; networkUpRate = null
+    } else {
+      netDownHistory = []; netUpHistory = []
+      networkBaselineRx = null; networkBaselineTx = null; networkBaselineUptime = null
+      networkDownRate = null; networkUpRate = null
     }
   }
   on dashboardEnabled {
     if !value {
       cpuHistory = []; gpuHistory = []; memoryHistory = []; netDownHistory = []
       netUpHistory = []; swapHistory = []; hardwareHistory = []
+      networkBaselineRx = null; networkBaselineTx = null; networkBaselineUptime = null
+      networkDownRate = null; networkUpRate = null
+    } else if consentNetwork {
+      networkBaselineRx = num(networkTraffic.rx ?? null)
+      networkBaselineTx = num(networkTraffic.tx ?? null)
+      networkBaselineUptime = num(networkTraffic.uptime ?? null)
+      networkDownRate = null; networkUpRate = null
+    }
+  }
+  on networkTraffic {
+    if consentNetwork && dashboardEnabled {
+      let rxNow = num(value.rx ?? null)
+      let txNow = num(value.tx ?? null)
+      let uptimeNow = num(value.uptime ?? null)
+      let elapsed = uptimeNow != null && networkBaselineUptime != null ? uptimeNow - networkBaselineUptime : 0
+      networkDownRate = rxNow != null && networkBaselineRx != null && elapsed > 0 && rxNow >= networkBaselineRx ? (rxNow - networkBaselineRx) / elapsed : null
+      networkUpRate = txNow != null && networkBaselineTx != null && elapsed > 0 && txNow >= networkBaselineTx ? (txNow - networkBaselineTx) / elapsed : null
+      if networkDownRate != null { netDownHistory = (netDownHistory + [networkDownRate]).take(60) }
+      if networkUpRate != null { netUpHistory = (netUpHistory + [networkUpRate]).take(60) }
+      if rxNow != null { networkBaselineRx = rxNow }
+      if txNow != null { networkBaselineTx = txNow }
+      if uptimeNow != null { networkBaselineUptime = uptimeNow }
     }
   }
 
@@ -324,7 +364,7 @@ face "Central de Gerenciamento de IA" {
   let isEnglish = uiLanguage == "en"
   let safeDev = {}
   let safeBat = consentAndroidBattery && dashboardEnabled ? (androidBatteryData ?? {}) : {}
-  let safeNet = null
+  let netActive = consentNetwork && dashboardEnabled
   let processRows = consentSystem ? lines(processes ?? "").map(l => {pid: num(words(l)[0]), cpu: num(words(l)[1]), mem: num(words(l)[2]), rss: num(words(l)[3]) * 1024, name: words(l)[4]}).filter(p => p.pid != null) : []
   let memoryProcessRows = consentSystem ? lines(memoryProcesses ?? "").map(l => {pid: num(words(l)[0]), cpu: num(words(l)[1]), mem: num(words(l)[2]), rss: num(words(l)[3]) * 1024, name: words(l)[4]}).filter(p => p.pid != null) : []
   let diskValues = consentSystem ? words(diskInfo ?? "") : []
@@ -356,11 +396,10 @@ face "Central de Gerenciamento de IA" {
   let memoryPercent = consentSystem && safeSys.memory != null ? safeSys.memory.used / max(safeSys.memory.total, 1) * 100 : null
   let visibleMemoryHistory = consentSystem && dashboardEnabled ? memoryHistory : []
   let storagePercent = consentSystem && safeSys.storage != null ? safeSys.storage.used / max(safeSys.storage.total, 1) * 100 : null
-  let netDeltaTime = 0
-  let netDown = null
-  let netUp = null
-  let visibleNetDownHistory = consentSystem && dashboardEnabled ? netDownHistory : []
-  let visibleNetUpHistory = consentSystem && dashboardEnabled ? netUpHistory : []
+  let netDown = netActive ? networkDownRate : null
+  let netUp = netActive ? networkUpRate : null
+  let visibleNetDownHistory = netActive ? netDownHistory : []
+  let visibleNetUpHistory = netActive ? netUpHistory : []
   let swapData = consentSystem ? words(swapInfo ?? "") : []
   let swapTotal = num(swapData[2])
   let swapUsed = num(swapData[3])
@@ -373,8 +412,6 @@ face "Central de Gerenciamento de IA" {
       if cpuUsage != null { cpuHistory = (cpuHistory + [cpuUsage]).take(60) }
       if gpuPercent != null { gpuHistory = (gpuHistory + [gpuPercent]).take(60) }
       if memoryPercent != null { memoryHistory = (memoryHistory + [memoryPercent]).take(60) }
-      if netDown != null { netDownHistory = (netDownHistory + [netDown]).take(60) }
-      if netUp != null { netUpHistory = (netUpHistory + [netUp]).take(60) }
       if swapTotal > 0 { swapHistory = (swapHistory + [swapPercent]).take(60) }
       if hardwareEffort != null { hardwareHistory = (hardwareHistory + [hardwareEffort]).take(60) }
     }
@@ -947,7 +984,7 @@ face "Central de Gerenciamento de IA" {
         }
         Row { fill: width; gap: 8
           SystemMetric { id: "battery"; title: isEnglish ? "BATTERY" : "BATERIA"; value: safeBat.level == null ? "—" : "${safeBat.level}%"; subtitle: !consentAndroidBattery ? (isEnglish ? "Android battery collection is off" : "Coleta da bateria Android desligada") : safeBat.status ?? (isEnglish ? "Check Omalauncher access in Android settings" : "Verifique o acesso do Omalauncher nas configurações Android"); percent: safeBat.level; tint: safeBat.level != null && safeBat.level < 20 ? red : green; samples: null }
-          SystemMetric { id: "network"; title: isEnglish ? "NETWORK" : "REDE"; value: isEnglish ? "Not collected" : "Não coletada"; subtitle: isEnglish ? "No consent-gated Android network source is available" : "Não há fonte Android de rede condicionada ao consentimento"; percent: null; tint: muted; samples: null }
+          SystemMetric { id: "network"; title: isEnglish ? "NETWORK" : "REDE"; value: !consentNetwork ? (isEnglish ? "OFF" : "DESLIGADA") : netDown == null ? (isEnglish ? "Waiting…" : "Aguardando…") : "↓ ${fmtBytes(netDown)}/s"; subtitle: !dashboardEnabled ? (isEnglish ? "Dashboard paused" : "Dashboard pausado") : !consentNetwork ? (isEnglish ? "Read disclosure and allow in Settings" : "Leia a explicação e autorize em Configurações") : netUp == null ? (isEnglish ? "Waiting for a valid interval" : "Aguardando intervalo válido") : "↑ ${fmtBytes(netUp)}/s · device-wide"; percent: null; tint: netActive && netDown != null ? accent : muted; samples: netActive ? visibleNetDownHistory : null; samplesMax: max(visibleNetDownHistory + [1]) }
         }
         if systemDetail != "" {
           Column { fill: width; gap: 7; padding: 11; background: alpha(accent, 0.12); border: borderWidth; borderColor: edgeColor; radius: 14 * corners
@@ -990,7 +1027,15 @@ face "Central de Gerenciamento de IA" {
                 }
               }
             }
-            if systemDetail == "network" { Text { text: isEnglish ? "Network traffic counters are not collected. This launcher exposes no read-only CLI counter that can be gated by consent; its native Android source cannot be paused by OWL." : "Os contadores de tráfego de rede não são coletados. Este launcher não expõe um contador CLI somente leitura condicionado a consentimento; a fonte Android nativa não pode ser pausada pelo OWL."; style: small; color: foreground; maxLines: 4 } }
+            if systemDetail == "network" {
+              if !consentNetwork { Text { text: isEnglish ? "Network metrics are hidden. Read the disclosure and authorize their use in Settings. Important: OWL still samples the raw device-wide byte counters while this face is visible, even before acceptance; the control gates only rate calculation, history and display." : "As métricas de rede estão ocultas. Leia a explicação e autorize o uso em Configurações. Importante: o OWL ainda amostra os contadores brutos de bytes do dispositivo enquanto esta face está visível, mesmo antes do aceite; o controle bloqueia cálculo de velocidade, histórico e exibição."; style: small; color: foreground; maxLines: 6 }
+              } else if !dashboardEnabled { Text { text: isEnglish ? "Dashboard paused. The native counter is still sampled while the face is visible; derived values and history are cleared." : "Dashboard pausado. O contador nativo continua sendo amostrado enquanto a face está visível; valores derivados e histórico foram apagados."; style: small; color: foreground; maxLines: 4 }
+              } else {
+                Text { text: netDown == null || netUp == null ? (isEnglish ? "Waiting for the first valid counter interval…" : "Aguardando o primeiro intervalo válido dos contadores…") : "↓ ${fmtBytes(netDown)}/s · ↑ ${fmtBytes(netUp)}/s"; style: label; color: accent }
+                Text { text: isEnglish ? "Source fields: device-wide rx/tx and mobileRx/mobileTx byte counters plus uptime. The dashboard derives rates from deltas after authorization and keeps at most 60 recent samples in memory. No traffic contents, URLs, SSIDs, per-app breakdown, location, or contacts; nothing is sent or persisted. Counters may be unavailable on some phones and reset at reboot." : "Campos da fonte: contadores de bytes rx/tx do dispositivo e mobileRx/mobileTx, além do uptime. O dashboard calcula velocidades pelas diferenças após autorização e mantém no máximo 60 amostras recentes em memória. Sem conteúdo do tráfego, URLs, SSIDs, divisão por aplicativo, localização ou contatos; nada é enviado nem persistido. Alguns aparelhos não fornecem contadores; eles reiniciam após reboot."; style: small; color: muted; maxLines: 6 }
+                Row { fill: width; gap: 8; Sparkline { values: visibleNetDownHistory; min: 0; color: green; area: true; weight: 1; height: 42 }; Sparkline { values: visibleNetUpHistory; min: 0; color: blue; area: true; weight: 1; height: 42 } }
+              }
+            }
             if systemDetail == "battery" { Text { text: !consentAndroidBattery ? (isEnglish ? "Battery collection is off. Review the disclosure and accept it in Settings first." : "A coleta da bateria está desligada. Leia a explicação e aceite em Configurações primeiro.") : safeBat.level == null ? (isEnglish ? "No battery data. Allow Omalauncher battery access in Android app settings." : "Sem dados da bateria. Libere acesso à bateria para o Omalauncher nas configurações Android do aplicativo.") : "${isEnglish ? 'Level' : 'Carga'}: ${safeBat.level}% · ${safeBat.status ?? '—'}"; style: small; color: foreground }; if consentAndroidBattery && safeBat.level != null { Text { text: "${isEnglish ? 'Temperature' : 'Temperatura'}: ${safeBat.temp == null ? '—' : fixed(safeBat.temp, 1) + '°C'} · ${isEnglish ? 'Health' : 'Saúde'}: ${safeBat.health ?? '—'} · ${isEnglish ? 'technology' : 'tecnologia'}: ${safeBat.technology ?? '—'} · ${isEnglish ? 'voltage' : 'tensão'}: ${safeBat.voltage == null ? '—' : safeBat.voltage + ' V'}"; style: small; color: muted } } }
             if systemDetail == "processes" { Text { text: isEnglish ? "Top CPU consumers" : "Maiores consumidores de CPU"; style: label; color: accent }; for p, i in processRows.take(8) key p.pid { Text { text: "${p.name} · ${fixed(p.cpu, 1)}% CPU · ${fmtBytes(p.rss)} RAM"; style: small; color: foreground } }; Text { text: isEnglish ? "Top memory consumers" : "Maiores consumidores de memória"; style: label; color: accent }; for p, i in memoryProcessRows.take(8) key p.pid { Text { text: "${p.name} · ${fmtBytes(p.rss)} · ${fixed(p.mem, 1)}%"; style: small; color: foreground } } }
           }
@@ -1016,7 +1061,7 @@ face "Central de Gerenciamento de IA" {
     } else {
       Column { fill: true; align: center; justify: center; gap: 10; padding: 16
         Text { text: isEnglish ? "Dashboard is off" : "Dashboard desligado"; style: title; color: muted; align: center }
-        Text { text: isEnglish ? "Local and external data collection is paused. Your consent settings are preserved." : "A coleta de dados locais e externos está pausada. Suas permissões continuam salvas."; style: small; color: muted; align: center; maxLines: 3 }
+        Text { text: isEnglish ? "Gateable local and external collection is paused, and derived values are hidden. Native Android network counters are still sampled while this face is visible; your consent settings are preserved." : "A coleta condicionável local e externa está pausada, e valores derivados ficam ocultos. Contadores nativos de rede Android ainda são amostrados enquanto esta face está visível; suas permissões continuam salvas."; style: small; color: muted; align: center; maxLines: 4 }
         Button { text: isEnglish ? "Turn dashboard on" : "Ligar dashboard"; color: green; onTap: { dashboardEnabled = true; hibernating = false } }
       }
     }
@@ -1038,19 +1083,24 @@ face "Central de Gerenciamento de IA" {
         }
         Column { fill: width; gap: 8; padding: 12; background: alpha(yellow, 0.10); border: 1; borderColor: alpha(yellow, 0.45); radius: 14 * corners
           Text { text: isEnglish ? "PRIVACY · LOCAL DATA PERMISSIONS" : "PRIVACIDADE · PERMISSÕES DE DADOS LOCAIS"; style: label; color: yellow }
-          Text { text: isEnglish ? "All permissions start off. Turning one on allows only the source described below. Turning it off stops future reads/requests and hides its values. Nothing is sent to the widget author." : "Todas as permissões começam desligadas. Ativar uma permite somente a fonte descrita. Desativá-la interrompe novas leituras/consultas e oculta seus valores. Nada é enviado ao autor do widget."; style: small; color: muted; maxLines: 5 }
+          Text { text: isEnglish ? "All permissions start off. Turning one on allows only the source described below; turning it off stops future command/HTTP reads and hides derived values. Exception: Android network counters are sampled natively while this face is visible regardless of consent; see the network disclosure. Nothing is sent to the widget author." : "Todas as permissões começam desligadas. Ativar uma permite somente a fonte descrita; desativá-la interrompe novas leituras por comando/HTTP e oculta valores derivados. Exceção: contadores Android de rede são amostrados nativamente enquanto esta face está visível, independentemente do consentimento; veja a explicação de rede. Nada é enviado ao autor do widget."; style: small; color: muted; maxLines: 6 }
           Row { fill: width; align: center; gap: 8
             Column { weight: 1; gap: 2; Text { text: isEnglish ? "OpenCode sessions and usage" : "Sessões e uso do OpenCode"; style: label; color: foreground }; Text { text: isEnglish ? "Local API, local bridge snapshot, and up to 30 days of SQLite session/model/token/cost aggregates and tool metadata. No prompts or tool input." : "API local, snapshot local da ponte e até 30 dias de agregados de sessão/modelo/tokens/custo do SQLite e metadados de ferramentas. Sem prompts nem entrada de ferramentas."; style: small; color: muted; maxLines: 4 } }
             Button { text: consentOpenCode ? (isEnglish ? "Allowed · turn off" : "Permitido · desligar") : (isEnglish ? "Allow" : "Autorizar"); color: consentOpenCode ? green : yellow; onTap: consentOpenCode = !consentOpenCode }
           }
           Row { fill: width; align: center; gap: 8
-            Column { weight: 1; gap: 2; Text { text: isEnglish ? "Linux system telemetry" : "Telemetria do sistema Linux"; style: label; color: foreground }; Text { text: isEnglish ? "CPU/RAM/swap/storage/GPU and top process names/resource usage. Android device APIs and the installed-agent catalog are not accessed." : "CPU/RAM/swap/armazenamento/GPU e nomes/uso de recursos dos principais processos. APIs Android e catálogo de agentes não são acessados."; style: small; color: muted; maxLines: 4 } }
+            Column { weight: 1; gap: 2; Text { text: isEnglish ? "Linux system telemetry" : "Telemetria do sistema Linux"; style: label; color: foreground }; Text { text: isEnglish ? "CPU/RAM/swap/storage and top process names/resource usage. Android battery and network are separate controls; other Android sources and installed-agent catalog are not collected." : "CPU/RAM/swap/armazenamento e nomes/uso dos principais processos. Bateria e rede Android têm controles separados; outras fontes Android e catálogo de agentes não são coletados."; style: small; color: muted; maxLines: 4 } }
             Button { text: consentSystem ? (isEnglish ? "Allowed · turn off" : "Permitido · desligar") : (isEnglish ? "Allow" : "Autorizar"); color: consentSystem ? green : yellow; onTap: consentSystem = !consentSystem }
           }
           Column { fill: width; gap: 6; padding: 9; background: alpha(surface, 0.45); radius: 10 * corners
             Text { text: isEnglish ? "ANDROID SOURCE · BATTERY" : "FONTE ANDROID · BATERIA"; style: label; color: foreground }
-            Text { text: isEnglish ? "Before you accept: this reads battery percentage, charging/status, temperature, voltage, health, plugged-in type, chemistry and cycle count from Omalauncher. It does not read location, contacts, messages, notifications, apps or network traffic. Data stays on this device, is shown only in this dashboard, is not persisted and is not sent to the widget author. Collection runs only while the dashboard is on and this consent is enabled. Allow Omalauncher battery access in Android app settings; without that access the card remains blank. Turn this option off here to stop collection." : "Antes de aceitar: serão lidos do Omalauncher o percentual da bateria, carregamento/estado, temperatura, tensão, saúde, tipo de conexão, tecnologia e ciclos. Não serão lidos localização, contatos, mensagens, notificações, aplicativos ou tráfego de rede. Os dados ficam neste dispositivo, aparecem somente neste dashboard, não são persistidos nem enviados ao autor do widget. A coleta ocorre apenas com o dashboard ligado e este consentimento ativo. Libere o acesso à bateria para o Omalauncher nas configurações Android do aplicativo; sem esse acesso o cartão ficará vazio. Desative esta opção aqui para interromper a coleta."; style: small; color: muted; maxLines: 9 }
+            Text { text: isEnglish ? "Before you accept: this reads battery percentage, charging/status, temperature, voltage, health, plugged-in type, chemistry and cycle count from Omalauncher. This battery source does not read location, contacts, messages, notifications, apps or network traffic; the separate network control below discloses counters sampled while the face is visible. Battery data stays on this device, is shown only in this dashboard, is not persisted and is not sent to the widget author. Collection runs only while the dashboard is on and this consent is enabled. Allow Omalauncher battery access in Android app settings; without that access the card remains blank. Turn this option off here to stop collection." : "Antes de aceitar: serão lidos do Omalauncher o percentual da bateria, carregamento/estado, temperatura, tensão, saúde, tipo de conexão, tecnologia e ciclos. Esta fonte de bateria não lê localização, contatos, mensagens, notificações, aplicativos ou tráfego de rede; o controle separado de rede abaixo explica os contadores amostrados enquanto a face está visível. Os dados da bateria ficam neste dispositivo, aparecem somente neste dashboard, não são persistidos nem enviados ao autor do widget. A coleta ocorre apenas com o dashboard ligado e este consentimento ativo. Libere o acesso à bateria para o Omalauncher nas configurações Android do aplicativo; sem esse acesso o cartão ficará vazio. Desative esta opção aqui para interromper a coleta."; style: small; color: muted; maxLines: 10 }
             Button { text: consentAndroidBattery ? (isEnglish ? "Android battery allowed · turn off" : "Bateria Android autorizada · desligar") : (isEnglish ? "I understand · allow Android battery collection" : "Entendi · autorizar coleta da bateria Android"); color: consentAndroidBattery ? green : yellow; onTap: consentAndroidBattery = !consentAndroidBattery }
+          }
+          Column { fill: width; gap: 6; padding: 9; background: alpha(surface, 0.45); radius: 10 * corners
+            Text { text: isEnglish ? "ANDROID SOURCE · NETWORK TRAFFIC" : "FONTE ANDROID · TRÁFEGO DE REDE"; style: label; color: foreground }
+            Text { text: isEnglish ? "Before you accept: the read-only Android source samples rx/tx (device-wide bytes received/sent since boot), mobileRx/mobileTx (mobile-data bytes) and uptime every 2 seconds while this face is visible. These counters can reveal the timing and volume of network use, so treat them as sensitive metadata. No contents, URLs, SSIDs, per-app split, location, contacts or messages are available; no Android permission is required and nothing is sent or persisted. IMPORTANT LIMIT: OWL cannot pause this native source by widget state. The raw counters are sampled while the face is visible even before acceptance and while the dashboard is paused. This button only authorizes deriving rates, keeping up to 60 in-memory samples, and displaying them. Revoking clears derived rates/history but cannot stop native sampling or erase the latest raw source value from launcher memory; close/remove the face to stop sampling." : "Antes de aceitar: a fonte Android somente leitura amostra rx/tx (bytes recebidos/enviados por todo o dispositivo desde o boot), mobileRx/mobileTx (bytes de dados móveis) e uptime a cada 2 segundos enquanto esta face estiver visível. Esses contadores podem revelar horário e volume de uso da rede; trate-os como metadados sensíveis. Não há conteúdo, URLs, SSIDs, divisão por aplicativo, localização, contatos ou mensagens; nenhuma permissão Android é necessária, e nada é enviado ou persistido. LIMITE IMPORTANTE: o OWL não consegue pausar essa fonte nativa pelo estado do widget. Os contadores brutos são amostrados enquanto a face está visível mesmo antes do aceite e com o dashboard pausado. Este botão autoriza somente calcular velocidades, manter até 60 amostras em memória e exibi-las. Revogar apaga velocidades/histórico derivados, mas não interrompe a amostragem nativa nem apaga o último valor bruto da memória do launcher; feche/remova a face para parar a amostragem."; style: small; color: muted }
+            Button { text: consentNetwork ? (isEnglish ? "Network metrics allowed · turn off" : "Métricas de rede autorizadas · desligar") : (isEnglish ? "I understand · allow network metrics" : "Entendi · autorizar métricas de rede"); color: consentNetwork ? green : yellow; onTap: consentNetwork = !consentNetwork }
           }
           Row { fill: width; align: center; gap: 8
             Column { weight: 1; gap: 2; Text { text: isEnglish ? "Public currency-rate lookup" : "Consulta pública de câmbio"; style: label; color: foreground }; Text { text: isEnglish ? "Optional fixed USD/BRL/EUR request to Frankfurter; the request reveals network metadata such as IP to that service, but includes no dashboard data." : "Consulta opcional e fixa USD/BRL/EUR à Frankfurter; a requisição revela metadados de rede como IP ao serviço, mas não inclui dados do dashboard."; style: small; color: muted; maxLines: 4 } }
