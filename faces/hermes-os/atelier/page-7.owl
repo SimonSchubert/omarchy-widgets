@@ -72,6 +72,7 @@ face "atelier switches" {
 #                                                  and lists the ones that speak, with how quick each is here
 #   ai again                                       say the last answer again
 #   ai hush                                        stop talking
+#   ai words <text>                                prints the text as it would be spoken, a line for each piece
 #   ai reset                                       forget the conversation
 #   ai model [haiku|sonnet|opus]                   show or pick the model
 #   ai units [us|metric|auto]                      °F, miles and 7:00 PM, or °C, kilometres and 19:00, wherever
@@ -200,7 +201,7 @@ neural() { # neural <a voice's entry> <text> <wav>: have the offline engine say 
   model="$V/$(jq -r '.model // ""' <<<"$1")"
   while IFS= read -r a; do args+=("${a//MODEL/$model}"); done < <(jq -r '.args // [] | .[]' <<<"$1")
   [ -x "$V/engine/bin/sherpa-onnx-offline-tts" ] || { echo "no engine in $V/engine" >&2; return 1; }
-  "$V/engine/bin/sherpa-onnx-offline-tts" "${args[@]}" --output-filename="$3" "$2"
+  "$V/engine/bin/sherpa-onnx-offline-tts" "${args[@]}" --output-filename="$3" "$2" </dev/null
 }
 pitch() { # pitch <wav>: how high the voice is, in Hz, roughly (0 when it can't tell); women's voices are mostly above 165
   python3 -I - "$1" 2>/dev/null <<'PY' || echo 0
@@ -293,14 +294,16 @@ VOICES
     + [{"id":"slt","label":"Classic","note":"The first voice, quick","engine":"rhvoice","kind":"w"},{"id":"clb","label":"Classic, lower","note":"The same, a little deeper","engine":"rhvoice","kind":"w"}]' <<<"$list")"
   put "$V/voices.json" "$list"
   echo "voices.json now lists $(jq 'length' <<<"$list") voices: tap the speaker on the AI page to choose one."
-  # a chosen voice that can't keep up gives way to a quick one of its kind
+  # a chosen voice that makes speech slower than it is spoken gives way to one of its kind that keeps up
   cur="$(jq -r '.name // "slt"' "$D/voice.json" 2>/dev/null)"
   curspeed="$(jq -r --arg id "$cur" 'map(select(.id == $id))[0].speed // 9' <<<"$list")"
   if jq -en --argjson s "$curspeed" '$s < 1' >/dev/null; then
-    pick="$(jq -r --arg id "$cur" '(map(select(.id == $id))[0].kind // "") as $k | (map(select((.speed // 0) >= 2 and .engine != "rhvoice" and .kind == $k))[0] // map(select((.speed // 0) >= 2 and .engine != "rhvoice"))[0] // {}) | .id // ""' <<<"$list")"
+    pick="$(jq -r --arg id "$cur" '(map(select(.id == $id))[0].kind // "") as $k | map(select((.speed // 0) >= 1.2 and .engine != "rhvoice")) | (map(select(.kind == $k))[0] // .[0] // {}) | .id // ""' <<<"$list")"
     if [ -n "$pick" ]; then
       vset name "$(jq -n --arg id "$pick" '$id')"
       echo "$(jq -r --arg id "$cur" 'map(select(.id == $id))[0].label' <<<"$list") makes only $curspeed s of speech a second here, too slow to keep up, so the voice is now $(jq -r --arg id "$pick" 'map(select(.id == $id))[0].label' <<<"$list")."
+    else
+      echo "$(jq -r --arg id "$cur" 'map(select(.id == $id))[0].label' <<<"$list") makes only $curspeed s of speech a second here, so it pauses between sentences. No natural voice keeps up on this phone: Classic is the quick one."
     fi
   fi
 }
@@ -510,22 +513,26 @@ t = re.sub(r"\s+([.,;:!?])", r"\1", re.sub(r"\s+", " ", t)).strip()
 t = re.sub(r"([.,;:!?])(?:\s*[.,;:])+", r"\1", t)
 t = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m[1] + m[2].upper(), t)        # a sentence that began with a number
 
-# pieces to say one after another: the first short, so the voice starts soon; the rest a sentence or two each
-sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z'(])", t) if s.strip()]
-pieces = []
-for s in sents:
-    while len(s) > 220:      # a long sentence breaks at a comma near the middle
-        cut = max((i for i in (m.end() for m in re.finditer(r"[,;:]\s", s)) if 60 <= i <= 200), default=0) or s.rfind(" ", 0, 180) + 1 or 180
-        pieces.append(("s", s[:cut].strip()))
-        s = s[cut:].strip()
-    pieces.append(("s", s))
+# pieces to say one after another, each made while the one before is being said: the first short, so the
+# voice starts soon, the second not much longer, and the rest a sentence or two each
+MOST = [90, 130, 220]  # the longest a sentence may be in the first piece, the second, and the others
+FILL = [0, 80, 160]    # and how long a piece may grow by taking what comes next too
 out = []
-for _, s in pieces:
-    if len(out) >= 2 and len(out[-1]) + len(s) < 150:
-        out[-1] += " " + s
-    else:
-        out.append(s)
-print("\n".join(out))
+for s in re.split(r"(?<=[.!?])\s+(?=[A-Z'(])", t):
+    s = s.strip()
+    while s:
+        most = MOST[min(len(out), 2)]
+        part, s = s, ""
+        if len(part) > most:   # too long: it breaks at a comma, the last that fits or else the next one, or else between words
+            stops = [m.end() for m in re.finditer(r"[,;:]\s", part) if m.end() >= 25]
+            at = max((p for p in stops if p <= most), default=0) or min((p for p in stops if p <= most * 1.5), default=0) or part.rfind(" ", 0, most) + 1 or most
+            part, s = part[:at].strip(), part[at:].strip()
+        if out and len(out[-1]) + len(part) < FILL[min(len(out) - 1, 2)]:
+            out[-1] += " " + part
+        else:
+            out.append(part)
+if out:
+    print("\n".join(out))
 PY
 }
 
@@ -548,19 +555,24 @@ speak() { # speak <text>: read it aloud on the phone, in place of anything being
 
 say_work() { # _speak <text>: say it piece by piece, the next piece being made while one plays, so the voice
   # starts as soon as its first few words are ready, however long the answer is
-  local name pieces=() n i p left=0 wav job rate secs
+  local name pieces=() n i p left=0 wav job rate secs slow
   name="$(jq -r '.name // "slt"' "$D/voice.json" 2>/dev/null)"; [ -n "$name" ] || name=slt
   mapfile -t pieces < <(speakable "$1")
   n=${#pieces[@]}; [ "$n" -gt 0 ] || return 0
   hush
   echo "$$" > "$D/.speaking"
   for p in "${pieces[@]}"; do left=$((left + ${#p})); done
-  # speaking from now on, as the pages see it: a tap there stops it rather than asking for it once more
-  vset until "$(( $(date +%s) + left / 13 + 4 ))"
+  # speaking from now on, as the pages see it, so that a tap there stops it rather than asking for it once
+  # more. "until" is the latest it can end, by how slowly this voice makes speech (voices.json's speed, a
+  # neural voice not yet timed counting as slow); the end itself sets it back to 0
+  slow="$(voices_json | jq -r --arg id "$name" '(map(select(.id == $id))[0] // {engine: "rhvoice"}) | if .engine == "rhvoice" then 1 else ([(.speed // 0.5), 0.2] | max) as $s | if $s < 1 then 1 / $s else 1 end end' 2>/dev/null)"
+  rest() { awk -v n="$1" -v k="${slow:-1}" 'BEGIN { printf "%d", (n > 0 ? n / 13 * k * 1.3 + 5 : 0) }'; }   # seconds, for that many letters
+  vset until "$(( $(date +%s) + $(rest "$left") ))"
   piece "$name" "${pieces[0]}" "$D/.speech.$$.0.wav" & job=$!
   for ((i = 0; i < n; i++)); do
     wait "$job" 2>/dev/null
-    mine || return 0
+    # another speaker took over without stopping this one (the two began at once): leave, with all it started
+    mine || { rm -f "$D"/.speech.$$.*.wav; kill -TERM -- "-$$" 2>/dev/null; return 0; }
     if [ $((i + 1)) -lt "$n" ]; then piece "$name" "${pieces[i + 1]}" "$D/.speech.$$.$((i + 1)).wav" & job=$!; fi
     wav="$D/.speech.$$.$i.wav"
     left=$((left - ${#pieces[i]}))
@@ -568,7 +580,7 @@ say_work() { # _speak <text>: say it piece by piece, the next piece being made w
     rate="$(od -An -tu4 -j28 -N4 "$wav" 2>/dev/null | tr -d ' ')"   # the wav's bytes a second
     [ "${rate:-0}" -gt 0 ] 2>/dev/null || rate=48000
     secs=$(( ($(stat -c %s "$wav") - 44) / rate + 1 ))
-    vset until "$(( $(date +%s) + secs + left / 13 + (left > 0 ? 2 : 0) ))"
+    vset until "$(( $(date +%s) + secs + $(rest "$left") ))"
     $PLAY "$wav"
     rm -f "$wav"
   done
@@ -673,6 +685,7 @@ case "${1:-}" in
     once ask "$2" || exit 0                       # asked already: a page ran its command again
     printf '%s' "${3:-}" > "$T/q.$2"
     printf '%s' "${4:-[]}" > "$T/n.$2"
+    hush                                          # the answer before, if it is still being said
     put "$D/ask.json" "$(jq -cn --arg id "$2" --arg q "${3:-}" '{id: $id, status: "thinking", q: $q, at: (now | floor)}')"
     setsid -f bash "$0" _ask "$2" </dev/null >/dev/null 2>&1 ;;
   draft)
@@ -702,6 +715,7 @@ case "${1:-}" in
     cat "$D/voice.json" 2>/dev/null || echo '{"on":true,"name":"slt","until":0}' ;;
   again) if [ -n "$(said_last)" ]; then speak "$(said_last)"; fi ;;
   hush) hush ;;
+  words) speakable "${2:-}" ;;
   voices) voices_json ;;
   voices-setup) voices_setup ;;
   _speak) say_work "${2:-}" ;;
@@ -715,7 +729,7 @@ case "${1:-}" in
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac
 """
-  source aiSetup = cmd("d=~/.local/share/atelier; [ \"$(cat $d/ai 2>/dev/null | sha256sum | cut -c1-16)\" = ece374266a6e2259 ] || { mkdir -p $d && printf '%s\n' ${sh(aiCode)} > $d/.ai.new && mv -f $d/.ai.new $d/ai; }") every 6h optional
+  source aiSetup = cmd("d=~/.local/share/atelier; [ \"$(cat $d/ai 2>/dev/null | sha256sum | cut -c1-16)\" = d18e8bfda24eeebb ] || { mkdir -p $d && printf '%s\n' ${sh(aiCode)} > $d/.ai.new && mv -f $d/.ai.new $d/ai; }") every 6h optional
   let me = "switches"
   // ---- Atelier's look: paper, clay and ink. One block for all seven pages (build.py puts it in each, where
   // the page names the look), so change it here and run build.py. A page says which it is before this block:
