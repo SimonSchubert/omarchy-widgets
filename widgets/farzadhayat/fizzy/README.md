@@ -7,4 +7,4 @@ Your open [Fizzy](https://fizzy.do) cards on the home screen, latest activity fi
 - Several Fizzy accounts on one login get account chips to switch between them.
 - Setup: type a Fizzy personal access token (profile > API; read + write to close and add cards) on the tile. It is kept encrypted on the phone and never stored in the file.
 - Demo: **try it with sample cards** on the tile shows made-up boards and cards, without a token; nothing reaches Fizzy. The store's pictures use it (`screens.txt`).
-- Needs no Linux packages: it only makes web requests to app.fizzy.do. Only the first page of cards Fizzy returns is shown.
+- Needs no Linux packages: it only makes web requests to app.fizzy.do. Every page of cards Fizzy returns is read, up to eight.
