@@ -1,0 +1,777 @@
+app "Super Omagon" {
+  meta {
+    owl: 23
+    description: "Dodge to the beat of your own music. Slip through rotating walls and grab sparks to charge your shield. The arena pulses to music played in OmaLauncher Linux apps."
+    version: "3.1"
+    license: "MIT"
+    category: "games"
+  }
+
+  title: ""
+  statusBar: false
+  edge: true
+  fps: mode == "paused" || (mode == "crash" && impactAge >= 0.55) ? 10 : 60
+  back: mode != "ready"
+  onBack: {
+    fingers = []
+    mode = mode == "run" ? "paused" : "ready"
+  }
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#091622"/>
+    <path d="M92 44H164L212 92V164L164 212H92L44 164V92Z" fill="none" stroke="#1b3746" stroke-width="3"/>
+    <path d="M105 75H151L181 105V151L151 181H105L75 151V105Z" fill="none" stroke="#245361" stroke-width="3"/>
+    <path d="M48 124V163L93 208H163L203 168" fill="none" stroke="#60efd8" stroke-width="7"/>
+    <path d="M128 113L143 128L128 143L113 128Z" fill="#183c48"/>
+    <path d="M129 48H162L208 94V126" fill="none" stroke="#ff896f" stroke-width="14"/>
+    <path d="M89 73l27 17-28 15-12-17z" fill="#60efd8"/>
+  </svg>"""
+
+  requires { pacman: ["python", "libpulse"] }
+  // Read bass onsets from the launcher’s Linux playback monitor.
+  source rhythm = stream("""python3 -c 'from array import array
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+
+
+SAMPLE_RATE = 8_000
+BLOCK_SAMPLES = SAMPLE_RATE // 50
+KICK_SPACING = 0.235
+
+
+def beats(audio):
+    fast = slow = average = previous = 0.0
+    elapsed = 0.0
+    last_kick = -KICK_SPACING
+    sequence = 0
+    while block := audio.read(BLOCK_SAMPLES * 2):
+        if len(block) != BLOCK_SAMPLES * 2:
+            break
+
+        power = 0.0
+        for sample in array("h", block):
+            value = sample / 32768
+            fast += (value - fast) * 0.134
+            slow += (value - slow) * 0.019
+            power += (fast - slow) ** 2
+
+        level = math.sqrt(power / BLOCK_SAMPLES)
+        elapsed += BLOCK_SAMPLES / SAMPLE_RATE
+        threshold = max(0.003, average * 1.42)
+        rising = level - previous > max(0.0014, average * 0.18)
+        if level > threshold and rising and elapsed - last_kick >= KICK_SPACING:
+            last_kick = elapsed
+            sequence += 1
+            yield {
+                "beat": sequence,
+                "strength": round(min(1.0, 0.42 + 0.23 * (level / threshold - 1)), 3),
+            }
+
+        previous = level
+        average += (level - average) * 0.028
+
+
+def main():
+    capture = shutil.which("parec")
+    if not capture:
+        return
+
+    def stop(_signal, _frame):
+        raise SystemExit
+
+    signal.signal(signal.SIGTERM, stop)
+    with subprocess.Popen(
+        [
+            capture,
+            "--device=" + os.environ.get("SLIP_CURRENT_MONITOR", "android.monitor"),
+            "--raw",
+            "--format=s16ne",
+            f"--rate={SAMPLE_RATE}",
+            "--channels=1",
+            "--latency-msec=55",
+            "--process-time-msec=20",
+            "--client-name=Super Omagon",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as recorder:
+        try:
+            for hit in beats(recorder.stdout):
+                print(json.dumps(hit), flush=True)
+        except BrokenPipeError:
+            pass
+        finally:
+            if recorder.poll() is None:
+                recorder.terminate()
+
+
+if __name__ == "__main__":
+    main()'""") json
+
+  state beatAge = 9
+  state beatStrength = 0
+  state mode = "ready"
+  state difficulty = 1
+  state best = 0 persist
+  state easyBest = 0 persist
+  state hardBest = 0 persist
+  // Keep the saved keys from when Nightmare was named Hell.
+  state hellBest = 0 persist
+  state hellUnlocked = false persist
+  state finalHellBest = 0 persist
+  state finalHellUnlocked = false persist
+  state unlockedLevel = ""
+  state stageStartedAt = 0
+  state cameraFromDifficulty = null
+  state elapsed = 0
+  state bearing = -pi / 2
+  state turn = 0
+  state fingers = []
+  state cells = []
+  state nextWave = 0
+  state gapBearing = -pi / 2
+  state activeSection = -1
+  state gateIndex = 0
+  state sectionDifficulty = -1
+  state sectionPace = 0
+  state attempt = 0
+  state trail = []
+  state trailAt = 0
+  state impactAge = 0
+  state waveAt = -10
+  state sparks = 0
+  state protectedUntil = 0
+
+  let ink = #091622
+  let bright = #eef8f7
+  let gold = #ffda84
+  let difficulties = [
+    {label: "Easy", hint: "Wider gaps, slower walls", speed: 0.79, spacing: 1.24, wall: -0.13, ramp: 62, tilt: 17, zoom: 0},
+    {label: "Medium", hint: "Balanced pace", speed: 1, spacing: 1, wall: 0, ramp: 46, tilt: 39, zoom: 0},
+    {label: "Hard", hint: "Tighter gaps, faster waves", speed: 1.23, spacing: 0.82, wall: 0.085, ramp: 32, tilt: 58, zoom: 0.028},
+    {label: "Nightmare", hint: "Fast walls, narrow gaps", speed: 1.45, spacing: 0.79, wall: 0.145, ramp: 24, tilt: 58, zoom: 0.047},
+    {label: "Hell", hint: "Fastest walls, narrowest gaps", speed: 1.65, spacing: 0.75, wall: 0.19, ramp: 20, tilt: 58, zoom: 0.065}
+  ]
+  let steerSpeed = 5.115
+  // Only the order and spacing of the openings determine the route through a section.
+  let sweepInterval = 0.288
+  let sweepTurn = steerSpeed * sweepInterval
+  let sweepLength = 17
+  let clockwiseSweep = range(sweepLength).map(i => {
+    turn: i == 0 ? 0 : sweepTurn, opening: 2.20,
+    sweep: i < sweepLength - 1, after: i < sweepLength - 1 ? sweepInterval : 1.22,
+    spark: i == 4 || i == 11, link: i == 1 || i == 6 || i == 11 ? 2 : 0
+  })
+  let counterSweep = clockwiseSweep.map(g => merge(g, {turn: -g.turn}))
+  let warmup = [
+    {turn: 0, opening: 2.12, after: 1.00, spark: true},
+    {turn: 0.66, opening: 1.86, after: 1.02, reserve: 0.21, link: 1},
+    {turn: -0.81, opening: 1.78, after: 1.14}
+  ]
+  let stepTurn = 1.144
+  let leftSteps = [
+    {turn: 0, opening: 1.52, after: 0.78, link: 2},
+    {turn: -stepTurn, opening: 1.24, after: 0.77},
+    {turn: -stepTurn, opening: 1.20, after: 0.81, spark: true},
+    {turn: -stepTurn, opening: 1.20, after: 0.77, link: 1},
+    {turn: -stepTurn, opening: 1.24, after: 1.15}
+  ]
+  let rightSteps = leftSteps.map(g => merge(g, {turn: -g.turn}))
+  let switchbacks = [
+    {turn: 0, opening: 1.72, after: 0.96, reserve: 0.148, link: 1},
+    {turn: -1.79, opening: 1.60, after: 1.02},
+    {turn: 1.93, opening: 1.56, after: 1.02, spark: true, link: 2},
+    {turn: -1.93, opening: 1.56, after: 1.01},
+    {turn: 1.90, opening: 1.60, after: 0.96, reserve: 0.21},
+    {turn: -1.65, opening: 1.54, after: 0.99, link: 1},
+    {turn: 1.71, opening: 1.58, after: 1.24}
+  ]
+  let pairedSteps = [
+    {turn: 0, opening: 1.64, after: 0.83, link: 2},
+    {turn: -1.08, opening: 1.33, after: 0.82},
+    {turn: -1.03, opening: 1.28, after: 0.90},
+    {turn: 1.13, opening: 1.31, after: 0.82, spark: true, link: 1},
+    {turn: 1.12, opening: 1.28, after: 0.92},
+    {turn: -1.06, opening: 1.30, after: 0.84, link: 1},
+    {turn: -1.07, opening: 1.35, after: 1.21}
+  ]
+  let brokenSteps = [
+    {turn: 0, opening: 1.78, after: 0.64},
+    {turn: 0.90, opening: 1.64, after: 0.65, link: 1},
+    {turn: 0.86, opening: 1.60, after: 1.02, reserve: 0.148, spark: true},
+    {turn: -1.68, opening: 1.56, after: 0.69, link: 2},
+    {turn: -0.96, opening: 1.63, after: 1.04},
+    {turn: 1.81, opening: 1.66, after: 1.15, reserve: 0.21}
+  ]
+  let heldGaps = [
+    {turn: 0, opening: 1.68, after: 0.94, link: 1},
+    {turn: 1.32, opening: 1.40, after: 0.54, spark: true},
+    {turn: 0, opening: 1.31, after: 1.04, reserve: 0.21, link: 2},
+    {turn: -1.62, opening: 1.39, after: 0.55},
+    {turn: 0, opening: 1.30, after: 1.05},
+    {turn: 1.59, opening: 1.43, after: 1.14}
+  ]
+  let sections = [clockwiseSweep, switchbacks, counterSweep, brokenSteps,
+                  leftSteps, pairedSteps, rightSteps, heldGaps]
+  // Keep the existing section indices so an open run can finish its current pattern.
+  let sectionOrder = [5, 1, 2, 6, 4, 3, 7, 8]
+
+  let rules = difficulties[difficulty]
+  let records = [easyBest, best, hardBest, hellBest, finalHellBest]
+  let visibleDifficulties = take(difficulties, finalHellUnlocked ? 5 : (hellUnlocked ? 4 : 3))
+  let stageDuration = 60
+  let stageTime = max(0, elapsed - stageStartedAt)
+  let trackRadius = 0.32
+  let hubRadius = 0.102
+  let craftSize = 0.027
+  let sliceCount = 8
+  let facetAngle = 2 * pi / sliceCount
+  let facetInset = cos(facetAngle / 2)
+  let facetCorners = range(sliceCount).map(i => [cos(i * facetAngle), sin(i * facetAngle)])
+  let shipShape = [[1.3, 0], [-0.84, 1], [-0.41, 0], [-0.84, -1]]
+  let facetRay = a => [cos(a) * facetInset / cos(a % facetAngle - facetAngle / 2),
+                       sin(a) * facetInset / cos(a % facetAngle - facetAngle / 2)]
+  let wallAngles = edges => [edges[0]] + range(1, sliceCount + 1).map(i => (floor(edges[0] / facetAngle) + i) * facetAngle)
+    .filter(a => a > edges[0] + 0.00001 && a < edges[1] - 0.00001) + [edges[1]]
+  let wallRays = wall => [[wall.angle - wall.half, wall.angle + wall.half]].map(wallAngles)[0].map(facetRay)
+  // Each divider fills an octagon slice on the far side of the turn, away from both openings.
+  let wallParts = group => (group.rows.map(row => {
+    angle: row.gap + pi, half: pi - row.opening / 2,
+    depth: row.depth, size: group.thickness, outline: len(group.rows) == 1
+  }) + range(len(group.rows) - 1).map(i => {
+    angle: (floor(((group.rows[i].gap + group.rows[i + 1].gap) / 2 + pi) / facetAngle) + 0.5) * facetAngle,
+    half: facetAngle / 2,
+    depth: (group.rows[i].depth + group.rows[i + 1].depth) / 2,
+    size: (group.rows[i + 1].depth - group.rows[i].depth) / 2 + group.thickness,
+    outline: false
+  })).map(p => merge(p, {rays: [p].map(wallRays)[0]}))
+  let demoRows = [
+    {gap: -0.75, opening: 1.76, depth: 0},
+    {gap: 0.64, opening: 1.81, depth: 0.26},
+    {gap: 1.78, opening: 1.92, depth: 0.51}
+  ]
+  let demoParts = [{rows: demoRows, thickness: 0.035}].map(wallParts)[0]
+  let radialPoint = p => [p[0][0] * max(0, p[1]), p[0][1] * max(0, p[1])]
+  let wallQuad = q => [[q[0], q[2] + q[4]], [q[1], q[3] + q[4]],
+                       [q[1], q[3] - q[4]], [q[0], q[2] - q[4]]].map(radialPoint)
+  // For convex polygons with the same winding, any separating edge rules out a hit.
+  let insideOnAllSides = pair => all(range(len(pair[0])), i => any(pair[1], p =>
+    (pair[0][(i + 1) % len(pair[0])][0] - pair[0][i][0]) * (p[1] - pair[0][i][1])
+    > (pair[0][(i + 1) % len(pair[0])][1] - pair[0][i][1]) * (p[0] - pair[0][i][0])))
+  let wallOverlap = sample => range(len(sample.rays) - 1)
+    .map(i => [sample.rays[i], sample.rays[i + 1], sample.radius + (sample.depths[i] ?? 0),
+               sample.radius + (sample.depths[i + 1] ?? 0), sample.size])
+    .map(wallQuad).any(face => any(sample.hull, tri => all([[face, tri], [tri, face]], insideOnAllSides)))
+  let shipSample = s => [merge(s, {ray: [s.angle].map(facetRay)[0], co: cos(s.angle), si: sin(s.angle)})]
+    .map(p => merge(p, {
+      shipX: p.ray[0] * trackRadius, shipY: p.ray[1] * trackRadius,
+      shape: shipShape.map(v => [
+        p.ray[0] * trackRadius + craftSize * (p.co * (v[0] * 0.88 + 0.03) - p.si * v[1] * 0.88),
+        p.ray[1] * trackRadius + craftSize * (p.si * (v[0] * 0.88 + 0.03) + p.co * v[1] * 0.88)
+      ])
+    })).map(p => merge(p, {hull: [[p.shape[0], p.shape[1], p.shape[2]], [p.shape[0], p.shape[2], p.shape[3]]]}))[0]
+  let wallContact = check => find(check.samples, s => any(check.wall.cell.parts ?? [{
+      angle: lerp(check.wall.cell.angle, check.wall.angle, s.t), half: check.wall.cell.half, depth: 0, size: check.wall.cell.size
+    }], p =>
+      abs((s.angle - p.angle + pi) % (2 * pi) - pi) <= p.half + 0.24
+      && trackRadius >= lerp(check.wall.cell.radius, check.wall.radius, s.t) + p.depth - p.size - craftSize * 1.85
+      && trackRadius <= lerp(check.wall.cell.radius, check.wall.radius, s.t) + p.depth + p.size + (p.reach ?? 0) + craftSize * 1.85
+      && [{
+        rays: p.rays ?? [p].map(wallRays)[0], depths: p.depths ?? [],
+        radius: lerp(check.wall.cell.radius, check.wall.radius, s.t) + p.depth, size: p.size, hull: s.hull
+      }].any(wallOverlap)))
+  let windowWidth = screenWidth ?? 400
+  let windowHeight = screenHeight ?? 800
+  let sideways = windowHeight > windowWidth
+  let controlHalf = max(windowWidth, windowHeight) / 2
+  let menuHeight = min(windowWidth, windowHeight)
+  let menuWidth = min(390, controlHalf * 0.99)
+  let menuInset = clamp(menuWidth * 0.08, 14, 30)
+  let menuTop = menuHeight * 0.24
+  let menuRow = menuHeight * (finalHellUnlocked ? 0.090 : (hellUnlocked ? 0.110 : 0.131))
+  let menuGap = clamp(menuRow * 0.13, 4, 8)
+  let flatScreenRadius = sqrt(windowWidth * windowWidth + windowHeight * windowHeight) / (min(windowWidth, windowHeight) * 1.02)
+  let maxTilt = last(sort(difficulties.map(level => level.tilt)))
+  let maxZoom = last(sort(difficulties.map(level => level.zoom)))
+  let spawnRadius = flatScreenRadius / (cos(rad(maxTilt)) * (1 - maxZoom) * facetInset) + 0.09
+  let palettes = [
+    {base: #161538, field: #363475, grid: #9c85f5, ship: #76ffeb, wall: #ff638e, edge: #ffd1ed},
+    {base: #082535, field: #185e68, grid: #58e0cb, ship: #fff18c, wall: #ff8655, edge: #ffe4a2},
+    {base: #321136, field: #712856, grid: #e486f9, ship: #b0ecff, wall: #ffbf52, edge: #fff0ae},
+    {base: #092541, field: #234999, grid: #71acff, ship: #ecbaff, wall: #ff5b73, edge: #ffd3aa}
+  ]
+
+  on sideways { fingers = [] }
+
+  when hardBest >= stageDuration && !hellUnlocked { hellUnlocked = true }
+  when hellBest >= stageDuration && !finalHellUnlocked { finalHellUnlocked = true }
+
+  on rhythm first {
+    if num(value.strength, 0) > 0 {
+      beatAge = 0
+      beatStrength = clamp(value.strength, 0, 1)
+    }
+  }
+
+  on mode {
+    if old == "run" && stageTime > records[difficulty] {
+      if difficulty == 0 { easyBest = stageTime }
+      else if difficulty == 2 { hardBest = stageTime }
+      else if difficulty == 3 { hellBest = stageTime }
+      else if difficulty == 4 { finalHellBest = stageTime }
+      else { best = stageTime }
+    }
+  }
+
+  on attempt {
+    fingers = []
+    if mode != "paused" {
+      elapsed = 0
+      stageStartedAt = 0
+      cameraFromDifficulty = difficulty
+      unlockedLevel = ""
+      bearing = -pi / 2
+      turn = 0
+      cells = []
+      nextWave = 0.12
+      gapBearing = bearing
+      activeSection = -1
+      gateIndex = 0
+      sectionDifficulty = -1
+      sectionPace = 0
+      sparks = 0
+      protectedUntil = 0
+      trail = []
+      trailAt = 0
+      impactAge = 0
+      waveAt = -10
+    }
+    mode = "run"
+  }
+
+  every frame {
+    if beatAge < 9 {
+      beatAge = min(9, beatAge + dt)
+    }
+    if mode == "crash" && impactAge < 0.55 {
+      impactAge = min(0.55, impactAge + dt)
+    }
+    if mode == "run" {
+      let step = min(dt, 0.05)
+      let now = elapsed + step
+      let left = any(fingers, f => f.startX < controlHalf)
+      let right = any(fingers, f => f.startX >= controlHalf)
+      let demand = (right ? 1 : 0) - (left ? 1 : 0)
+      let nextTurn = lerp(turn, demand * steerSpeed, 1 - pow(0.000001, step))
+      let nextBearing = (bearing + (turn + nextTurn) * step / 2 + pi) % (2 * pi) - pi
+      let previousBearing = bearing
+      let deltaBearing = (nextBearing - previousBearing + pi) % (2 * pi) - pi
+      elapsed = now
+      turn = nextTurn
+      bearing = nextBearing
+
+      if now >= nextWave {
+        if activeSection < 0 || activeSection > len(sections) {
+          activeSection = 0
+          gateIndex = 0
+          sectionPace = 0
+        }
+
+        let scheduledAt = nextWave
+        let section = activeSection == 0 ? warmup : sections[activeSection - 1]
+        if gateIndex >= len(section) { gateIndex = 0 }
+        // Keep a section's timing and wall speeds together across an in-run promotion.
+        if gateIndex == 0 || sectionDifficulty < 0 {
+          sectionDifficulty = difficulty
+          sectionPace = clamp(scheduledAt / rules.ramp, 0, 1)
+        }
+        let waveRules = difficulties[sectionDifficulty]
+        let groupSize = min(len(section) - gateIndex, 1 + (section[gateIndex].link ?? 0))
+        let gates = take(drop(section, gateIndex), groupSize)
+        let speed = lerp(0.56, 0.88, sectionPace) * waveRules.speed
+        let thickness = 0.037 + sectionPace * 0.005
+        let turns = gates.map(g => g.turn)
+        let intervals = gates.map(g => g.sweep == true ? g.after
+          : g.after * waveRules.spacing * lerp(1, 0.84, sectionPace) + (g.reserve ?? 0) / speed)
+        let rows = gates.map((g, i) => {
+          gap: gapBearing + sum(take(turns, i + 1)), opening: g.opening - waveRules.wall * 2,
+          time: sum(take(intervals, i)), spark: g.spark == true
+        }).map(row => merge(row, {depth: speed * row.time}))
+        let parts = [{rows: rows, thickness: thickness}].map(wallParts)[0]
+        let lastRow = last(rows)
+        cells = cells + [{
+          angle: lastRow.gap, radius: spawnRadius, size: lastRow.depth + thickness,
+          speed: speed, startsAt: scheduledAt, spark: false, parts: parts
+        }] + rows.filter(row => row.spark).map(row => {
+          angle: row.gap, half: 0, radius: spawnRadius, size: 0.039, speed: speed,
+          startsAt: scheduledAt + row.time, spark: true
+        })
+        waveAt = now
+        gapBearing = (lastRow.gap + pi) % (2 * pi) - pi
+        nextWave = scheduledAt + sum(intervals)
+        gateIndex = gateIndex + groupSize
+        if gateIndex >= len(section) {
+          activeSection = sectionOrder[(indexOf(sectionOrder, activeSection) + 1) % len(sectionOrder)]
+          gateIndex = 0
+        }
+      }
+
+      let moved = cells.filter(c => c.parts != null || c.half != null).map((c, i) => {
+        cell: c, index: i,
+        angle: c.angle + (c.drift ?? 0) * clamp(now - (c.startsAt ?? 0), 0, step),
+        radius: c.radius - (c.speed + max(0, c.radius - 0.98) * 2.65) * clamp(now - (c.startsAt ?? 0), 0, step)
+      })
+      let near = moved.filter(c =>
+        trackRadius <= c.cell.radius + c.cell.size + craftSize * 1.85
+        && trackRadius >= c.radius - c.cell.size - craftSize * 1.85)
+      // Sample motion within the frame, testing only the walls close enough to touch the ship.
+      let substeps = max(1, ceil(step * 120))
+      let samples = range(len(near) == 0 ? 0 : substeps + 1).map(i => i / substeps)
+        .map(t => {t: t, angle: previousBearing + deltaBearing * t}).map(shipSample)
+      let walls = near.filter(c => !c.cell.spark)
+      let steeringContacts = walls.map(c => {wall: c, samples: samples}).map(wallContact).filter(s => s != null)
+      let blockedAt = first(sort(steeringContacts.map(s => s.t)))
+      let stopAngle = blockedAt == null ? nextBearing : previousBearing + deltaBearing * max(0, blockedAt - 1 / substeps)
+      if blockedAt != null {
+        bearing = (stopAngle + pi) % (2 * pi) - pi
+        turn = 0
+      }
+
+      // After a side stop, hold the clear position and let only inward wall movement cause damage.
+      let stopped = blockedAt == null ? [] : [{angle: stopAngle}].map(shipSample)
+      let radialSamples = blockedAt == null ? [] : samples.filter(s => s.t >= blockedAt)
+        .map(s => merge(stopped[0], {t: s.t}))
+      let wallContacts = walls.filter(c => c.radius < c.cell.radius && len(radialSamples) > 0)
+        .map(c => merge(c, {contact: [{wall: c, samples: radialSamples}].map(wallContact)[0]}))
+        .filter(c => c.contact != null)
+      let actualSamples = blockedAt == null ? samples : samples.filter(s => s.t < blockedAt) + radialSamples
+      let sparkContacts = near.filter(c => c.cell.spark).map(c => merge(c, {
+        contact: find(actualSamples, s => [[lerp(c.cell.angle, c.angle, s.t)].map(facetRay)[0]]
+            .any(p => pow(p[0] * lerp(c.cell.radius, c.radius, s.t) - s.shipX, 2)
+                    + pow(p[1] * lerp(c.cell.radius, c.radius, s.t) - s.shipY, 2) <= pow(c.cell.size + craftSize * 0.6, 2)))
+      })).filter(c => c.contact != null)
+
+      let crushed = len(wallContacts) > 0
+      let hitAt = crushed ? first(sort(wallContacts.map(c => c.contact.t))) : 1
+      let collected = len(sparkContacts)
+      let gained = count(sparkContacts, c => c.contact.t <= hitAt)
+      let charged = min(sparks + gained, 3)
+      if crushed && now >= protectedUntil {
+        if charged == 3 {
+          sparks = min(collected - gained, 3)
+          protectedUntil = now + 0.68
+          haptic("medium")
+        } else {
+          sparks = charged
+          fingers = []
+          impactAge = 0
+          elapsed = now - step * (1 - hitAt)
+          mode = "crash"
+          haptic("strong")
+        }
+      } else {
+        sparks = min(sparks + collected, 3)
+        if collected > 0 { haptic("light") }
+      }
+      if mode == "run" && now >= trailAt {
+        trail = take([[bearing, now]] + trail, 16)
+        trailAt = now + 0.027
+      }
+      let absorbed = mode == "run" && now < protectedUntil
+      let through = mode == "crash" ? hitAt : 1
+      let contacts = sparkContacts + wallContacts
+      cells = moved.filter(c => lerp(c.cell.radius, c.radius, through) + c.cell.size > (c.cell.spark ? 0.105 : hubRadius)
+          && !((c.cell.spark || absorbed) && any(contacts, hit => hit.index == c.index && hit.contact.t <= through)))
+        .map(c => merge(c.cell, {
+          angle: lerp(c.cell.angle, c.angle, through), radius: lerp(c.cell.radius, c.radius, through)
+        }))
+
+      if stageTime >= stageDuration && difficulty < len(difficulties) - 1 {
+        if difficulty == 2 {
+          if !hellUnlocked {
+            hellUnlocked = true
+            unlockedLevel = "NIGHTMARE"
+          }
+          hardBest = max(hardBest, stageTime)
+        } else if difficulty == 3 {
+          if !finalHellUnlocked {
+            finalHellUnlocked = true
+            unlockedLevel = "HELL"
+          }
+          hellBest = max(hellBest, stageTime)
+        }
+        if mode == "run" {
+          if difficulty == 0 { easyBest = max(easyBest, stageTime) }
+          else if difficulty == 1 { best = max(best, stageTime) }
+          cameraFromDifficulty = difficulty
+          stageStartedAt = elapsed
+          difficulty = difficulty + 1
+          haptic("medium")
+        }
+      }
+    }
+  }
+
+  Canvas {
+    fill: true
+    let gameWidth = max(width, height)
+    let gameHeight = min(width, height)
+    let rotateView = height > width
+
+    rotate(rotateView ? 90 : 0, width / 2, height / 2) {
+      translate((width - gameWidth) / 2, (height - gameHeight) / 2) {
+        let cx = mode == "ready" ? (gameWidth + menuWidth) / 2 : gameWidth / 2
+        let cy = gameHeight / 2
+        let screenRadius = sqrt(cx * cx + cy * cy)
+        let live = mode != "ready"
+        let clock = live ? elapsed : time
+        let rotationTime = mode == "crash" ? clock + impactAge * 0.65 : clock
+        let cameraRoll = (rotationTime * 49 + sin(rotationTime * 1.35) * 46 + sin(rotationTime * 2.7) * 7) % 360
+        let paletteTime = clock * 0.42
+        let paletteIndex = floor(paletteTime) % len(palettes)
+        let blend = (1 - cos((paletteTime % 1) * pi)) / 2
+        let a = palettes[paletteIndex]
+        let b = palettes[(paletteIndex + 1) % len(palettes)]
+        let tintBase = mix(a.base, b.base, blend)
+        let tintField = mix(a.field, b.field, blend)
+        let paletteGrid = mix(a.grid, b.grid, blend)
+        let paletteShip = mix(a.ship, b.ship, blend)
+        let paletteWall = mix(a.wall, b.wall, blend)
+        let paletteEdge = mix(a.edge, b.edge, blend)
+        let quietBeat = 0.62 * pow(1 - ((clock * 2.1) % 1), 3)
+        let audioBeat = beatStrength * pow(max(0, 1 - beatAge / 0.27), 2)
+        let silence = clamp((beatAge - 1.4) / 0.8, 0, 1)
+        let beat = mode == "ready" || mode == "run" ? max(audioBeat, quietBeat * silence) : 0
+        let scaleRadius = gameHeight * 0.51
+        let surge = live ? pow(max(0, 1 - (clock - waveAt) / 0.35), 2) : beat * 0.45
+        let shieldFlash = live ? pow(clamp((protectedUntil - clock) / 0.68, 0, 1), 4) : 0
+        let impactFlash = mode == "crash" ? pow(max(0, 1 - impactAge / 0.37), 3) : 0
+        let activeTint = mode == "crash" ? paletteWall : paletteShip
+        let previewCells = demoParts.map(p => merge(p, {radius: 0.43 + p.depth + sin(clock * 1.7) * 0.08, spark: false}))
+          + [{angle: 1.52, half: 0, radius: 0.69, size: 0.039, spark: true}]
+        let drawnAngle = live ? bearing : -1.52 + sin(clock * 1.1) * 0.36
+        let shipRadius = scaleRadius * trackRadius * facetInset / cos(drawnAngle % facetAngle - facetAngle / 2)
+        let shipX = cx + cos(drawnAngle) * shipRadius
+        let shipY = cy + sin(drawnAngle) * shipRadius
+        let cameraArrival = live ? clamp(clock / 0.65, 0, 1) : 0
+        let cameraEase = cameraArrival * cameraArrival * (3 - 2 * cameraArrival)
+        let lean = 0.72 + 0.23 * sin(clock * 0.93)
+        let cameraMix = clamp(stageTime / 1.8, 0, 1)
+        let cameraBlend = cameraMix * cameraMix * (3 - 2 * cameraMix)
+        let previousCamera = difficulties[cameraFromDifficulty ?? difficulty]
+        let cameraTilt = lerp(previousCamera.tilt, rules.tilt, cameraBlend)
+        let zoomAmount = live ? lerp(previousCamera.zoom, rules.zoom, cameraBlend) : 0
+        let slowZoom = zoomAmount * sin(clock * 2 * pi / 1.9)
+        let beatZoom = beat * (0.092 + zoomAmount * 0.45)
+        let cameraZoom = 1 + slowZoom + beatZoom
+        let pitchScale = cos(rad(cameraTilt * lean * cameraEase))
+        let pitchAxis = live ? sin(clock * 0.64) * 29 : 0
+        let ringReach = screenRadius / (pitchScale * facetInset)
+        let cameraReach = ringReach / cameraZoom
+
+        rect(0, 0, gameWidth, gameHeight, fill: radial(cx, cy, screenRadius, [mix(tintField, paletteGrid, 0.12 + beat * 0.13), tintBase, mix(tintBase, ink, 0.48)]))
+        // Tilt and roll around the fixed arena center, with menus drawn in screen coordinates.
+        rotate(pitchAxis, cx, cy) {
+          scale(cameraZoom, pitchScale * cameraZoom, cx, cy) {
+            rotate(cameraRoll - pitchAxis, cx, cy) {
+              for i in range(sliceCount) {
+                let from = facetCorners[i]
+                let to = facetCorners[(i + 1) % sliceCount]
+                let reach = cameraReach * 1.12
+                let tone = i % 2 == 0 ? 0.12 + beat * 0.15 : 0.035 + surge * 0.05
+                path([[cx, cy], [cx + from[0] * reach, cy + from[1] * reach], [cx + to[0] * reach, cy + to[1] * reach]],
+                     closed: true, fill: alpha(paletteGrid, tone))
+              }
+              for i in range(5) {
+                let phase = (clock * (live ? 0.68 : 0.32) + i / 5) % 1
+                let radius = ringReach * (1.09 - 1.03 * phase)
+                let strength = sin(phase * pi) * (0.18 + beat * 0.22)
+                path(facetCorners.map(p => [cx + p[0] * radius, cy + p[1] * radius]),
+                     closed: true, stroke: alpha(paletteGrid, strength), width: 1.1 + beat * 1.7)
+              }
+              let track = trackRadius * scaleRadius
+              path(facetCorners.map(p => [cx + p[0] * track, cy + p[1] * track]),
+                   closed: true, stroke: alpha(paletteShip, 0.45), width: 1.25)
+              let currentHubRadius = hubRadius + beat * 0.023
+
+              let visibleRadius = cameraReach / scaleRadius + 0.07
+              let activePieces = live ? flatten(cells.filter(c => c.radius - c.size < visibleRadius)
+                .map(c => c.parts == null ? [c] : c.parts.map(p => merge(p, {radius: c.radius + p.depth, spark: false})))) : previewCells
+              for c in activePieces {
+                let thickness = c.size * scaleRadius
+                if c.spark {
+                  let fade = clamp((c.radius + c.size - 0.105) / 0.12, 0, 1)
+                  let radius = c.radius * scaleRadius * facetInset / cos(c.angle % facetAngle - facetAngle / 2)
+                  let sparkX = cx + cos(c.angle) * radius
+                  let sparkY = cy + sin(c.angle) * radius
+                  let edgeSize = thickness * 0.68
+                  circle(sparkX, sparkY, thickness * (1.5 + beat * 0.8), fill: alpha(gold, fade * 0.17))
+                  rotate((clock * 155) % 90, sparkX, sparkY) {
+                    rect(sparkX - edgeSize, sparkY - edgeSize, edgeSize * 2, edgeSize * 2, radius: 1, fill: alpha(gold, fade))
+                  }
+                } else if c.radius + c.size + (c.reach ?? 0) > currentHubRadius {
+                  let vectors = c.rays ?? [c].map(wallRays)[0]
+                  let mid = vectors.map((p, i) => [p, c.radius + (c.depths[i] ?? 0)])
+                  let outside = mid.map(p => [p[0], p[1] + c.size]).map(radialPoint)
+                    .map(p => [cx + p[0] * scaleRadius, cy + p[1] * scaleRadius])
+                  let inside = reverse(mid).map(p => [p[0], p[1] - c.size]).map(radialPoint)
+                    .map(p => [cx + p[0] * scaleRadius, cy + p[1] * scaleRadius])
+                  path(outside + inside, closed: true, fill: paletteWall)
+                  if c.outline != false {
+                    path(outside, stroke: alpha(paletteEdge, 0.53 + beat * 0.39), width: max(1.2, thickness * 0.23), cap: butt)
+                  }
+                }
+              }
+
+              // Draw the opaque hub over walls so they stay whole until they slide underneath it.
+              let core = scaleRadius * currentHubRadius
+              path(facetCorners.map(p => [cx + p[0] * core, cy + p[1] * core]), closed: true,
+                   fill: tintBase, stroke: mix(paletteGrid, paletteShip, beat), width: 2 + beat * 2.4)
+              let charge = core * 0.53
+              for i in range(3) {
+                let angle = -pi / 2 + i * pi * 2 / 3
+                let xDot = cx + cos(angle) * charge
+                let yDot = cy + sin(angle) * charge
+                rect(xDot - 1.5, yDot - 1.5, 3, 3, fill: live && i < sparks ? gold : paletteGrid)
+              }
+
+              if live {
+                for point, i in trail {
+                  let newer = i == 0 ? bearing : trail[i - 1][0]
+                  let life = clamp(1 - (elapsed - point[-1]) / 0.43, 0, 1)
+                  let previousRadius = scaleRadius * trackRadius * facetInset / cos(point[0] % facetAngle - facetAngle / 2)
+                  let currentRadius = scaleRadius * trackRadius * facetInset / cos(newer % facetAngle - facetAngle / 2)
+                  line(cx + cos(point[0]) * previousRadius, cy + sin(point[0]) * previousRadius,
+                       cx + cos(newer) * currentRadius, cy + sin(newer) * currentRadius,
+                       stroke: alpha(activeTint, life * 0.55), width: 1 + life * scaleRadius * 0.025, cap: round)
+                }
+              }
+
+              if live && (sparks == 3 || elapsed < protectedUntil) {
+                let shieldPulse = elapsed < protectedUntil ? 1 - (protectedUntil - elapsed) / 0.68 : beat * 0.22
+                circle(shipX, shipY, scaleRadius * (0.055 + shieldPulse * 0.10),
+                       stroke: alpha(gold, 1 - shieldPulse), width: 2)
+              }
+              if mode == "crash" {
+                let flash = impactAge / 0.55
+                circle(shipX, shipY, scaleRadius * (0.04 + flash * 0.33),
+                       stroke: alpha(paletteWall, (1 - flash) * 0.85), width: 2)
+                for i in range(12) {
+                  let angle = i * pi / 6 + bearing
+                  let distance = flash * scaleRadius * (0.18 + (i % 3) * 0.09)
+                  let px = shipX + cos(angle) * distance
+                  let py = shipY + sin(angle) * distance
+                  circle(px, py, max(0.7, (1 - flash) * 3.5), fill: alpha(paletteEdge, (1 - flash) * 0.9))
+                }
+              }
+              let hull = scaleRadius * craftSize
+              circle(shipX, shipY, hull * (2.1 + beat * 0.35), fill: alpha(activeTint, 0.14))
+              rotate(deg(drawnAngle), shipX, shipY) {
+                path(shipShape.map(p => [shipX + hull * p[0], shipY + hull * p[1]]),
+                     closed: true, fill: activeTint, stroke: bright, width: 1.1)
+              }
+            }
+          }
+        }
+
+        if beat > 0.06 {
+          rect(0, 0, gameWidth, gameHeight, fill: alpha(paletteWall, beat * 0.085))
+        }
+        if impactFlash > 0 || shieldFlash > 0 {
+          rect(0, 0, gameWidth, gameHeight, fill: alpha(mode == "crash" ? paletteWall : gold, impactFlash * 0.23 + shieldFlash * 0.12))
+        }
+
+        if mode == "run" && stageStartedAt > 0 && stageTime < 1.65 {
+          let opacity = clamp(stageTime / 0.10, 0, 1) * clamp((1.65 - stageTime) / 0.40, 0, 1)
+          let y = max(14, gameHeight * 0.05)
+          rect(cx - 76, y, 152, 49, radius: 7, fill: alpha(ink, opacity * 0.90),
+               stroke: alpha(paletteShip, opacity * 0.68), width: 1.2)
+          text("LEVEL UP", cx, y + 13, size: 10, align: center, color: alpha(paletteShip, opacity), letterSpacing: 1.65)
+          text(upper(rules.label), cx, y + 33, size: 19, align: center, color: alpha(bright, opacity), bold: true)
+        }
+
+        if mode == "ready" {
+          let textSize = clamp(menuWidth / 26, 10, 14)
+          let mainSize = min(gameHeight * 0.09, menuWidth * 0.09, 34)
+          let cardWidth = menuWidth - menuInset * 2
+          let textX = menuInset + 12
+          let musicY = menuHeight * (len(visibleDifficulties) >= 4 ? 0.735 : 0.72)
+          let held = first(fingers)
+          rect(0, 0, menuWidth + 32, gameHeight,
+               fill: linear(0, 0, menuWidth + 32, 0, [mix(tintBase, ink, 0.82), mix(tintBase, ink, 0.60), transparent]))
+          text("SUPER OMAGON", menuInset, menuHeight * 0.105, size: mainSize, color: bright, bold: true, letterSpacing: 1.8)
+          text("CHOOSE DIFFICULTY", menuInset, menuHeight * 0.191, size: textSize * 0.84,
+               color: paletteShip, bold: true, letterSpacing: 1.5)
+          for level, i in visibleDifficulties {
+            let y = menuTop + i * menuRow
+            let pressed = held != null && held.startX >= menuInset && held.startX <= menuWidth - menuInset
+              && held.startY >= y && held.startY < y + menuRow - menuGap
+            rect(menuInset, y, cardWidth, menuRow - menuGap, radius: 5,
+                 fill: mix(tintBase, paletteGrid, pressed ? 0.38 : 0.12),
+                 stroke: alpha(paletteGrid, pressed ? 0.92 : 0.30), width: 1)
+            text(level.label, textX, y + menuRow * 0.28, size: min(textSize * 1.18, menuRow * 0.40), color: bright, bold: true)
+            text(level.hint, textX, y + menuRow * 0.64, size: min(textSize * 0.83, menuRow * 0.28), color: mix(bright, paletteGrid, 0.21))
+            if records[i] > 0 {
+              text("${fixed(records[i], 2)}s", menuWidth - menuInset - 12, y + menuRow * 0.29,
+                   size: textSize, color: paletteShip, align: end)
+            }
+          }
+          text("MUSIC SYNC", menuInset, musicY, size: textSize * 0.84, color: paletteShip, bold: true, letterSpacing: 1.5)
+          text("Play music in an OmaLauncher Linux app.", menuInset, musicY + textSize * 1.55, size: textSize, color: bright)
+          text("Android music can’t be heard by the game.", menuInset, musicY + textSize * 2.85, size: textSize, color: bright)
+          text("Without audio, it uses its own beat.", menuInset, musicY + textSize * 4.15, size: textSize, color: bright)
+          text("Hold left or right to steer.", (gameWidth + menuWidth) / 2,
+               gameHeight - (sideways ? 0 : (screenInset ?? 0)) - 22,
+               size: clamp((gameWidth - menuWidth) / 35, 9, 13), align: center, color: bright)
+        } else if mode != "run" {
+          let textY = max(31, gameHeight * 0.17)
+          let bottomY = gameHeight - (sideways ? 0 : (screenInset ?? 0)) - 38
+          let heading = mode == "paused" ? "PAUSED" : "${fixed(elapsed, 2)}s"
+          let stageLabel = stageStartedAt > 0 ? "${upper(rules.label)} ${fixed(stageTime, 2)}s" : upper(rules.label)
+          let detail = "${stageLabel}  ·  BEST ${fixed(records[difficulty], 2)}s"
+          let action = mode == "paused" ? "Tap to resume" : "Tap to retry"
+          let shadeHeight = textY + (unlockedLevel != "" ? 76 : 54)
+          rect(0, 0, gameWidth, shadeHeight, fill: linear(0, 0, 0, shadeHeight, [alpha(tintBase, 0.94), alpha(tintBase, 0.83), transparent]))
+          rect(0, bottomY - 37, gameWidth, gameHeight - bottomY + 37,
+               fill: linear(0, bottomY - 37, 0, gameHeight, [transparent, alpha(tintBase, 0.9), tintBase]))
+          text(heading, cx, textY, size: min(gameHeight * 0.105, 42), align: center, color: bright, bold: true, letterSpacing: 2)
+          text(detail, cx, textY + 31, size: 12, align: center, color: paletteGrid, letterSpacing: 2)
+          if unlockedLevel != "" {
+            text("${unlockedLevel} UNLOCKED", cx, textY + 53, size: 12, align: center, color: gold, letterSpacing: 2)
+          }
+          text(action, cx * 0.5, bottomY, size: 22, align: center, color: paletteShip, bold: true)
+          text("Main menu", cx * 1.5, bottomY, size: 19, align: center, color: bright)
+        }
+      }
+    }
+
+    onTouch: {
+      // Keep input in landscape coordinates even when Android holds the window upright.
+      let positions = sideways ? touches.map(f => {
+        id: f.id, startX: f.startY, startY: windowWidth - f.startX, x: f.y, y: windowWidth - f.x
+      }) : touches
+      if mode != "run" && len(touches) == 0 && len(fingers) > 0 && (mode != "crash" || impactAge > 0.21) {
+        let pressed = first(fingers)
+        if mode == "ready" {
+          let row = floor((pressed.startY - menuTop) / menuRow)
+          let rowY = menuTop + row * menuRow
+          if row >= 0 && row < len(visibleDifficulties) && pressed.startY < rowY + menuRow - menuGap
+            && pressed.startX >= menuInset && pressed.startX <= menuWidth - menuInset
+            && abs(pressed.x - pressed.startX) < 24 && abs(pressed.y - pressed.startY) < 24 {
+            difficulty = row
+            attempt = attempt + 1
+          }
+        } else if pressed.startY >= menuHeight * 0.77 && pressed.startX >= controlHalf {
+          mode = "ready"
+        } else {
+          attempt = attempt + 1
+        }
+      }
+      fingers = positions
+    }
+  }
+}
