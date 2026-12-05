@@ -1,0 +1,997 @@
+// Toca-Discos Live — fork of simple-rail/toca-discos with tactile circular
+// vinyl scrubbing, fit:cover album art, and an optional 60 FPS VisBridge spectrum.
+//
+// Credits & lineage (all MIT):
+// - Turntable visual design, tonearm geometry and sleeve-swap choreography based
+//   on simple-rail/toca-discos (MIT).
+// - Live 24-band FFT spectrum over ws://127.0.0.1:18765 and optional Omarchy
+//   theme sync powered by VisBridge (https://github.com/lev333-loh/vis-bridge),
+//   from lev333-loh/live-visualizer (MIT).
+// - Single seek-on-release media("seek", ...) pattern inspired by
+//   reymarch995/now-playing (MIT).
+widget "toca-discos-live" {
+  size: 6x4
+  minSize: 5x3
+  padding: 12
+  meta {
+    owl: 23
+    description: "Direct-drive turntable (based on simple-rail/toca-discos) with tactile circular vinyl scrubbing, album art label, sleeve-swap animation, and optional 60 FPS VisBridge spectrum."
+    version: "1.0.0"
+    license: "MIT"
+    category: "media"
+  }
+
+  strings {
+    en {
+      empty: "Nothing playing"
+      playerHint: "Open your player"
+      permission: "Notification access required"
+      settingsTitle: "Toca-Discos Live Settings"
+      equalizer: "Equalizer"
+      eqShape: "Equalizer shape"
+      rays: "Rays"
+      crown: "Crown"
+      dots: "Dots"
+      halo: "Halo"
+      sensitivity: "Sensitivity"
+      labelArt: "Album art on label"
+      deckArt: "Album art on deck"
+      scrubRate: "Scrub seconds per turn"
+      seconds: n => "${n} s"
+      onLabel: "On"
+      offLabel: "Off"
+      bridgeConnected: "VisBridge connected"
+      eqDisabled: "Equalizer is off"
+      bridgeNotRunning: "VisBridge is not running"
+      bridgeNotInstalled: "VisBridge is not installed"
+      openBridge: "Open VisBridge"
+      openPlayer: "Open player"
+      downloadBridge: "Download VisBridge APK"
+      done: "Done"
+    }
+    ru {
+      empty: "Ничего не играет"
+      playerHint: "Откройте плеер"
+      permission: "Нужен доступ к уведомлениям"
+      settingsTitle: "Настройки Toca-Discos Live"
+      equalizer: "Эквалайзер"
+      eqShape: "Форма эквалайзера"
+      rays: "Лучи"
+      crown: "Венец"
+      dots: "Точки"
+      halo: "Свечение"
+      sensitivity: "Чувствительность"
+      labelArt: "Обложка на пластинке"
+      deckArt: "Обложка на панели"
+      scrubRate: "Секунд перемотки за оборот"
+      seconds: n => "${n} с"
+      onLabel: "Вкл."
+      offLabel: "Выкл."
+      bridgeConnected: "VisBridge подключён"
+      eqDisabled: "Эквалайзер выключен"
+      bridgeNotRunning: "Программа VisBridge не запущена"
+      bridgeNotInstalled: "Программа VisBridge не установлена"
+      openBridge: "Открыть VisBridge"
+      openPlayer: "Открыть плеер"
+      downloadBridge: "Скачать APK VisBridge"
+      done: "Готово"
+    }
+  }
+
+  source m = android.media
+  source apps = android.apps
+  source vis = ws(eqEnabled ? "ws://127.0.0.1:18765" : null) json status
+  source omarchyTheme = cmd("""
+    t=$(sed -n 's/^[[:space:]]*theme[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' ~/.config/omalauncher/style/style.toml 2>/dev/null | sed -n '1p;q')
+    f="$HOME/.config/omarchy/themes/$t/colors.toml"
+    [ -n "$t" ] && [ -f "$f" ] || exit 0
+    awk -v name="$t" '
+      /^[[:space:]]*[a-zA-Z0-9_]+[[:space:]]*=[[:space:]]*"[^"]*"/ {
+        k = $1; v = $0; sub(/^[^"]*"/, "", v); sub(/".*$/, "", v); c[k] = v
+      }
+      END {
+        if (c["background"] == "" || c["foreground"] == "" || c["accent"] == "") exit 0
+        surf = (c["mode"] == "dark" && c["lighter_background"] != "") ? c["lighter_background"] : c["dark_background"]
+        surfAlt = (c["mode"] == "dark") ? c["dark_background"] : c["darker_background"]
+        printf "{\"name\":\"%s\",\"mode\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"accent\":\"%s\",\"muted\":\"%s\",\"surface\":\"%s\",\"surfaceAlt\":\"%s\",\"border\":\"%s\",\"danger\":\"%s\"}\n",
+          name, c["mode"], c["background"], c["foreground"], c["accent"], c["muted"], surf, surfAlt, c["color8"], c["red"]
+      }
+    ' "$f"
+  """) every 5m json optional
+
+  state eqEnabled = true persist
+  state mode = "rays" persist
+  state halo = true persist
+  state sens = 1.0 persist
+  state artLabel = true persist
+  state artBlend = false persist
+  state scrubSecPerRev = 36 persist
+  state rpm = 33 persist
+  state lastPlayerPkg = "" persist
+
+  let bands = range(24)
+  let silence = bands.map(i => 0)
+  state target = silence
+  state fast = silence
+  state sinceVisMsg = 3
+  state eqGain = 1
+  state posVal = 0
+  state discAngle = 0
+  state spinVel = 0
+  state armDeg = -6
+  state armLift = 0
+  state burstLeft = 0
+  state burstDir = 1
+  state seekLockLeft = 0
+  state seekLockPos = 0
+  state touchActive = false
+  state touchId = null
+  state touchMode = ""
+  state touchMoved = false
+  state scrubbing = false
+  state angleValid = false
+  state lastTouchAng = 0
+  state scrubStartPos = 0
+  state scrubPos = 0
+  state lastScrubDir = 1
+  state lastHapticStep = 0
+
+  state cur = null
+  state prevRec = null
+  state swapT = 10
+
+  let has = m != null && m.title != null
+  let song = has ? "${m.title}\n${m.artist ?? ""}" : ""
+  let swapping = swapT < 4.2
+  let allowed = m == null || m.available != false
+  let playing = has && m.playing == true
+  let canSeek = m.canSeek == true
+  let dur = max(0, num(m.duration, 0))
+  let title = m.title ?? ""
+  let artist = m.artist ?? m.app ?? ""
+  let bridgeInstalled = any(apps ?? [], a => a.package == "dev.visbridge")
+  let fresh = eqEnabled && vis.open == true && sinceVisMsg <= 2.5
+  let livePos = seekLockLeft > 0 ? seekLockPos : posVal
+  let shownPos = scrubbing && canSeek && dur > 0 ? scrubPos : livePos
+  let shownSeconds = floor(clamp(shownPos, 0, dur))
+  let totalSeconds = floor(dur)
+  let positionText = "${floor(shownSeconds / 60)}:${pad(shownSeconds % 60, 2, "0")} / ${floor(totalSeconds / 60)}:${pad(totalSeconds % 60, 2, "0")}"
+  let progress = dur > 0 ? clamp(shownPos / dur, 0, 1) : 0
+  let burstDur = 0.30
+  let rpmSpeed = rpm == 45 ? 270 : 200
+  let eqGainTarget = swapT < 3.8 || burstLeft > 0 ? 0 : (scrubbing ? 0.18 : 1)
+
+  // The deck Box and Canvas share the touch coordinate space.
+  let deckW = (tileWidth ?? 400) - 24
+  let deckH = max(1, (tileHeight ?? 300) - 24 - 8 - 44)
+  let R = min(deckH * 0.35, deckW * 0.215)
+  let cy = deckH / 2
+  let cx = deckW * 0.045 + R * 1.32
+  let rEqIn = R * 1.09
+  let rEqOut = R * 1.32
+  let eqColor = mix(accent, "#fff6ea", 0.32)
+  let k = R / 40
+  let px = cx + R * 1.56
+  let py = cy - R * 0.52
+  let armL = R * 1.52
+  let thRest = -6
+  let pivotDistance = R * sqrt(1.56 * 1.56 + 0.52 * 0.52)
+  let pivotAngle = atan2(1.56, -0.52)
+  let groove = R * (0.95 - 0.57 * progress)
+  let oldGroove = R * (0.95 - 0.57 * num(prevRec.p, 0))
+  let oldGrooveDeg = deg(acos(clamp((oldGroove * oldGroove - pivotDistance * pivotDistance - armL * armL) / (2 * armL * pivotDistance), -1, 1)) - pivotAngle)
+
+  let s1 = clamp(swapT / 0.35, 0, 1)
+  let armUp1 = s1 * s1 * (3 - 2 * s1)
+  let s2 = clamp((swapT - 0.35) / 0.55, 0, 1)
+  let armBack = s2 * s2 * (3 - 2 * s2)
+  let s3 = clamp((swapT - 0.9) / 0.2, 0, 1)
+  let armDown1 = s3 * s3 * (3 - 2 * s3)
+  let s4 = clamp((swapT - 0.5) / 0.5, 0, 1)
+  let oldOut = s4 * s4
+  let s5 = clamp((swapT - 0.9) / 0.6, 0, 1)
+  let sleeveIn = s5 * s5 * (3 - 2 * s5)
+  let s6 = clamp((swapT - 1.5) / 0.5, 0, 1)
+  let pullOut = s6 * s6 * (3 - 2 * s6)
+  let s7 = clamp((swapT - 2.0) / 0.5, 0, 1)
+  let sleeveOut = s7 * s7
+  let s8 = clamp((swapT - 2.1) / 0.6, 0, 1)
+  let settle = s8 * s8 * (3 - 2 * s8)
+  let s9 = clamp((swapT - 2.7) / 0.3, 0, 1)
+  let armUp2 = s9 * s9 * (3 - 2 * s9)
+  let s10 = clamp((swapT - 3.0) / 0.6, 0, 1)
+  let armOver = s10 * s10 * (3 - 2 * s10)
+  let s11 = clamp((swapT - 3.6) / 0.4, 0, 1)
+  let armDown2 = s11 * s11 * (3 - 2 * s11)
+  let grooveDeg = has ? deg(acos(clamp((groove * groove - pivotDistance * pivotDistance - armL * armL) / (2 * armL * pivotDistance), -1, 1)) - pivotAngle) : thRest
+  let targetArmDeg = !swapping ? grooveDeg : swapT < 3
+    ? (prevRec == null ? thRest : lerp(oldGrooveDeg, thRest, armBack))
+    : lerp(thRest, grooveDeg, armOver)
+  let labelR = R * 0.34
+  let swapLift = (prevRec != null ? armUp1 - armDown1 : 0) + (cur != null ? armUp2 - armDown2 : 0)
+  let S = R * 2.12
+  let sx = -S / 2 - 6 + (cx + S / 2 + 6) * (sleeveIn - sleeveOut)
+  let rx = swapT < 1.5 ? sx : cx + R * 0.8 * (pullOut - settle)
+  let up = 1 - settle
+  let sc = 1 + 0.06 * up
+  let lr = labelR * sc
+  let ox = cx - (cx + R * 1.3) * oldOut
+  let osc = 1 + 0.05 * min(1, swapT / 0.5)
+  let olr = labelR * osc
+
+  let buttonW = 24 * k
+  let buttonH = 9 * k
+  let bx = deckW * 0.965 - 26 * k
+  let by = deckH * 0.955 - 11 * k
+  let rpmButtonR = 3.1 * k
+  let rpmHitR = max(12, rpmButtonR + 6)
+  let rpmY = by - 6 * k
+  let rpm33X = bx + 3 * k
+  let rpm45X = bx + 12 * k
+
+  let labels = [
+    ["#c0392b", "#fbeee6"], ["#f1c40f", "#2b2205"], ["#1f3a5f", "#e8eef5"], ["#ecebe4", "#222222"],
+    ["#6c3483", "#f5eef8"], ["#117a65", "#e8f8f5"], ["#e67e22", "#2a1605"], ["#212121", "#e0c068"]
+  ]
+  let labelIndex = floor(hash(title, m.artist ?? "") * len(labels))
+  let side = hash(m.album ?? "", title) < 0.5 ? "B" : "A"
+  let speedLabel = rpm == 45 ? "45" : "33⅓"
+
+  let eqMoving = any(fast, v => v > 0) || (playing && fresh && any(target, v => v > 0.004))
+  let armMoving = abs(armDeg - targetArmDeg) > 0.1 || armLift > 0.01
+  let discMoving = spinVel != 0 || burstLeft > 0 || scrubbing || seekLockLeft > 0 || touchActive
+  let gainMoving = abs(eqGain - eqGainTarget) > 0.01
+  let needsAnim = swapping || playing || discMoving || armMoving || eqMoving || gainMoving
+  fps: needsAnim ? 60 : 0
+
+  when vis.open {
+    if omarchyTheme != null { send(vis, {type: "theme", theme: omarchyTheme}) }
+  }
+  when !vis.open {
+    target = silence
+    sinceVisMsg = 3
+  }
+  when !eqEnabled {
+    target = silence
+    sinceVisMsg = 3
+  }
+  when !playing {
+    target = silence
+    sinceVisMsg = 3
+  }
+  on omarchyTheme first {
+    if vis.open && value != null { send(vis, {type: "theme", theme: value}) }
+  }
+  on vis each {
+    if eqEnabled && playing && value != null && value[0] != null && len(value) >= 24 {
+      target = bands.map(i => clamp(num(value[i], 0), 0, 1))
+      sinceVisMsg = 0
+    }
+  }
+
+  on m first {
+    if value != null && value.package != null && value.package != "" {
+      lastPlayerPkg = value.package
+    }
+    let positionChanged = value.position != old.position
+    let initial = old == null
+    let previousSong = old.title == null ? "" : "${old.title}\n${old.artist ?? ""}"
+    let trackChanged = initial || song != previousSong
+    if trackChanged {
+      let oldDur = num(old.duration, 0)
+      let outgoing = cur == null ? null : merge(cur, {p: clamp(livePos / max(1, oldDur), 0, 1), angle: discAngle})
+      prevRec = outgoing
+      cur = has ? {title: title, artist: artist, k: labelIndex, side: side, art: m.art} : null
+      swapT = initial ? 10 : outgoing != null ? 0 : has ? 0.9 : 10
+      eqGain = initial ? 1 : 0
+      spinVel = 0
+      discAngle = 0
+      seekLockLeft = 0
+      burstLeft = 0
+      scrubbing = false
+      if touchMode == "disc" { touchMode = "" }
+    } else if has && (cur.art != m.art || cur.artist != artist || cur.side != side) {
+      cur = merge(cur, {art: m.art, artist: artist, side: side})
+    }
+    if trackChanged || positionChanged {
+      let newDur = max(0, num(value.duration, 0))
+      let rawPos = max(0, num(value.position, 0))
+      let reported = newDur > 0 ? min(newDur, rawPos) : rawPos
+      if seekLockLeft <= 0 || abs(reported - seekLockPos) <= 2.5 {
+        posVal = reported
+        if initial {
+          let firstGroove = R * (0.95 - 0.57 * clamp(reported / max(1, newDur), 0, 1))
+          armDeg = has ? deg(acos(clamp((firstGroove * firstGroove - pivotDistance * pivotDistance - armL * armL) / (2 * armL * pivotDistance), -1, 1)) - pivotAngle) : thRest
+        }
+        seekLockLeft = 0
+      }
+    }
+  }
+
+  every frame {
+    if swapping { swapT = min(10, swapT + dt) }
+    if playing {
+      let advanced = livePos + max(0, num(m.speed, 1)) * dt
+      let nextPos = dur > 0 ? min(dur, advanced) : advanced
+      posVal = nextPos
+      if seekLockLeft > 0 { seekLockPos = nextPos }
+    }
+    if seekLockLeft > 0 {
+      seekLockLeft = max(0, seekLockLeft - dt)
+    }
+
+    if sinceVisMsg <= 2.5 { sinceVisMsg = sinceVisMsg + dt }
+    if eqMoving {
+      let spectrum = playing && fresh ? target : silence
+      let attack = min(1, dt * 30)
+      let decay = min(1, dt * 8)
+      fast = bands.map(i => spectrum[i] <= 0.004 && fast[i] * (1 - decay) <= 0.004
+        ? 0 : lerp(fast[i], spectrum[i], spectrum[i] > fast[i] ? attack : decay))
+    }
+    if gainMoving {
+      let easedGain = lerp(eqGain, eqGainTarget, min(1, dt * 16))
+      eqGain = abs(easedGain - eqGainTarget) <= 0.01 ? eqGainTarget : easedGain
+    }
+
+    if swapT < 3.8 {
+      spinVel = 0
+    } else if !touchActive || touchMode != "disc" {
+      let baseVel = playing ? rpmSpeed : 0
+      if burstLeft > 0 {
+        let easeOut = pow(burstLeft / burstDur, 2)
+        spinVel = burstDir > 0 ? baseVel + 720 * easeOut : lerp(-640, baseVel, 1 - easeOut)
+        burstLeft = max(0, burstLeft - dt)
+      } else if playing {
+        spinVel = lerp(spinVel, baseVel, min(1, dt * 8))
+      } else if spinVel != 0 {
+        let slowed = spinVel * max(0, 1 - dt * 2.8)
+        spinVel = abs(slowed) < 1.5 ? 0 : slowed
+      }
+      if spinVel != 0 { discAngle = (discAngle + spinVel * dt) % 360 }
+    }
+
+    if swapping {
+      armDeg = targetArmDeg
+      armLift = swapLift
+    } else if armMoving {
+      let armNext = lerp(armDeg, targetArmDeg, min(1, dt * (scrubbing ? 18 : 8)))
+      armDeg = abs(armNext - targetArmDeg) <= 0.1 ? targetArmDeg : armNext
+      armLift = 0
+    }
+  }
+
+  // Precompute the direction and FFT interpolation for each mark.
+  let markCount = mode == "dots" ? 56 : 72
+  let marks = range(markCount).map(i => {
+    x: sin(i * 2 * pi / markCount),
+    y: -cos(i * 2 * pi / markCount),
+    band: 23 * (1 - abs(1 - 2 * i / markCount))
+  })
+
+  component Key(kind, down = false) {
+    Box {
+      width: 48
+      height: 40
+      onTap: { haptic(); media(kind) }
+      Canvas {
+        let cx = width / 2
+        let cy = height / 2
+        let d = min(height, 36)
+        rect(1, down ? 4 : 1, width - 2, height - 5, radius: 4 * corners, fill: down ? alpha(accent, 0.25) : alpha(foreground, 0.08), stroke: alpha(muted, 0.5), width: 1)
+        if !down {
+          rect(1, height - 5, width - 2, 4, radius: 2 * corners, fill: alpha(muted, 0.3))
+        }
+        translate(0, down ? 1.5 : -1) {
+          if kind == "toggle" {
+            if playing {
+              rect(cx - d * 0.16, cy - d * 0.18, d * 0.11, d * 0.36, radius: 1, fill: foreground)
+              rect(cx + d * 0.05, cy - d * 0.18, d * 0.11, d * 0.36, radius: 1, fill: foreground)
+            } else {
+              path([[cx - d * 0.12, cy - d * 0.2], [cx + d * 0.2, cy], [cx - d * 0.12, cy + d * 0.2]], closed: true, fill: foreground)
+            }
+          } else {
+            let dir = kind == "next" ? 1 : -1
+            for j in range(2) {
+              let o = (j * 0.22 - 0.11) * d * dir
+              path([[cx + o - d * 0.11 * dir, cy - d * 0.17], [cx + o + d * 0.11 * dir, cy], [cx + o - d * 0.11 * dir, cy + d * 0.17]], closed: true, fill: foreground)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component SettingPill(setting, caption, selected, choice = null) {
+    Box {
+      padding: [12, 9]
+      radius: 16
+      align: center
+      background: selected ? accent : background
+      onTap: {
+        if setting == "shape" { mode = choice }
+        else if setting == "scrub" { scrubSecPerRev = choice }
+        else if setting == "halo" { halo = !halo }
+        else if setting == "labelArt" { artLabel = !artLabel }
+        else if setting == "deckArt" { artBlend = !artBlend }
+        else if setting == "eqEnabled" { eqEnabled = !eqEnabled }
+      }
+      Text { text: caption; style: label; align: center; bold: selected; color: selected ? background : foreground; maxLines: 1 }
+    }
+  }
+
+  Column {
+    gap: 8
+
+    Box {
+      weight: 1
+      align: topStart
+      radius: 6 * corners
+      fill: width
+      clip: true
+      Box {
+        fill: true
+        align: topStart
+        background: linear(0, 0, 1, 1, ["#5a3a22", "#7b5233", "#5d3c23", "#6e4a2e"])
+        for i in range(6) {
+          Box {
+            fill: width
+            height: 0.6
+            offset: [0, deckH * (i + 0.5) / 6]
+            background: "#2a17084d"
+          }
+        }
+        Box {
+          width: deckW * 0.964
+          height: deckH * 0.94
+          offset: [deckW * 0.018, deckH * 0.03]
+          radius: 3
+          clip: true
+          border: 0.8
+          borderColor: "#ffffff1f"
+          background: linear(0, 0, 0, 1, ["#2e2f33", "#1b1c1f", "#141518"])
+          if artBlend && m.art != null {
+            Image { src: m.art; fit: cover; fill: true; opacity: 0.14 }
+          }
+        }
+        Box {
+          width: deckW * 0.94
+          height: 0.6
+          offset: [deckW * 0.03, deckH * 0.035]
+          background: "#ffffff26"
+        }
+      }
+
+      if cur != null && cur.art != null && swapT >= 2.0 && swapT < 2.5 {
+          Box {
+            width: S
+            height: S
+            clip: true
+            offset: [sx - S / 2, cy - S / 2]
+            border: 0.8
+            borderColor: "#00000060"
+            Image { src: cur.art; fit: cover; fill: true }
+            Box { fill: true; background: linear(0, 0, 1, 1, ["#ffffff22", "#ffffff00", "#00000030"]) }
+          }
+      }
+
+      Canvas {
+        fill: true
+        let eqLevel = avg(fast) * eqGain
+        let crown = mode == "crown"
+        let dots = mode == "dots"
+        let eqBase = crown ? (rEqIn + rEqOut) / 2 : rEqIn
+        if eqEnabled || eqLevel > 0.002 {
+          circle(cx, cy, eqBase, stroke: alpha(eqColor, 0.20), width: 0.75)
+        }
+        if eqLevel > 0.002 {
+          if halo {
+            circle(cx, cy, eqBase, stroke: alpha(eqColor, min(0.23, eqLevel * 0.45)), width: max(2, 5 * k))
+          }
+          let rayWidth = max(0.8, k * 0.85)
+          let strength = clamp(sens, 0.5, 2) * eqGain
+          let eqSpan = rEqOut - eqBase
+          for mark in marks {
+            let bin = floor(mark.band)
+            let nextBin = min(23, bin + 1)
+            let amp = clamp(lerp(fast[bin], fast[nextBin], mark.band - bin) * strength, 0, 1)
+            if amp > 0.01 {
+              let ink = alpha(eqColor, 0.35 + amp * 0.65)
+              let outer = eqBase + amp * eqSpan
+              if dots {
+                circle(cx + mark.x * outer, cy + mark.y * outer, rayWidth * 0.75, fill: ink)
+              } else {
+                let inner = crown ? eqBase - amp * eqSpan : eqBase
+                line(cx + mark.x * inner, cy + mark.y * inner, cx + mark.x * outer, cy + mark.y * outer, stroke: ink, width: rayWidth, cap: round)
+              }
+            }
+          }
+        }
+
+        circle(cx + 1.8 * k, cy + 2.8 * k, R * 1.06, fill: "#00000080")
+        circle(cx, cy, R * 1.05, fill: radial(cx - R * 0.3, cy - R * 0.4, R * 1.6, ["#e9ebee", "#a9adb3", "#6f747b"]))
+        let strobeAngle = rad(discAngle)
+        for i in range(36) {
+          let a = strobeAngle + i * pi / 18
+          circle(cx + R * 1.025 * cos(a), cy + R * 1.025 * sin(a), 0.54 * k, fill: "#303236")
+        }
+
+        let lab = labels[cur.k ?? 0]
+        let artist = cur.artist ?? ""
+        let title = cur.title ?? ""
+        let oldLab = labels[prevRec.k ?? 0]
+
+        // The old record, lifted and slid off to the left.
+        if prevRec != null && oldOut < 1 {
+          circle(ox + (3 + 6 * osc) * k * 0.4, cy + (4 + 8 * osc) * k * 0.4, R * osc, fill: "#00000066")
+          circle(ox, cy, R * osc, fill: radial(ox, cy, R * osc, ["#1a1a1a", "#0c0c0c", "#161616"]))
+          if !artLabel || prevRec.art == null {
+            circle(ox, cy, olr, fill: oldLab[0])
+            circle(ox, cy, olr, stroke: "#ffffff38", width: 0.7)
+          }
+          for g in range(14) {
+            circle(ox, cy, R * osc * (0.38 + g * 0.58 / 13), stroke: g % 4 == 3 ? "#ffffff18" : "#ffffff09", width: 0.6)
+          }
+        }
+
+        if cur != null && swapT >= 2.0 && swapT < 2.5 {
+          if cur.art == null {
+            rect(sx - S / 2 + 6 * k, cy - S / 2 + 8 * k, S, S, radius: 1, fill: "#00000080")
+            rect(sx - S / 2, cy - S / 2, S, S, fill: linear(sx - S / 2, cy - S / 2, sx + S / 2, cy + S / 2, [lab[0], mix(lab[0], "#000000", 0.55)]))
+            text(len(title) > 16 ? sub(title, 0, 15) + "…" : title, sx, cy - R * 0.1, size: R * 0.14, color: lab[1], align: center, bold: true)
+            text(len(artist) > 22 ? sub(artist, 0, 21) + "…" : artist, sx, cy + R * 0.12, size: R * 0.09, color: alpha(lab[1], 0.85), align: center)
+            rect(sx - S / 2, cy - S / 2, S, S, fill: linear(sx - S / 2, cy - S / 2, sx + S / 2, cy + S / 2, ["#ffffff22", "#ffffff00", "#00000030"]))
+            rect(sx - S / 2, cy - S / 2, S, S, stroke: "#00000060", width: 0.8)
+          } else {
+            // Only the exposed edges of the shadow belong above the native sleeve.
+            let right = sx + S / 2
+            let bottom = cy + S / 2
+            rect(right, cy - S / 2 + 8 * k, 6 * k, S, fill: "#00000080")
+            rect(sx - S / 2 + 6 * k, bottom, S - 6 * k, 8 * k, fill: "#00000080")
+          }
+        }
+
+        if cur != null && swapT >= 0.9 {
+          let sh = (2 + 9 * up) * k * 0.45
+          circle(rx + sh, cy + sh * 1.3, R * sc, fill: "#00000073")
+          circle(rx, cy, R * sc, fill: radial(rx, cy, R * sc, ["#1c1c1c", "#0b0b0b", "#171717"]))
+          circle(rx, cy, R * sc * 0.995, stroke: "#ffffff24", width: 0.8)
+          circle(rx, cy, R * sc * 0.345, fill: "#0a0a0a")
+          if !artLabel || cur.art == null {
+            // Label text fits the label: each line's room is the chord of the label's circle at
+            // its height, less a margin; the size shrinks to fit, down to a floor, and only past
+            // that is the line cut. A letter is taken as 0.62 of the size wide.
+            let tW = 2 * sqrt(lr * lr - (R * sc * 0.15) * (R * sc * 0.15)) * 0.86
+            let aW = 2 * sqrt(lr * lr - (R * sc * 0.14) * (R * sc * 0.14)) * 0.86
+            let tSz = clamp(tW / (max(len(title), 1) * 0.62), R * 0.034, R * 0.075)
+            let aSz = clamp(aW / (max(len(artist), 1) * 0.62), R * 0.03, R * 0.06)
+            let tN = floor(tW / (tSz * 0.62))
+            let aN = floor(aW / (aSz * 0.62))
+            rotate(discAngle, rx, cy) {
+              circle(rx, cy, lr, fill: radial(rx - R * 0.08, cy - R * 0.1, R * 0.4, [mix(lab[0], "#ffffff", 0.15), lab[0], mix(lab[0], "#000000", 0.2)]))
+              circle(rx, cy, R * sc * 0.3, stroke: alpha(lab[1], 0.35), width: 0.4)
+              text(len(title) > tN ? sub(title, 0, tN - 1) + "…" : title, rx, cy - R * sc * 0.15, size: tSz, color: lab[1], align: center, bold: true)
+              text(len(artist) > aN ? sub(artist, 0, aN - 1) + "…" : artist, rx, cy + R * sc * 0.14, size: aSz, color: alpha(lab[1], 0.85), align: center)
+              text("SIDE ${cur.side} · ${speedLabel} RPM", rx, cy + R * sc * 0.235, size: R * sc * 0.034, color: alpha(lab[1], 0.7), align: center)
+              rect(rx - R * 0.22, cy - R * 0.045, R * 0.13, R * 0.008, fill: alpha(lab[1], 0.5))
+              rect(rx + R * 0.09, cy - R * 0.045, R * 0.13, R * 0.008, fill: alpha(lab[1], 0.5))
+            }
+            circle(rx, cy, lr, stroke: "#ffffff38", width: 0.7)
+          }
+          for g in range(14) {
+            circle(rx, cy, R * sc * (0.38 + g * 0.58 / 13), stroke: g % 4 == 3 ? "#ffffff18" : "#ffffff09", width: 0.6)
+          }
+        }
+
+        if cur != null && cur.art != null && swapT >= 0.9 && swapT < 2.0 {
+          rect(sx - S / 2 + 6 * k, cy - S / 2 + 8 * k, S, S, radius: 1, fill: "#00000080")
+        }
+      }
+
+      if prevRec != null && oldOut < 1 && artLabel && prevRec.art != null {
+        Box {
+          width: 2 * olr
+          height: 2 * olr
+          radius: olr
+          clip: true
+          offset: [ox - olr, cy - olr]
+          rotation: prevRec.angle
+          border: 0.7
+          borderColor: "#ffffff38"
+          Image { src: prevRec.art; fit: cover; fill: true }
+        }
+      }
+      if cur != null && swapT >= 0.9 && artLabel && cur.art != null {
+        Box {
+          width: 2 * lr
+          height: 2 * lr
+          radius: lr
+          clip: true
+          offset: [rx - lr, cy - lr]
+          rotation: discAngle
+          border: 0.7
+          borderColor: "#ffffff38"
+          Image { src: cur.art; fit: cover; fill: true }
+        }
+      }
+      if cur != null && cur.art != null && swapT >= 0.9 && swapT < 2.0 {
+          Box {
+            width: S
+            height: S
+            clip: true
+            offset: [sx - S / 2, cy - S / 2]
+            border: 0.8
+            borderColor: "#00000060"
+            Image { src: cur.art; fit: cover; fill: true }
+            Box { fill: true; background: linear(0, 0, 1, 1, ["#ffffff22", "#ffffff00", "#00000030"]) }
+          }
+      }
+
+      Canvas {
+        fill: true
+        onTouch: {
+          if !touchActive && len(touches) > 0 {
+            let t = touches[0]
+            let dx = t.x - cx
+            let dy = t.y - cy
+            let dist = sqrt(dx * dx + dy * dy)
+            touchActive = true
+            touchId = t.id
+            touchMoved = false
+            let speedX = abs(t.x - rpm33X) <= abs(t.x - rpm45X) ? rpm33X : rpm45X
+            let inSpeed = pow(t.x - speedX, 2) + pow(t.y - rpmY, 2) <= rpmHitR * rpmHitR
+            let inStart = t.x >= bx - 6 && t.x <= bx + buttonW + 6 && t.y >= by - 6 && t.y <= by + buttonH + 6
+            if inStart && (!inSpeed || t.y >= (rpmY + by) / 2) {
+              touchMode = "startStop"
+            } else if inSpeed {
+              touchMode = speedX == rpm33X ? "rpm33" : "rpm45"
+            } else if dist <= R * 1.28 {
+              if !has {
+                touchMode = "discEmpty"
+              } else {
+                touchMode = swapT < 3.6 ? "discTap" : "disc"
+                angleValid = dist >= 12
+                lastTouchAng = deg(atan2(dy, dx))
+                scrubStartPos = livePos
+                scrubPos = livePos
+                lastScrubDir = 1
+                lastHapticStep = floor(livePos / 2)
+                burstLeft = 0
+              }
+            }
+          } else if touchActive && len(touches) > 0 {
+            let t = find(touches, finger => finger.id == touchId)
+            if t == null {
+              // The controlling finger lifted while another is still down.
+              touchMoved = true
+            } else {
+              let dxStart = t.x - t.startX
+              let dyStart = t.y - t.startY
+              let moved = dxStart * dxStart + dyStart * dyStart > 64
+              if touchMode == "startStop" && (t.x < bx - 6 || t.x > bx + buttonW + 6 || t.y < by - 6 || t.y > by + buttonH + 6) {
+                touchMoved = true
+              }
+              if touchMode == "rpm33" || touchMode == "rpm45" {
+                let rpmX = touchMode == "rpm33" ? rpm33X : rpm45X
+                if pow(t.x - rpmX, 2) + pow(t.y - rpmY, 2) > rpmHitR * rpmHitR {
+                  touchMoved = true
+                }
+              }
+              if (touchMode == "discTap" || touchMode == "discEmpty") && moved { touchMoved = true }
+              if touchMode == "disc" {
+                if moved {
+                  touchMoved = true
+                  scrubbing = true
+                }
+                let dx = t.x - cx
+                let dy = t.y - cy
+                if dx * dx + dy * dy >= 144 {
+                  let ang = deg(atan2(t.y - cy, t.x - cx))
+                  if angleValid && scrubbing {
+                    let dAng = ((ang - lastTouchAng + 180) % 360) - 180
+                    discAngle = (discAngle + dAng) % 360
+                    if has && dur > 0 && canSeek {
+                      let nextPos = clamp(scrubPos + dAng * (scrubSecPerRev / 360), 0, dur)
+                      let step = floor(nextPos / 2)
+                      scrubPos = nextPos
+                      if abs(dAng) > 0.25 { lastScrubDir = dAng > 0 ? 1 : -1 }
+                      if step != lastHapticStep {
+                        lastHapticStep = step
+                        haptic("light")
+                      }
+                    }
+                  }
+                  // Keep the down angle until the drag begins, then re-anchor after crossing the spindle.
+                  if scrubbing || !angleValid { lastTouchAng = ang }
+                  angleValid = true
+                } else {
+                  angleValid = false
+                }
+              }
+            }
+          } else if touchActive {
+            if touchMode == "startStop" && !touchMoved {
+              haptic("medium")
+              media("toggle")
+            } else if touchMode == "rpm33" && !touchMoved {
+              rpm = 33
+              haptic("light")
+            } else if touchMode == "rpm45" && !touchMoved {
+              rpm = 45
+              haptic("light")
+            } else if touchMode == "discEmpty" && !touchMoved && !has {
+              haptic("medium")
+              if allowed && lastPlayerPkg != "" { androidApp(lastPlayerPkg) }
+              else { media("open") }
+            } else if touchMode == "disc" || touchMode == "discTap" {
+              if !touchMoved {
+                haptic("medium")
+                media("toggle")
+              } else if scrubbing && has && dur > 0 && canSeek {
+                seekLockPos = scrubPos
+                seekLockLeft = 0.48
+                posVal = scrubPos
+                burstDir = abs(scrubPos - scrubStartPos) > 0.2 ? (scrubPos > scrubStartPos ? 1 : -1) : lastScrubDir
+                burstLeft = burstDur
+                media("seek", scrubPos)
+                haptic("medium")
+              }
+            }
+            touchActive = false
+            touchId = null
+            touchMode = ""
+            scrubbing = false
+            touchMoved = false
+          }
+        }
+
+        if prevRec != null && oldOut < 1 {
+          circle(ox, cy, 1.2 * k, fill: "#0b0b0b")
+        }
+        if cur != null && swapT >= 2.0 {
+          if artLabel && cur.art != null {
+            circle(rx, cy, lr * 0.91, stroke: "#ffffff30", width: 0.4)
+          }
+          circle(rx, cy, 1.3 * k, fill: "#0b0b0b")
+          // Light on the vinyl: two still wedges of sheen that the grooves turn through.
+          if up <= 0.01 {
+            arc(rx, cy, R * sc * 0.99, 300, 28, fill: radial(rx, cy, R, ["#ffffff00", "#ffffff10", "#ffffff22"]))
+            arc(rx, cy, R * sc * 0.99, 120, 28, fill: radial(rx, cy, R, ["#ffffff00", "#ffffff08", "#ffffff14"]))
+          } else if up < 1 {
+            layer(1 - up) {
+              arc(rx, cy, R * sc * 0.99, 300, 28, fill: radial(rx, cy, R, ["#ffffff00", "#ffffff10", "#ffffff22"]))
+              arc(rx, cy, R * sc * 0.99, 120, 28, fill: radial(rx, cy, R, ["#ffffff00", "#ffffff08", "#ffffff14"]))
+            }
+          }
+        }
+
+        if cur != null && cur.art == null && swapT >= 0.9 && swapT < 2.0 {
+          let lab = labels[cur.k ?? 0]
+          let artist = cur.artist ?? ""
+          let title = cur.title ?? ""
+          rect(sx - S / 2 + 6 * k, cy - S / 2 + 8 * k, S, S, radius: 1, fill: "#00000080")
+          rect(sx - S / 2, cy - S / 2, S, S, fill: linear(sx - S / 2, cy - S / 2, sx + S / 2, cy + S / 2, [lab[0], mix(lab[0], "#000000", 0.55)]))
+          text(len(title) > 16 ? sub(title, 0, 15) + "…" : title, sx, cy - R * 0.1, size: R * 0.14, color: lab[1], align: center, bold: true)
+          text(len(artist) > 22 ? sub(artist, 0, 21) + "…" : artist, sx, cy + R * 0.12, size: R * 0.09, color: alpha(lab[1], 0.85), align: center)
+          rect(sx - S / 2, cy - S / 2, S, S, fill: linear(sx - S / 2, cy - S / 2, sx + S / 2, cy + S / 2, ["#ffffff22", "#ffffff00", "#00000030"]))
+          rect(sx - S / 2, cy - S / 2, S, S, stroke: "#00000060", width: 0.8)
+        }
+
+        // The spindle, when the platter is bare.
+        if cur == null || swapT < 2.5 {
+          circle(cx, cy, 2.2 * k, fill: radial(cx - 0.6 * k, cy - 0.6 * k, 2.6 * k, ["#ffffff", "#9aa0a6", "#55595e"]))
+        }
+
+        // The tone arm: its base, the rest it parks on, and the arm, which casts a shadow that
+        // moves away as it lifts.
+        let restX = px + armL * 0.8 * sin(rad(6))
+        let restY = py + armL * 0.8 * cos(rad(6))
+        circle(restX + 1.5 * k, restY + 2 * k, 2.6 * k, fill: "#00000070")
+        circle(restX, restY, 2.4 * k, fill: radial(restX - 0.8 * k, restY - 0.8 * k, 3 * k, ["#cfd2d6", "#6d7177", "#3a3d41"]))
+        rect(restX - 2.6 * k, restY - 0.8 * k, 5.2 * k, 1.6 * k, radius: 0.5 * k, fill: "#1d1e21")
+        circle(px + 2 * k, py + 3 * k, 9 * k, fill: "#00000070")
+        circle(px, py, 9 * k, fill: radial(px - 3 * k, py - 3 * k, 11 * k, ["#f1f2f4", "#a7abb1", "#5c6066"]))
+        circle(px, py, 9 * k, stroke: "#00000050", width: 0.5)
+        circle(px, py, 6 * k, fill: "#26282b")
+        circle(px, py, 6 * k, stroke: "#ffffff30", width: 0.5)
+        // The height dial and the anti-skate knob beside the base.
+        circle(px + 13 * k, py - 4 * k, 3 * k, fill: radial(px + 12 * k, py - 5 * k, 4 * k, ["#dadde1", "#7c8086"]))
+        line(px + 13 * k, py - 4 * k, px + 13 * k, py - 6.6 * k, stroke: "#222", width: 0.6)
+        let sh = (1.5 + armLift * 5) * k
+        translate(sh, sh * 1.3) {
+          rotate(armDeg, px, py) {
+            layer(0.42) {
+              rect(px - 0.8 * k, py - 0.2 * armL, 1.6 * k, armL * 1.02, fill: "#000000")
+              rotate(20, px, py + armL * 0.84) { rect(px - 2.6 * k, py + armL * 0.84, 5.2 * k, armL * 0.17, radius: 0.6 * k, fill: "#000000") }
+              rect(px - 3.4 * k, py - 0.3 * armL, 6.8 * k, armL * 0.13, radius: 1 * k, fill: "#000000")
+            }
+          }
+        }
+        scale(1 + armLift * 0.025, 1 + armLift * 0.025, px, py) {
+          rotate(armDeg, px, py) {
+            // Counterweight, the tube and the headshell with its cartridge and finger lift.
+            rect(px - 3.4 * k, py - 0.3 * armL, 6.8 * k, armL * 0.13, radius: 1 * k, fill: linear(px - 3.4 * k, 0, px + 3.4 * k, 0, ["#3a3c40", "#a0a4aa", "#2c2e31"]))
+            for r in range(4) {
+              line(px - 3.4 * k, py - 0.28 * armL + r * armL * 0.03, px + 3.4 * k, py - 0.34 * armL + r * armL * 0.03, stroke: "#00000040", width: 0.4)
+            }
+            rect(px - 0.8 * k, py - 0.22 * armL, 1.6 * k, armL * 1.04, radius: 0.8 * k, fill: linear(px - 0.8 * k, 0, px + 0.8 * k, 0, ["#7c8187", "#f6f7f9", "#9aa0a6", "#5f646a"]))
+            rect(px - 1.4 * k, py - 0.05 * armL, 2.8 * k, armL * 0.06, radius: 0.4 * k, fill: "#1e1f22")
+            rotate(20, px, py + armL * 0.84) {
+              rect(px - 2.6 * k, py + armL * 0.84, 5.2 * k, armL * 0.17, radius: 0.6 * k, fill: linear(px - 2.6 * k, 0, px + 2.6 * k, 0, ["#141414", "#3a3a3a", "#101010"]))
+              rect(px - 1.9 * k, py + armL * 0.9, 3.8 * k, armL * 0.09, radius: 0.3 * k, fill: linear(px - 1.9 * k, 0, px + 1.9 * k, 0, ["#8a1f1f", "#d23b3b", "#7a1717"]))
+              path([[px + 2.6 * k, py + armL * 0.86], [px + 3.8 * k, py + armL * 0.857], [px + 4.6 * k, py + armL * 0.847], [px + 5.2 * k, py + armL * 0.83]], stroke: "#bfc3c8", width: 0.8 * k)
+            }
+          }
+        }
+
+        rect(bx, by, 24 * k, 9 * k, radius: 1.5 * k, fill: linear(0, by, 0, by + 9 * k, ["#d9dce0", "#8e9298"]))
+        rect(bx, by, 24 * k, 9 * k, radius: 1.5 * k, stroke: "#00000080", width: 0.5)
+        text("START · STOP", bx + 12 * k, by + 4.5 * k, size: 2.3 * k, color: "#2a2c30", align: center, bold: true)
+        for sp, i in ["33", "45"] {
+          let qx = bx + 3 * k + i * 9 * k
+          circle(qx, by - 6 * k, rpmButtonR, fill: radial(qx - k, by - 7 * k, 4 * k, ["#e4e6e9", "#7f838a"]))
+          if rpm == num(sp, 33) { circle(qx, rpmY, rpmButtonR, stroke: eqColor, width: 1.2) }
+          text(sp, qx, by - 6 * k, size: 2.2 * k, color: "#222", align: center, bold: true)
+        }
+        circle(bx + 21 * k, by - 6 * k, 1.6 * k, fill: playing ? "#ff3b30" : "#4a1a18")
+        if playing {
+          circle(bx + 21 * k, by - 6 * k, 3.4 * k, fill: radial(bx + 21 * k, by - 6 * k, 3.4 * k, ["#ff3b3066", "#ff3b3000"]))
+        }
+        text("OWL-1200 · DIRECT DRIVE", deckW * 0.965 - 14 * k, deckH * 0.08, size: 2.4 * k, color: "#ffffff66", align: end, bold: true)
+
+        if (scrubbing || seekLockLeft > 0) && has && dur > 0 && canSeek {
+          let delta = floor(abs(shownPos - scrubStartPos))
+          let signText = shownPos < scrubStartPos ? "-" : "+"
+          let deltaText = "${signText}${floor(delta / 60)}:${pad(delta % 60, 2, "0")}"
+          let badgeY = max(18, cy - R * 0.77)
+          let badgeW = max(126, len(positionText) * 8 + 22)
+          let badgeX = clamp(cx, badgeW / 2 + 5, deckW - badgeW / 2 - 5)
+          rect(badgeX - badgeW / 2, badgeY - 15, badgeW, 36, radius: 7, fill: "#101115f2", stroke: accent, width: 0.8)
+          text(positionText, badgeX, badgeY - 4, size: 12, color: "#f4f4f5", align: center, bold: true, font: mono)
+          text(deltaText, badgeX, badgeY + 10, size: 10, color: mix(accent, "#ffffff", 0.30), align: center, font: mono)
+        }
+      }
+      Box {
+        width: 26
+        height: 26
+        align: center
+        offset: [deckW - 30, 4]
+        onTap: screen()
+        Text { text: "⚙"; fontSize: 15; color: "#ffffff70"; align: center }
+      }
+    }
+
+    Row {
+      height: 44
+      fill: width
+      align: center
+      gap: 6
+      Column {
+        weight: 1
+        gap: 0
+        onTap: {
+          if !has && allowed && lastPlayerPkg != "" { androidApp(lastPlayerPkg) }
+          else { media("open") }
+        }
+        Text { text: has ? title : str.empty; bold: true; style: body; maxLines: 1 }
+        Row {
+          gap: 6
+          align: center
+          Text { text: allowed ? (has ? artist : str.playerHint) : str.permission; weight: 1; color: muted; style: small; maxLines: 1 }
+          if has && dur > 0 {
+            Text { text: positionText; color: muted; style: small; font: mono; maxLines: 1 }
+          }
+        }
+      }
+      Key { kind: "previous" }
+      Key { kind: "toggle"; down: playing }
+      Key { kind: "next" }
+    }
+  }
+
+  screen {
+    title: str.settingsTitle
+    Column {
+      scroll: true
+      padding: 16
+      gap: 16
+
+      Column {
+        padding: 14
+        gap: 10
+        radius: 10
+        background: surface
+        Text {
+          text: !eqEnabled ? str.eqDisabled : !bridgeInstalled ? str.bridgeNotInstalled : !vis.open ? str.bridgeNotRunning : str.bridgeConnected
+          style: small
+          color: !eqEnabled ? muted : bridgeInstalled && vis.open ? green : red
+          bold: eqEnabled
+        }
+        Row {
+          align: center
+          Text { text: str.equalizer; style: body; bold: true; weight: 1 }
+          SettingPill { setting: "eqEnabled"; caption: eqEnabled ? str.onLabel : str.offLabel; selected: eqEnabled; width: 70 }
+        }
+        Column {
+          gap: 10
+          opacity: eqEnabled && vis.open ? 1 : 0.42
+          Text { text: str.eqShape; style: body; bold: true }
+          Row {
+            gap: 6
+            for shape, i in ["rays", "crown", "dots"] {
+              SettingPill {
+                setting: "shape"
+                choice: shape
+                caption: [str.rays, str.crown, str.dots][i]
+                selected: mode == shape
+                weight: 1
+              }
+            }
+          }
+          Row {
+            align: center
+            Text { text: str.halo; weight: 1 }
+            SettingPill { setting: "halo"; caption: halo ? str.onLabel : str.offLabel; selected: halo; width: 70 }
+          }
+          Row {
+            align: center
+            Text { text: str.sensitivity; weight: 1 }
+            Text { text: "${round(sens * 100)}%"; style: label; color: muted }
+          }
+          Slider {
+            value: sens * 100
+            min: 50
+            max: 200
+            step: 5
+            onChange: sens = value / 100
+          }
+        }
+      }
+
+      Column {
+        padding: 14
+        gap: 10
+        radius: 10
+        background: surface
+        Row {
+          align: center
+          Text { text: str.labelArt; weight: 1 }
+          SettingPill { setting: "labelArt"; caption: artLabel ? str.onLabel : str.offLabel; selected: artLabel; width: 70 }
+        }
+        Row {
+          align: center
+          Text { text: str.deckArt; weight: 1 }
+          SettingPill { setting: "deckArt"; caption: artBlend ? str.onLabel : str.offLabel; selected: artBlend; width: 70 }
+        }
+        Text { text: str.scrubRate; style: body; bold: true }
+        Row {
+          gap: 6
+          for seconds in [20, 36, 60] {
+            SettingPill {
+              setting: "scrub"
+              choice: seconds
+              caption: str.seconds(seconds)
+              selected: scrubSecPerRev == seconds
+              weight: 1
+            }
+          }
+        }
+      }
+
+      Row {
+        Button {
+          text: str.openPlayer
+          weight: 1
+          onTap: {
+            if !has && allowed && lastPlayerPkg != "" { androidApp(lastPlayerPkg) }
+            else { media("open") }
+          }
+        }
+        if bridgeInstalled {
+          Button { text: str.openBridge; weight: 1; onTap: androidApp("dev.visbridge") }
+        }
+      }
+      Button { text: str.downloadBridge; fill: width; onTap: url("https://github.com/lev333-loh/vis-bridge/releases") }
+      Button { text: str.done; fill: width; onTap: close() }
+    }
+  }
+}
