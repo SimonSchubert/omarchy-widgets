@@ -2369,7 +2369,7 @@ widget "ASF Control" {
   // this widget's copy changes (the tag file). Every command is one short
   // process that prints JSON; ASF itself keeps running on its own.
   source helper = cmd("""
-if [ "$(cat ~/.cache/asf-control/tag 2>/dev/null)" = "0e65fb76e3fd08f2" ] && [ -x ~/.cache/asf-control/asfmini ]; then echo '{"ok": true}'; exit 0; fi
+if [ "$(cat ~/.cache/asf-control/tag 2>/dev/null)" = "ff7bdbcb2fc760a6" ] && [ -x ~/.cache/asf-control/asfmini ]; then echo '{"ok": true}'; exit 0; fi
 mkdir -p ~/.cache/asf-control
 rm -f ~/.cache/asf-control/asfmini.part
 cat > ~/.cache/asf-control/asfmini.new <<'ASFMINI_PART'
@@ -2391,8 +2391,7 @@ Commands (all print one JSON object):
   import2fa <bot> <file>         import a .maFile as the bot's mobile authenticator
   pick                           let the user pick a file on the phone
   autostart on|off               start ASF whenever the widget loads (default on)
-  password set <value>           IPC password (stored as a scrypt hash)
-  password none                  no IPC password
+  password set <value>           change the IPC password
   cmd <command...>               one ASF command, for example: pause main
   detail <bot>                   level, farming queue, blacklist and inventory
   transfer <from> <to> [appids]  send Steam inventory items to another bot
@@ -2404,10 +2403,12 @@ Commands (all print one JSON object):
   log [lines]                    the tail of ASF's own log
 '''
 
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -2575,8 +2576,13 @@ def install():
         shutil.move(str(target), str(APP))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    config = {"IPC": True, "AutoRestart": False, "UpdateChannel": 1}
+    ipc_password = secrets.token_urlsafe(32)
+    config = {"IPC": True, "AutoRestart": False, "UpdateChannel": 1,
+              "IPCPassword": hash_ipc_password(ipc_password), "IPCPasswordFormat": 2}
     write_asf_json(config)
+    state = read_state()
+    state["ipc_password"] = ipc_password
+    write_state(state)
     ipc = config_dir() / "IPC.config"
     ipc.write_text(json.dumps({"Kestrel": {"Endpoints": {"HttpEndpoint": {"Url": f"http://{HOST}:{PORT}"}}}}, indent="\t"))
     os.chmod(ipc, 0o600)
@@ -2842,26 +2848,25 @@ def bot_setting(name, key, value):
 
 def set_password(value):
     state = read_state()
-    plain = "" if value == "none" else value
-    if plain:
-        if running():
-            code, data = request("POST", "/Api/ASF/Hash", {"HashingMethod": 2, "StringToHash": plain})
-            hashed = data.get("Result") if code == 200 else None
-        else:
-            hashed = None
-        if not hashed:
-            fail("start ASF first")
+    plain = value.strip()
+    if not plain:
+        fail("password cannot be empty")
+    if not running():
+        fail("start ASF first")
     cfg = read_asf_json()
-    if plain:
-        cfg["IPCPassword"] = hashed
-        cfg["IPCPasswordFormat"] = 2
-    else:
-        cfg.pop("IPCPassword", None)
-        cfg.pop("IPCPasswordFormat", None)
+    cfg["IPCPassword"] = hash_ipc_password(plain)
+    cfg["IPCPasswordFormat"] = 2
     write_asf_json(cfg)
     state["ipc_password"] = plain
     write_state(state)
-    out({"ok": True, "password_set": bool(plain), "restart_needed": True})
+    out({"ok": True, "password_set": True, "restart_needed": True})
+
+
+def hash_ipc_password(password):
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), b"ArchiSteamFarm", 10_000, dklen=32
+    )
+    return base64.b64encode(digest).decode("ascii")
 
 
 def set_webkey(value):
@@ -3179,12 +3184,15 @@ def bot_confirmations(bot):
     rows = []
     for c in result.get("Result") or []:
         kind = c.get("type", c.get("ConfirmationType"))
+        creator_id = c.get("creator_id", c.get("CreatorID"))
         try:
             kind = int(kind)
+            creator_id = int(creator_id)
         except (TypeError, ValueError):
-            pass
-        name = CONF_TYPES.get(kind, str(kind or "")) if isinstance(kind, int) else str(kind or "").lower()
-        rows.append({"id": str(c.get("id", c.get("ID", ""))), "type": name})
+            continue
+        if kind not in CONF_TYPES or creator_id <= 0:
+            continue
+        rows.append({"creator_id": str(creator_id), "type_id": kind, "type": CONF_TYPES[kind]})
     return rows
 
 
@@ -3203,7 +3211,15 @@ def conf_scan():
         cache = json.loads(CONF_CACHE.read_text("utf-8"))
     except (OSError, ValueError):
         cache = {}
-    cache = {n: cache[n] for n in guard if n in cache}
+    if not isinstance(cache, dict):
+        cache = {}
+    cache = {
+        n: row for n, row in cache.items() if n in guard
+        and isinstance(row, dict)
+        and isinstance(row.get("items"), list)
+        and all(isinstance(item, dict) and "creator_id" in item and "type_id" in item
+                for item in row["items"])
+    }
     now = time.time()
     order = sorted(guard, key=lambda n: cache.get(n, {}).get("t", 0))
     started = time.time()
@@ -3225,18 +3241,28 @@ def conf_scan():
     out({"ok": True, "conf": confs, "checked": len(guard), "age": int(max([time.time() - cache.get(n, {}).get("t", 0) for n in guard] or [0]))})
 
 
-def conf_answer(bot, accept):
+def conf_answer(bot, creator_id, confirmation_type, accept):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", bot):
+        fail("bad bot name")
+    try:
+        creator_id = int(creator_id)
+        confirmation_type = int(confirmation_type)
+    except ValueError:
+        fail("bad confirmation")
+    if creator_id <= 0 or confirmation_type not in CONF_TYPES:
+        fail("bad confirmation")
     code, data = request("POST", f"/Api/Bot/{bot}/TwoFactorAuthentication/Confirmations",
-                         {"Accept": bool(accept)}, timeout=40)
+                         {"Accept": bool(accept), "AcceptedCreatorIDs": [creator_id],
+                          "AcceptedType": confirmation_type}, timeout=40)
     msg = ((data or {}).get("Result") or {}).get(bot) or {}
+    if code != 200 or not msg.get("Success"):
+        fail("ASF rejected confirmation action", detail=msg.get("Message", ""))
     try:
         cache = json.loads(CONF_CACHE.read_text("utf-8"))
         cache.pop(bot, None)
         CONF_CACHE.write_text(json.dumps(cache), "utf-8")
     except (OSError, ValueError):
         pass
-    if code == 0:
-        fail("offline")
     return msg
 
 
@@ -3333,8 +3359,6 @@ def main(argv):
         out({"ok": True})
     elif cmd == "update":
         out({"ok": True, "message": command("update")})
-    elif cmd == "password" and args and args[0] == "none":
-        set_password("none")
     elif cmd == "password" and len(args) >= 2 and args[0] == "set":
         set_password(" ".join(args[1:]))
     elif cmd == "keysqueue" and len(args) >= 2:
@@ -3398,8 +3422,8 @@ def main(argv):
         out({"ok": ok, "message": msg})
     elif cmd == "webapi":
         webapi_info()
-    elif cmd == "confanswer" and len(args) >= 2:
-        msg = conf_answer(args[0], args[1] == "ok")
+    elif cmd == "confanswer" and len(args) == 4 and args[3] in ("ok", "no"):
+        msg = conf_answer(args[0], args[1], args[2], args[3] == "ok")
         text = str(msg.get("Message") or "")
         found = re.search(r"handled (\d+)", text)
         out({"ok": bool(msg.get("Success")), "handled": int(found.group(1)) if found else 0,
@@ -3451,11 +3475,10 @@ def main(argv):
 
 if __name__ == "__main__":
     main(sys.argv[1:])
-
 ASFMINI_PART
 chmod +x ~/.cache/asf-control/asfmini.new
 mv ~/.cache/asf-control/asfmini.new ~/.cache/asf-control/asfmini
-printf '%s' '0e65fb76e3fd08f2' > ~/.cache/asf-control/tag
+printf '%s' 'ff7bdbcb2fc760a6' > ~/.cache/asf-control/tag
 echo '{"ok": true}'
   """) every 1h json timeout 60s
   let helperReady = helper != null && helper.ok == true
@@ -3745,30 +3768,54 @@ echo '{"ok": true}'
           }
         }
       }
-      let confList = conf != null && conf.ok == true ? (conf.conf ?? []).filter(x => clk - doneAt > 40 || indexOf(doneConf, x.bot) < 0) : []
+      let confList = conf != null && conf.ok == true ? (conf.conf ?? []) : []
       if len(confList) > 0 {
         for c in confList key c.bot {
-          Column {
-            background: alpha(yellow, 0.14)
-            radius: 10
-            padding: [12, 10]
-            gap: 8
-            Row {
-              align: center
+          let pending = c.items.filter(x => clk - doneAt > 40 || indexOf(doneConf, "${c.bot}:${x.creator_id}:${x.type_id}") < 0)
+          if len(pending) > 0 {
+            Column {
+              background: alpha(yellow, 0.14)
+              radius: 10
+              padding: [12, 10]
               gap: 8
-              Avatar { hash: (bots.find(b => b.name == c.bot) ?? {avatar: ""}).avatar ?? ""; size: 28 }
-              Column {
-                gap: 0
-                weight: 1
-                Text { text: (bots.find(b => b.name == c.bot) ?? {nick: c.bot}).nick; style: body; maxLines: 1 }
-                Text { text: "${str.conf_for}: ${join(c.items.map(x => x.type == "trade" ? str.ctype_trade : x.type == "market" ? str.ctype_market : x.type == "apikey" ? str.ctype_apikey : str.ctype_other), ", ")}"; style: small; color: muted; maxLines: 2 }
+              Row {
+                align: center
+                gap: 8
+                Avatar { hash: (bots.find(b => b.name == c.bot) ?? {avatar: ""}).avatar ?? ""; size: 28 }
+                Text { text: (bots.find(b => b.name == c.bot) ?? {nick: c.bot}).nick; style: body; weight: 1; maxLines: 1 }
+                Chip { label: "${len(pending)}"; tint: yellow }
               }
-              Chip { label: "${c.count}"; tint: yellow }
-            }
-            Row {
-              gap: 8
-              Button { text: str.accept; weight: 1; color: green; onTap: { res = run("~/.cache/asf-control/asfmini confanswer ${sh(c.bot)} ok"); doneConf = doneConf + [c.bot]; doneAt = clk } }
-              Button { text: str.decline; weight: 1; color: red; onTap: { res = run("~/.cache/asf-control/asfmini confanswer ${sh(c.bot)} no"); doneConf = doneConf + [c.bot]; doneAt = clk } }
+              for item in pending key "${item.creator_id}:${item.type_id}" {
+                Row {
+                  align: center
+                  gap: 6
+                  Text { text: item.type == "trade" ? str.ctype_trade : item.type == "market" ? str.ctype_market : item.type == "apikey" ? str.ctype_apikey : str.ctype_other; style: small; color: muted; weight: 1; maxLines: 1 }
+                  Button {
+                    text: str.accept
+                    color: green
+                    onTap: {
+                      res = run("~/.cache/asf-control/asfmini confanswer ${sh(c.bot)} ${sh(item.creator_id)} ${int(item.type_id)} ok")
+                      if res != null && res.ok == true {
+                        doneConf = doneConf + ["${c.bot}:${item.creator_id}:${item.type_id}"]
+                        doneAt = clk
+                        refresh()
+                      }
+                    }
+                  }
+                  Button {
+                    text: str.decline
+                    color: red
+                    onTap: {
+                      res = run("~/.cache/asf-control/asfmini confanswer ${sh(c.bot)} ${sh(item.creator_id)} ${int(item.type_id)} no")
+                      if res != null && res.ok == true {
+                        doneConf = doneConf + ["${c.bot}:${item.creator_id}:${item.type_id}"]
+                        doneAt = clk
+                        refresh()
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -3911,7 +3958,6 @@ echo '{"ok": true}'
                   Row {
                     align: center
                     gap: 8
-                    Button { text: str.confirm_btn; color: green; onTap: { res = run("~/.cache/asf-control/asfmini confanswer ${sh(b.name)} ok"); doneConf = doneConf + [b.name]; doneAt = clk } }
                     Button { text: "2FA"; onTap: { code = ""; guardFor = b.name; guardRes = run("~/.cache/asf-control/asfmini guard ${sh(b.name)}") } }
                     if shown && code != "" && guardFor == b.name {
                       Text { text: code; style: title; color: accent; letterSpacing: 2; weight: 1; maxLines: 1; align: center }
@@ -4436,7 +4482,6 @@ echo '{"ok": true}'
               Row {
                 gap: 8
                 Button { text: str.set; weight: 1; onTap: { if pwText != "" { res = run("~/.cache/asf-control/asfmini password set ${sh(pwText)}"); pwText = "" } } }
-                Button { text: str.no_pw; weight: 1; onTap: { res = run("~/.cache/asf-control/asfmini password none") } }
               }
             }
           }
