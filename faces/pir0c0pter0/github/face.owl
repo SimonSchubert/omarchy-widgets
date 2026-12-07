@@ -1,6 +1,8 @@
 // GitHub as a terminal session: profile, contributions, latest commits and repositories of the
 // account gh is logged in to (gh auth login). The command keeps its result in
 // ~/.cache/owl-github.json for 10 minutes; a tap on the top deletes it and fetches again.
+// Where GitHub's calendar leaves private work out (a token without read:user), the map adds the
+// account's own commits on the default branches of its 30 most recently pushed private repositories.
 face "github" {
   meta { owl: 17; description: "Your GitHub as a terminal session: contributions, latest commits and repositories, from the gh CLI"; version: "1.0"; license: "MIT"; category: "dev" }
   strings {
@@ -16,12 +18,18 @@ face "github" {
     c=~/.cache/owl-github.json; i=~/.cache/owl-github.id; mkdir -p ~/.cache
     if [ -z "$(find "$c" -mmin -10 2>/dev/null)" ]; then
       [ -s "$i" ] || timeout 15 gh api user -q .node_id > "$i" 2>/dev/null
-      out=$(timeout 30 gh api graphql -f id="$(cat "$i")" -f query='query($id:ID!){viewer{login name followers{totalCount} all:repositories(ownerAffiliations:OWNER,first:100,orderBy:{field:PUSHED_AT,direction:DESC}){totalCount nodes{name url isPrivate stargazerCount pushedAt primaryLanguage{name}}} recent:repositories(ownerAffiliations:OWNER,first:12,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name defaultBranchRef{target{... on Commit{history(first:10,author:{id:$id}){nodes{abbreviatedOid messageHeadline committedDate url}}}}}}} contributionsCollection{contributionCalendar{totalContributions weeks{firstDay contributionDays{contributionCount}}}}}}' 2>/dev/null | jq -c '
+      out=$(timeout 30 gh api graphql -f id="$(cat "$i")" -f since="$(date -u -d '-17 weeks' +%Y-%m-%dT00:00:00Z)" -f year="$(date -u -d '-1 year' +%Y-%m-%dT00:00:00Z)" -f query='query($id:ID!,$since:GitTimestamp!,$year:GitTimestamp!){viewer{login name followers{totalCount} all:repositories(ownerAffiliations:OWNER,first:100,orderBy:{field:PUSHED_AT,direction:DESC}){totalCount nodes{name url isPrivate stargazerCount pushedAt primaryLanguage{name}}} recent:repositories(ownerAffiliations:OWNER,first:12,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name defaultBranchRef{target{... on Commit{history(first:10,author:{id:$id}){nodes{abbreviatedOid messageHeadline committedDate url}}}}}}} priv:repositories(privacy:PRIVATE,affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],first:30,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{defaultBranchRef{target{... on Commit{d:history(first:100,since:$since,author:{id:$id}){nodes{committedDate}} y:history(since:$year,author:{id:$id}){totalCount}}}}}} contributionsCollection{commitContributionsByRepository(maxRepositories:100){repository{isPrivate}} contributionCalendar{totalContributions weeks{firstDay contributionDays{date contributionCount}}}}}}' 2>/dev/null | jq -c '
         def clean: (. // "") | gsub("[[:space:]]+";" ") | gsub("[^\\x{0020}-\\x{024F}]";"?");
         def fit(n): clean | if length > n then .[0:n-1] + "…" else . + ((" " * (n - length)) // "") end;
         def lfit(n): tostring | (((" " * (n - length)) // "") + .);
         def lvl: if . == null then -1 elif . == 0 then 0 elif . < 2 then 1 elif . < 4 then 2 elif . < 8 then 3 else 4 end;
-        if .data.viewer then .data.viewer | {
+        if .data.viewer then .data.viewer
+        | (.priv.nodes // []) as $pn
+        | ([.contributionsCollection.commitContributionsByRepository[]?.repository.isPrivate] | any) as $has
+        | (if $has then {} else ([$pn[] | .defaultBranchRef.target.d.nodes[]?.committedDate | fromdateiso8601 | localtime | strftime("%Y-%m-%d")] | reduce .[] as $x ({}; .[$x] += 1)) end) as $pd
+        | (if $has then 0 else ([$pn[] | .defaultBranchRef.target.y.totalCount // 0] | add // 0) end) as $py
+        | (.contributionsCollection.contributionCalendar.weeks[-16:] | map(.contributionDays | map(.contributionCount + ($pd[.date] // 0)))) as $wk
+        | {
           updated: (now | floor),
           login, name: (.name // "" | clean | .[0:30]),
           followers: .followers.totalCount, total: .all.totalCount,
@@ -29,11 +37,11 @@ face "github" {
           repos: (.all.nodes[0:8] | map({url, private: .isPrivate, name: (.name | fit(22)), lang: ((.primaryLanguage.name // "-") | fit(10)),
             stars: (.stargazerCount | if . >= 1000 then ((. / 100 | floor) / 10 | tostring) + "k" else . end | lfit(4)), nostars: (.stargazerCount == 0), at: .pushedAt})),
           commits: (.recent.nodes | map(.name as $r | (.defaultBranchRef.target.history.nodes // []) | map({repo: ($r | fit(12)), sha: .abbreviatedOid[0:7], msg: (.messageHeadline | fit(22)), at: .committedDate, url})) | add // [] | sort_by(.at) | reverse | .[0:12]),
-          year: .contributionsCollection.contributionCalendar.totalContributions,
-          week: (.contributionsCollection.contributionCalendar.weeks[-1].contributionDays | map(.contributionCount) | add // 0),
+          year: (.contributionsCollection.contributionCalendar.totalContributions + $py),
+          week: ($wk[-1] | add // 0),
           months: (.contributionsCollection.contributionCalendar.weeks[-16:] | map(.firstDay) | . as $d
             | [range(0; length) | . as $k | select(($k == 0 and $d[0][5:7] == ($d[1] // $d[0])[5:7]) or ($k > 0 and $d[$k][5:7] != $d[$k-1][5:7])) | {at: $k, day: $d[$k]}]),
-          heat: (.contributionsCollection.contributionCalendar.weeks[-16:] | map((.contributionDays | map(.contributionCount)) + [null,null,null,null,null,null,null] | .[0:7] | map(lvl)) | transpose)
+          heat: ($wk | map(. + [null,null,null,null,null,null,null] | .[0:7] | map(lvl)) | transpose)
         } else empty end' 2>/dev/null)
       [ -n "$out" ] && printf '%s' "$out" > "$c.tmp" && mv "$c.tmp" "$c"
     fi
