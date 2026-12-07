@@ -191,7 +191,7 @@ read the other catalogs, so they never see one.
   `app.owl` for an app, `panel.owl` for a panel).
 - You can only add or change widgets, faces, apps and panels under your own username.
 - `meta` needs a `description` (10-200 characters), a `version` and a `license`. Add a `category`
-  (`news`, `dev`, `productivity`, `time`, `world`, `sport`, `finance`, `media`, `games`, `pets`, `fun`, `home` or `system`) so it shows under that tab in the store; without one it goes under "other".
+  (`news`, `dev`, `productivity`, `drawer`, `time`, `world`, `sport`, `finance`, `media`, `games`, `pets`, `fun`, `home` or `system`) so it shows under that tab in the store; without one it goes under "other".
 - Every package the commands need goes in `requires`. CI checks that the packages exist in Arch
   and warns about programs whose package isn't declared.
 - `meta { owl: N }` is the language level the widget needs (none is level 1). It has to be one
