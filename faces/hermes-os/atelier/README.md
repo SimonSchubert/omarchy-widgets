@@ -9,9 +9,14 @@ it lies: the new paper soaks out from the knob like ink, the hills rise or sink 
 cards sink into the paper and the new page's lift out of it. Hold the card to choose which pages it has and in
 what order. By each mark is a sign of what that page has for you, and back after a while away the sheet can
 turn by itself to the page that fits the moment. By night the paper is dark, following the phone's dark theme
-(or always light or dark, from Switches).
+(or always light or dark, from Switches). Switch on **vellum** and the paper turns to frosted glass over your
+Omarchy wallpaper: each page keeps its own lightness but takes the wallpaper's colours, its light glowing
+through and its hues in the paper, the hills and the cards, and it follows when you change theme or wallpaper.
 
 - **AI**: the time and a ball of clay. Tap it and talk; the answer comes on a card and is read aloud.
+  Slide a finger over it to mold the clay: thumbprints where you press, deeper where you stop, a side
+  flattened near the edge, and drawn out after your finger past it; hold still for one deep thumbprint. It
+  softens back to round over a few hours.
   The speaker by the battery chooses the voice, or silence. From any other page, the orb sits in the corner:
   tap it there to talk.
 - **Today**: the weather, what's next on your calendar, messages, mail, the rest of your notifications, the
@@ -24,7 +29,7 @@ turn by itself to the page that fits the moment. By night the paper is dark, fol
   text from your number.
 - **Journey**: your next trip from the calendar, over a sea of seigaiha waves.
 - **Focus**: what's playing, a clay dial for the volume, and 50 minutes of deep work with Do Not Disturb.
-- **Switches**: torch, Do Not Disturb, ringer, night paper, and a good-night suggestion.
+- **Switches**: torch, Do Not Disturb, ringer, night paper, vellum, and a good-night suggestion.
 - **Workbench**: Claude Code's sessions running now and the latest ones to pick up again, Codex's, and Arch:
   its packages, kernel and last upgrade. It reads them from `~/.claude` and `~/.codex` on the phone, only
   while the sheet is the Workbench, and opens on what it showed last while it looks again.
@@ -32,6 +37,7 @@ turn by itself to the page that fits the moment. By night the paper is dark, fol
 Along the top, the battery shows its percentage inside it, with a clay bolt beside it while it charges.
 
 4.0 is the seven pages of 3.0 as one face: they no longer sit side by side on home, but turn into each other.
+4.1 adds vellum and clay you can mold.
 
 ## The AI
 
@@ -51,6 +57,12 @@ face then runs `bash ~/.local/share/atelier/ai ...`. Read it there before you in
   outside `~/.local/share/atelier`.
 - It needs jq, curl and python, and speaks with RHVoice through PulseAudio. Those packages are in `requires`,
   so the face offers to install them first.
+- Vellum's colours come from a second script, `~/.local/share/atelier/vellum`, carried the same way
+  (`let vellumCode`). It runs only while vellum is on, when the theme or the wallpaper changes, and reads only
+  the wallpaper Omarchy shows (`~/.local/state/omarchy/current/background`) and the theme's `colors.toml`: it
+  writes the colours to `~/.local/share/atelier/vellum.json` and the wallpaper, blurred, to
+  `~/.local/share/atelier/glass/`. Nothing of it leaves the phone. It needs python and ImageMagick, which are
+  in `requires` too.
 - The weather is wttr.in's, by your network's location. Temperatures are °F where the phone's region uses
   them and °C elsewhere; `bash ~/.local/share/atelier/ai units metric` (or `us`, or `auto`) settles it.
 
