@@ -25,7 +25,9 @@ turn by itself to the page that fits the moment. By night the paper is dark, fol
 - **Switches**: torch, Do Not Disturb, ringer, night paper, and a good-night suggestion.
 - **Workbench**: Claude Code's sessions running now and the latest ones to pick up again, Codex's, and Arch:
   its packages, kernel and last upgrade. It reads them from `~/.claude` and `~/.codex` on the phone, only
-  while the sheet is the Workbench.
+  while the sheet is the Workbench, and opens on what it showed last while it looks again.
+
+Along the top, the battery shows its percentage, with a clay bolt while it charges.
 
 4.0 is the seven pages of 3.0 as one face: they no longer sit side by side on home, but turn into each other.
 
