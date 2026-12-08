@@ -31,5 +31,5 @@ External images in HTML messages are **off by default**. Enabling them can
 contact sites controlled by the sender and may reveal that a message was
 opened. Turn them on only for messages whose senders you trust.
 
-No inbox screenshot is included: previews from a configured account can expose
-private messages.
+The store preview shows synthetic sample messages only; it contains no data
+from a configured mailbox.
