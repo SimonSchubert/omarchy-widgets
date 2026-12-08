@@ -6,7 +6,7 @@ face "glass system" {
   // and a firewall, the log with every setting any app changed (and an undo), and the power tools: the ADB link, tools
   // by group, root and Shizuku. Android's own readings need no setup; changes go over ADB to the phone itself, on a port
   // you pick, and root can lock that port so nothing else reaches it. Colors, corners and the font are the launcher's.
-  meta { description: "Clear glass control center: a live feed of apps going online and settings they change, with a terminal, firewall, log and Android settings over ADB."; version: "5.6"; license: "MIT"; category: "system"; owl: 24 }
+  meta { description: "Glass control center over ADB, root optional: a live feed of apps going online and settings they change, a terminal, firewall, log, settings."; version: "5.7"; license: "MIT"; category: "system"; owl: 24 }
   statusBar: !(tab == "shell" && full)
   fps: glow ? 30 : !rolling ? 1 : modes.saver ? 6 : 20
   requires { pacman: ["android-tools", "iproute2", "jq", "gawk", "python"] }
@@ -93,6 +93,11 @@ face "glass system" {
   state msgAge = 0
   // The port ADB listens on for the phone itself, kept across restarts.
   state port = 5555 persist
+  // Whether the user has linked ADB from this page: only then does the page connect to it on its own.
+  state linkOn = false persist
+  // Whether a root rule keeps the ADB port to the phone, as last checked: on a tap only (opening the devices or
+  // network tab, link, lock, pulling to refresh), so root never runs in the background.
+  state fw = "open"
   // The glass's tint: clear, or one of the theme's named colors, so it still follows the theme.
   state glassTint = "clear" persist
   state tintOpen = false
@@ -244,11 +249,12 @@ face "glass system" {
   // The keys the phone source reads, settings and properties both.
   // What the page needs from the phone over ADB, in one trip: its settings and switches, Wi-Fi's signal, its heat, its
   // sockets, and how many errors it logged in the last five minutes and which source wrote most (counted on the phone,
-  // every two minutes; root is asked every ten).
-  source phone = cmd("P=${int(P)}\n" + """
+  // every two minutes). It never runs root: whether there is root comes from the last check made on a tap. It connects
+  // to ADB only once the user has linked it here (LO=1).
+  source phone = cmd("P=${int(P)} LO=${int(linkOn ? 1 : 0)}\n" + """
     D=127.0.0.1:$P
     alive() { timeout 4 adb -s $D shell true >/dev/null 2>&1; }
-    alive || { timeout 4 adb connect $D >/dev/null 2>&1; alive; } || { echo '{"link":false}'; exit 0; }
+    alive || { [ "$LO" = 1 ] && timeout 4 adb connect $D >/dev/null 2>&1; alive; } || { echo '{"link":false}'; exit 0; }
     timeout 20 adb -s $D shell sh 2>/dev/null <<'EOF' | tr -d '\r' | jq -Rsc '
       split("\n") as $L
       | ([$L[] | capture("^s[.](?<k>[a-z]+/[^=]+)=(?<v>.*)$")? | select((.v | length) <= 64) | {(.k): .v}] | add // {}) as $sv
@@ -300,12 +306,7 @@ face "glass system" {
     echo "mdao=$(g global mobile_data_always_on)"
     echo "fdark=$(getprop debug.hwui.force_dark)"
     echo "idle=$(dumpsys deviceidle | grep -q 'mForceIdle=true' && echo 1)"
-    c=/data/local/tmp/glass-root
-    if [ -z "$(find $c -mmin -10 2>/dev/null)" ]; then
-      r=$(timeout 3 su -c 'id -u' 2>/dev/null); printf 'root=%s\nsu=%s\n' "$r" "$(timeout 3 su -v 2>/dev/null | head -n 1)" > $c.new
-      if [ "$r" = 0 ]; then mv -f $c.new $c; else cat $c.new; rm -f $c.new $c; fi
-    fi
-    [ -e $c ] && cat $c
+    [ -e /data/local/tmp/glass-root ] && cat /data/local/tmp/glass-root
     echo "shz=$(pidof shizuku_server >/dev/null 2>&1 && echo 1)"
     w=$(cmd wifi status 2>/dev/null)
     v() { printf '%s\n' "$w" | grep -m1 -oE -e "$1" | grep -oE -e "$2" | head -n 1; }
@@ -326,19 +327,40 @@ face "glass system" {
   """) every 30s json timeout 30s
 
   let linked = phone.link ?? false
-  // Whether a root firewall rule keeps the ADB port to the phone itself.
-  source fw = cmd(linked ? "timeout 8 adb -s 127.0.0.1:${int(P)} shell \"su -c 'iptables -C INPUT -p tcp --dport ${int(P)} ! -i lo -j DROP'\" >/dev/null 2>&1 && echo locked || echo open" : "echo open") every 5m
+  // Root and the port lock, checked on a tap only: notes whether su works (the phone source reads that note) and
+  // prints locked or open.
+  let accessScript = """
+    { echo "P=$P"; cat <<'EOF'; } | timeout 12 adb -s 127.0.0.1:$P shell sh 2>/dev/null | tr -d '\r' | tail -n 1
+    c=/data/local/tmp/glass-root
+    if [ "$(timeout 3 su -c 'id -u' 2>/dev/null)" = 0 ]; then
+      printf 'root=0\nsu=%s\n' "$(timeout 3 su -v 2>/dev/null | head -n 1)" > $c
+      su -c "iptables -C INPUT -p tcp --dport $P ! -i lo -j DROP" >/dev/null 2>&1 && echo locked || echo open
+    else
+      rm -f $c; echo open
+    fi
+    EOF
+  """
   let locked = linked && fw == "locked"
+  when (tab == "power" || tab == "network") && linked { fw = run("P=${int(P)}\n" + accessScript) }
 
-  // Links ADB to the phone itself: an existing link, else Wireless debugging (found by discovery or by scanning
-  // the phone's own ports, as discovery is often blind inside Linux), switched to the chosen port and locked.
+  // Links ADB to the phone itself: an existing link, else Wireless debugging's own port (found by discovery or by
+  // scanning the phone's own ports, as discovery is often blind inside Linux), then locked with root. It never runs
+  // adb tcpip, so nothing stays open on the network once wireless debugging is off or the phone reboots.
   let linkScript = """
     D=127.0.0.1:$P
-    adb connect $D >/dev/null 2>&1
+    timeout 4 adb connect $D >/dev/null 2>&1
     timeout 4 adb -s $D shell true >/dev/null 2>&1 && { echo "linked on $D."; exit 0; }
+    adb disconnect $D >/dev/null 2>&1
+    try() {
+      case $(timeout 4 adb connect 127.0.0.1:$1 2>&1) in
+        connected*) timeout 4 adb -s 127.0.0.1:$1 shell true >/dev/null 2>&1 && return 0 ;;
+      esac
+      adb disconnect 127.0.0.1:$1 >/dev/null 2>&1; return 1
+    }
+    f=
     s=$(timeout 6 adb mdns services 2>/dev/null | awk '/_adb-tls-connect/ {print $NF; exit}')
-    [ -n "$s" ] && timeout 6 adb connect $s >/dev/null 2>&1
-    if [ -z "$s" ]; then
+    [ -n "$s" ] && try "${s##*:}" && f=${s##*:}
+    if [ -z "$f" ]; then
       for p in $(python3 -I -c 'import asyncio
     async def t(p, m, h):
         async with m:
@@ -351,17 +373,11 @@ face "glass system" {
         print(*sorted(h))
     asyncio.run(main())'); do
         [ "$p" = "$P" ] && continue
-        case $(timeout 4 adb connect 127.0.0.1:$p 2>&1) in
-          connected*) timeout 4 adb -s 127.0.0.1:$p shell true >/dev/null 2>&1 && { s=127.0.0.1:$p; break; } ;;
-        esac
-        adb disconnect 127.0.0.1:$p >/dev/null 2>&1
+        try $p && { f=$p; break; }
       done
     fi
-    [ -n "$s" ] || { echo "couldn't find wireless debugging. is it on? pair once with a code, then link."; exit 0; }
-    timeout 6 adb -s $s tcpip $P >/dev/null 2>&1 || { echo "not paired yet: pair with a code first."; exit 0; }
-    sleep 2; adb connect $D >/dev/null 2>&1
-    adb disconnect $s >/dev/null 2>&1
-    timeout 4 adb -s $D shell true >/dev/null 2>&1 || { echo "couldn't link. pair first, then try again."; exit 0; }
+    [ -n "$f" ] || { echo "couldn't reach wireless debugging. is it on, and paired once with a code?"; exit 0; }
+    P=$f; D=127.0.0.1:$P
     echo "linked on $D."
     timeout 8 adb -s $D shell "su -c 'iptables -C INPUT -p tcp --dport $P ! -i lo -j DROP 2>/dev/null || iptables -I INPUT -p tcp --dport $P ! -i lo -j DROP; ip6tables -C INPUT -p tcp --dport $P ! -i lo -j DROP 2>/dev/null || ip6tables -I INPUT -p tcp --dport $P ! -i lo -j DROP'" >/dev/null 2>&1 && echo "locked with root: only this phone can reach it."
   """
@@ -434,10 +450,12 @@ face "glass system" {
     me=$(printf '%s\n' "$pk" | grep -m1 -oE 'dev\.omalauncher[^ ]* uid:[0-9]+' | grep -oE '[0-9]+$')
     # With root, ss: it prints whole addresses, each socket's uid even when no process holds it, and names with spaces
     # in quotes. netstat cuts long IPv6 addresses and loses names with spaces, so it's only the fallback.
+    # NR=1 (home's feed, read on its own) never asks for root: ss then reads the kernel's socket lists, which still
+    # carry each socket's uid, so apps are named; programs and the rules are left out.
     root=true; ss=true
-    raw=$($S "su -c 'ss -tunape'" 2>/dev/null | tr -d '\r')
-    [ -n "$raw" ] || { ss=false; raw=$($S "su -c 'netstat -tunap'" 2>/dev/null); }
-    [ -n "$raw" ] || { root=false; raw=$($S netstat -tuna 2>/dev/null); }
+    if [ "${NR:-0}" = 1 ]; then root=false; raw=$($S ss -tunae 2>/dev/null | tr -d '\r'); else raw=$($S "su -c 'ss -tunape'" 2>/dev/null | tr -d '\r'); fi
+    [ -n "$raw" ] || [ "${NR:-0}" = 1 ] || { ss=false; raw=$($S "su -c 'netstat -tunap'" 2>/dev/null); }
+    [ -n "$raw" ] || { root=false; ss=false; raw=$($S netstat -tuna 2>/dev/null); }
     if $ss; then
       rows=$(printf '%s\n' "$raw" | awk '
         function fix(a) { sub(/%[^]:]*/, "", a); if (a ~ /^\[/) { sub(/^\[/, "", a); sub(/\]:/, ":", a) }; sub(/^::ffff:/, "", a); return a }
@@ -478,7 +496,7 @@ face "glass system" {
             elif .uid != null and .uid >= 10000 and .uid < 90000 and .uid != $mine and $pkg[.uid | tostring] != null then $pkg[.uid | tostring]
             elif $cmd != "" then ($cmd | split(" ") | .[0] | split("/") | last | sub(":.*$"; ""))
             elif .prog != "-" and .prog != "" then (.prog | split(" ") | .[0] | sub(":.*$"; ""))
-            elif .uid == 0 then "root" elif .uid != null then "uid \(.uid)" else "-" end;
+            elif .uid == 0 then "root" elif .uid != null and .uid == $mine and $mine > 0 then "linux" elif .uid != null then "uid \(.uid)" else "-" end;
         def lp: capture("^(?<a>.*):(?<p>[0-9*]+)$") // {a: ., p: ""};
         def loop: test("^(127\\.|::1$|::ffff:127\\.)");
       [split("\n")[] | select(length > 0) | split("\t")
@@ -570,7 +588,7 @@ face "glass system" {
 
   // Home's feed: apps that went online (through the vpn or not) and the settings apps changed, the last 24 hours. It
   // reuses the firewall's connection read and the log tab's settings history; an app is listed again only after 15
-  // minutes offline. ~/.cache/glass-system/feed.json keeps the app lines between reads.
+  // minutes offline. ~/.cache/glass-system/feed.json keeps the app lines between reads. Read every 2 minutes, without root.
   let feedScript = """
     C=${XDG_CACHE_HOME:-$HOME/.cache}/glass-system; mkdir -p "$C"; [ -s "$C/feed.json" ] || echo '[]' > "$C/feed.json"
     off=$(date +%z | awk '{ s = substr($0, 1, 1) == "-" ? -1 : 1; print s * (substr($0, 2, 2) * 3600 + substr($0, 4, 2) * 60) }')
@@ -589,7 +607,7 @@ face "glass system" {
     [ "$out" != null ] && printf '%s' "$out" | jq -c '.apps' > "$C/feed.json"
     printf '%s\n' "$out"
   """
-  source feed = cmd(tab == "overview" && linked ? ("P=${int(P)}\nEX=$(\n" + expoScript + "\n)\nHI=$(\n" + histScript + "\n)\n" + feedScript) : "echo null") every 20s json timeout 30s
+  source feed = cmd(tab == "overview" && linked ? ("P=${int(P)} NR=1\nEX=$(\n" + expoScript + "\n)\nHI=$(\n" + histScript + "\n)\n" + feedScript) : "echo null") every 2m json timeout 30s
 
 
   // What's busy, from the phone's own top: the processes using the most CPU (S=3) or memory (S=4), while the card shows,
@@ -855,6 +873,8 @@ face "glass system" {
   // to the network that the page has no word for, leaving out the high UDP ports apps open for their own replies.
   let svcPorts = unique(split(phone.ports ?? "", " ").filter(x => x != "" && !(startsWith(x, "u") && num(sub(x, 1, len(x)), 0) >= 32768)).map(x => sub(x, 1, len(x))))
   let wdPort = (phone.wd ?? false) && (phone.tls ?? "") != "" && phone.tls != "0" ? phone.tls : ""
+  // Wireless debugging that carries the link and is locked to the phone is how the page works, not a warning.
+  let wdOpen = wdPort != "" && !(wdPort == str(P) && locked)
   let oddPorts = svcPorts.filter(q => q != str(P) && q != wdPort && !contains(needed, q) && get(portWords, q, "") == "")
   let oneLoud = errs > 0 && (phone.topn ?? 0) * 2 > errs
   let chgN = chg.n ?? 0
@@ -862,10 +882,10 @@ face "glass system" {
   let checks = !linked ? [
     {k: "power", short: "set up the link · 1 min", tint: accent, title: "adb isn't linked", note: "link it for switches, tricks, the firewall and the log", ask: ""}
   ] : [
-    {k: wdPort != "" ? "power" : "firewall", short: wdPort != "" ? "wireless debugging on" : count(oddPorts) == 0 ? "ports" : "${count(oddPorts)} odd port${count(oddPorts) == 1 ? "" : "s"}", tint: count(oddPorts) == 0 && wdPort == "" ? green : orange,
-     title: wdPort != "" ? "wireless debugging is open" : count(oddPorts) == 0 ? "nothing unexpected is open" : "${count(oddPorts)} port${count(oddPorts) == 1 ? "" : "s"} open you may not need",
-     note: wdPort != "" ? "port ${wdPort}, open to your network${count(oddPorts) > 0 ? ", +${count(oddPorts)}" : ""}" : count(oddPorts) == 0 ? "${count(svcPorts)} known ports · ${phone.est ?? 0} live connections" : "${join(oddPorts.take(4), ", ")} · tap to review",
-     ask: "${me} ${wdPort != "" ? "Wireless debugging is on and adbd listens on port ${wdPort} on every network. " : ""}Ports open to the network: ${join(svcPorts, ", ")}${count(oddPorts) > 0 ? "; ones I can't name: ${join(oddPorts, ", ")}" : ""}. It has ${phone.est ?? 0} live connections. What are these, which are risky, and what should I close?"},
+    {k: wdOpen ? "power" : "firewall", short: wdOpen ? "wireless debugging on" : count(oddPorts) == 0 ? "ports" : "${count(oddPorts)} odd port${count(oddPorts) == 1 ? "" : "s"}", tint: count(oddPorts) == 0 && !wdOpen ? green : orange,
+     title: wdOpen ? "wireless debugging is open" : count(oddPorts) == 0 ? "nothing unexpected is open" : "${count(oddPorts)} port${count(oddPorts) == 1 ? "" : "s"} open you may not need",
+     note: wdOpen ? "port ${wdPort}, open to your network${count(oddPorts) > 0 ? ", +${count(oddPorts)}" : ""}" : count(oddPorts) == 0 ? "${count(svcPorts)} known ports · ${phone.est ?? 0} live connections" : "${join(oddPorts.take(4), ", ")} · tap to review",
+     ask: "${me} ${wdOpen ? "Wireless debugging is on and adbd listens on port ${wdPort} on every network. " : ""}Ports open to the network: ${join(svcPorts, ", ")}${count(oddPorts) > 0 ? "; ones I can't name: ${join(oddPorts, ", ")}" : ""}. It has ${phone.est ?? 0} live connections. What are these, which are risky, and what should I close?"},
     {k: "log", short: errs == 0 ? "log" : len(trim(split(phone.toptag ?? "log", "]")[-1])) <= 16 ? "${trim(split(phone.toptag ?? "log", "]")[-1])} is loud" : "one source floods the log", tint: errs == 0 ? green : oneLoud ? orange : dim,
      title: errs == 0 ? "the log is quiet" : "${phone.toptag ?? "?"} is the loudest",
      note: errs == 0 ? "no errors in 5 minutes" : "${fmtNum(phone.topn ?? 0, {compact: true})} of ${fmtNum(errs, {compact: true})} errors in 5 min${oneLoud ? " · one source, worth a look" : ""}",
@@ -929,7 +949,7 @@ face "glass system" {
     "ports": ["programs other devices on your network can reach. block is a root rule until reboot; the phone's own traffic keeps working.", "${me} These ports are open to the network: ${portList || "none"}. Which are normal, which are risky, and which can I block without breaking calls, Wi-Fi or push?"],
     "apps": ["apps with connections in the last 15 minutes. block cuts one off the internet until reboot; stop closes it now.", "${me} Apps online in the last 15 minutes and where they connect: ${connList || "none"}. Is anything here tracking, unexpected or worth blocking?"],
     "rules": ["the blocks this page put in place. a reboot clears them all.", "${me} I block these with iptables: apps ${join((ex.blocks ?? []).map(b => get(ex.bnames ?? {}, str(b), str(b))), ", ") || "none"}; ports in ${join((ex.inb ?? []).map(r => "${r.proto}/${r.port}"), ", ") || "none"}. How do I make them survive a reboot with root?"],
-    "link": ["adb is how this page changes settings and reads the firewall and log: the phone talking to itself on 127.0.0.1. lock (root) keeps the port to this phone. wireless debugging is only for pairing; the link doesn't need it. a reboot clears the link. root runs commands as the phone's superuser (firewall rules, the port lock, a root shell). shizuku gives apps adb's powers without root; it stops at every reboot, and start brings it back.", "${me} ADB listens on 127.0.0.1:${int(P)}, ${locked ? "locked to localhost with iptables" : "open to the network"}${phone.wd ? ", wireless debugging on" : ""}. How risky is this, and how do I keep it safe?"],
+    "link": ["adb is how this page changes settings and reads the firewall and log: the phone talking to itself on 127.0.0.1. it uses wireless debugging's own port, so it lasts while wireless debugging is on, and close port turns that off. lock (root) keeps the port to this phone. a reboot clears the link and the lock. root runs commands as the phone's superuser (firewall rules, the port lock, a root shell). shizuku gives apps adb's powers without root; it stops at every reboot, and start brings it back.", "${me} ADB listens on 127.0.0.1:${int(P)}, ${locked ? "locked to localhost with iptables" : "open to the network"}${phone.wd ? ", wireless debugging on" : ""}. How risky is this, and how do I keep it safe?"],
     "tricks": ["tools run once: checks that say what they found, quick fixes, and the restarts. risky ones take two taps.", "${me} What other useful ADB shell checks and hidden screens are there for this phone, that need no root?"],
     "settings": ["android's own settings, read live from the phone and changed over the adb link. hidden screens opens the ones android keeps out of its menus. a switch is its own undo: switch it back. a dot marks one set away from how phones come; changed lists them all.", "${me} These settings are set away from how phones come: ${join(changed.map(t => "${t.name} (${get(setOn, t.id, false) ? "on" : "off"})"), ", ") || "none"}. Are any of them a problem for privacy, battery or how the phone works, and what else in Android's settings is worth changing over ADB?"],
     "access": ["root runs commands as the phone's superuser: firewall rules, the port lock, a root shell. shizuku gives apps adb's powers without root; it stops at every reboot, and start brings it back over the link.", "${me} Root: ${rootOn ? suName : "none"}. Shizuku: ${phone.shz ? "running" : "not running"}. What are the most useful and safest things to do with them, and what should I never do?"],
@@ -1736,10 +1756,10 @@ face "glass system" {
         Text { text: "port"; fontSize: 11; color: faint }
         Input { text: str(P); placeholder: "5555"; width: 64; onSubmit: port = clamp(int(num(value, 5555)), 1024, 65535) }
         Spacer { weight: 1 }
-        if !linked { Box { width: 84; onTap: { haptic("light"); msg = "linking…"; msg = run("P=${int(P)}\n" + linkScript) }; Btn { text: "link"; on: true; small: true } } }
-        if linked && !locked { Box { width: 84; onTap: { haptic("light"); msg = run("ACT=lock PORT=${int(P)} P=${int(P)}\n" + fwScript + "\ntimeout 8 adb -s 127.0.0.1:${int(P)} shell \"su -c 'iptables -C INPUT -p tcp --dport ${int(P)} ! -i lo -j DROP'\" >/dev/null 2>&1 && echo locked: only this phone can reach port ${int(P)}. || echo that needs root.") }; Btn { text: "lock"; on: true; small: true } } }
+        if !linked { Box { width: 84; onTap: { haptic("light"); msg = "linking…"; msg = run("P=${int(P)}\n" + linkScript); if match(msg, "^linked on 127\\.0\\.0\\.1:[0-9]+") != null { linkOn = true; port = clamp(int(num(match(msg, "127\\.0\\.0\\.1:([0-9]+)")[0], P)), 1024, 65535); if contains(msg, "locked with root") { fw = "locked" } else { fw = run("P=${int(port)}\n" + accessScript) } } }; Btn { text: "link"; on: true; small: true } } }
+        if linked && !locked { Box { width: 84; onTap: { haptic("light"); msg = run("ACT=lock PORT=${int(P)} P=${int(P)}\n" + fwScript + "\ntimeout 8 adb -s 127.0.0.1:${int(P)} shell \"su -c 'iptables -C INPUT -p tcp --dport ${int(P)} ! -i lo -j DROP'\" >/dev/null 2>&1 && echo locked: only this phone can reach port ${int(P)}. || echo that needs root."); fw = startsWith(msg, "locked") ? "locked" : fw }; Btn { text: "lock"; on: true; small: true } } }
         if linked {
-          Box { width: 96; onTap: { haptic("light"); if confirm == "close" { confirm = ""; msg = run("timeout 6 adb -s 127.0.0.1:${int(P)} usb >/dev/null 2>&1; adb disconnect 127.0.0.1:${int(P)} >/dev/null 2>&1; echo port closed. link again any time.") } else { confirm = "close" } }
+          Box { width: 96; onTap: { haptic("light"); if confirm == "close" { confirm = ""; msg = run("timeout 6 adb -s 127.0.0.1:${int(P)} shell settings put global adb_wifi_enabled 0 >/dev/null 2>&1; timeout 6 adb -s 127.0.0.1:${int(P)} usb >/dev/null 2>&1; adb disconnect 127.0.0.1:${int(P)} >/dev/null 2>&1; echo port closed and wireless debugging off. link again any time."); linkOn = false; fw = "open" } else { confirm = "close" } }
             Btn { text: confirm == "close" ? "sure?" : "close port"; warn: confirm == "close"; small: true } }
         }
       }
@@ -2039,7 +2059,7 @@ face "glass system" {
         scroll: true
         gap: G
         // Pulling down past the top looks again at what the tab shows.
-        onPull: { if fwOn && linked { expo = run(("P=${int(P)}\n" + expoScript)) } else { refresh() } }
+        onPull: { if fwOn && linked { expo = run(("P=${int(P)}\n" + expoScript)) } else { refresh(); if linked && tab == "power" { fw = run("P=${int(P)}\n" + accessScript) } } }
         Header { compact: true }
         if msg != "" { Banner {} }
 
