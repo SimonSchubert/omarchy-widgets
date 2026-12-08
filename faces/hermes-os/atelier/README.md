@@ -1,42 +1,52 @@
 # atelier
 
-Seven home pages in one look: paper, clay and ink. Real paper texture under a light that slowly wanders,
-embossed cards, a warm clay accent, Newsreader for the words. The pages share one clock, and the cut-paper
-hills run on from one page to the next.
+Your whole home on one sheet of paper: real paper texture under a light that slowly wanders, embossed cards,
+a warm clay accent, Newsreader for the words, and cut-paper hills along the bottom.
 
-1. **Today** (this face's first page): the weather, what's next on your calendar, messages, mail, the rest
-   of your notifications, the next alarm, what's playing, and Brief me.
-2. **AI**: the time and a ball of clay. Tap it and talk; the answer comes on a card and is read aloud.
-   The speaker by the battery chooses the voice, or silence.
-3. **Day**: today's events as cards, with a few gentle moments suggested between them.
-4. **Reply**: the newest message you can answer from its notification, with a reply drafted for you in the
-   tone you pick. Nothing is sent until you tap Send.
-5. **Journey**: your next trip from the calendar, over a sea of seigaiha waves.
-6. **Focus**: what's playing, a clay dial for the volume, and 50 minutes of deep work with Do Not Disturb.
-7. **Switches**: torch, Do Not Disturb and ringer, and a good-night suggestion.
+Along the foot of the page lies a paper card with a groove pressed into it, and in the groove a clay knob and
+a mark for each page. Tap a mark, or slide the knob along the groove, and the sheet turns into that page where
+it lies: the new paper soaks out from the knob like ink, the hills rise or sink and take the page's colours, the
+cards sink into the paper and the new page's lift out of it. Hold the card to choose which pages it has and in
+what order. By each mark is a sign of what that page has for you, and back after a while away the sheet can
+turn by itself to the page that fits the moment. By night the paper is dark, following the phone's dark theme
+(or always light or dark, from Switches).
 
-The slot at the foot of every page opens your apps.
+- **AI**: the time and a ball of clay. Tap it and talk; the answer comes on a card and is read aloud.
+  The speaker by the battery chooses the voice, or silence. From any other page, the orb sits in the corner:
+  tap it there to talk.
+- **Today**: the weather, what's next on your calendar, messages, mail, the rest of your notifications, the
+  next alarm, what's playing, and Brief me.
+- **Day**: today's events as cards, with a few gentle moments suggested between them.
+- **Replies**: the messages waiting on you, with a reply drafted in the tone you pick; nothing is sent until
+  you tap Send. Under **Recent**, each message stays after its notification goes (two weeks at most, on the
+  phone only), so you can still answer later: the reply is copied and the app opens on that conversation.
+- **Journey**: your next trip from the calendar, over a sea of seigaiha waves.
+- **Focus**: what's playing, a clay dial for the volume, and 50 minutes of deep work with Do Not Disturb.
+- **Switches**: torch, Do Not Disturb, ringer, night paper, and a good-night suggestion.
+- **Workbench**: Claude Code's sessions running now and the latest ones to pick up again, Codex's, and Arch:
+  its packages, kernel and last upgrade. It reads them from `~/.claude` and `~/.codex` on the phone, only
+  while the sheet is the Workbench.
+
+4.0 is the seven pages of 3.0 as one face: they no longer sit side by side on home, but turn into each other.
 
 ## The AI
 
-Everything except the AI works with no packages installed. The AI is one shell script,
-`~/.local/share/atelier/ai`. A store face can only be its pages, so Today and Switches carry the script
-as plain text (`let aiCode`) and write it to that file unless the file is that text already; every page
-then runs `bash ~/.local/share/atelier/ai ...`. Read it there before you install.
+The AI is one shell script, `~/.local/share/atelier/ai`. A store face can only be its page, so the face carries
+the script as plain text (`let aiCode`) and writes it to that file unless the file is that text already; the
+face then runs `bash ~/.local/share/atelier/ai ...`. Read it there before you install.
 
-- It answers with **Claude Code** (`claude -p`, with no tools but web search for a spoken question, and none
-  at all for a brief, a question asked with notifications waiting, drafts and the day's suggestions), which has to be installed in Linux and signed in. Without it
-  the pages say so and everything else carries on.
+- It answers with **Claude Code** (`claude -p`), which has to be installed in Linux and signed in. A plain
+  question may use web search; a brief, or a question with notifications in it, runs with no tools at all
+  (notification text is written by others), and so do drafts and the day's suggestions. Without Claude Code
+  the face says so and everything else carries on.
 - What it sends to Claude, through your own Claude Code: what you said; for a brief, the titles of the
-  notifications waiting and up to 160 characters of their text (up to eight); for a draft, the message being answered; your calendar's next three
+  notifications waiting (up to eight); for a draft, the message being answered (from Recent, the last few of that conversation); your calendar's next three
   days, the weather and the phone's rough location. Nothing else leaves the phone, and nothing is stored
   outside `~/.local/share/atelier`.
-- It needs jq, curl and python, and speaks with RHVoice through PulseAudio. Those packages are in
-  `requires` on the AI page, whose tile offers to install them; until then the other pages draw as usual,
-  but nothing is drafted or suggested.
-- The weather is wttr.in's, by your network's location. Today shows °F where the phone's region uses it
-  and °C elsewhere; the AI goes by where the phone is, and `bash ~/.local/share/atelier/ai units metric`
-  (or `us`, or `auto`) settles it.
+- It needs jq, curl and python, and speaks with RHVoice through PulseAudio. Those packages are in `requires`,
+  so the face offers to install them first.
+- The weather is wttr.in's, by your network's location. Temperatures are °F where the phone's region uses
+  them and °C elsewhere; `bash ~/.local/share/atelier/ai units metric` (or `us`, or `auto`) settles it.
 
 MIT. Icons are Lucide (ISC); the paper is a scan from ambientCG (CC0); the fonts are Newsreader and Hanken Grotesk (OFL),
 loaded from Google Fonts' repository.
