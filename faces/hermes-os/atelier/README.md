@@ -36,8 +36,15 @@ through and its hues in the paper, the hills and the cards, and it follows when 
 
 Along the top, the battery shows its percentage inside it, with a clay bolt beside it while it charges.
 
+Turned on its side, the sheet lies open like a book, folded softly down the middle: on the left page each
+page's name, the orb and the bar, within reach of your thumb; on the right its cards, from top to foot. The AI
+page has the clock on the left and the orb on the right (an answer takes the right page, and the orb waits
+under the clock); Today puts the weather on the left; Replies the message on the left and your reply on the
+right; Focus the dial on the right and what's playing on the left; Switches its switches as tiles, two across.
+It keeps clear of a camera cutout or a navigation bar at the side.
+
 4.0 is the seven pages of 3.0 as one face: they no longer sit side by side on home, but turn into each other.
-4.1 adds vellum and clay you can mold.
+4.1 adds vellum and clay you can mold; 4.2, the book on its side.
 
 ## The AI
 
