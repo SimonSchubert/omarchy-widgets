@@ -1,0 +1,589 @@
+widget "eye-rest" {
+  size: 3x1
+  minSize: 3x1
+  padding: 8
+  meta { description: "Counts screen time and reminds you to look away every 20 minutes, with desktop notifications even when the panel is closed"; version: "1.0"; license: "MIT"; category: "productivity"; owl: 16 }
+  requires { pacman: ["bash", "coreutils", "grep", "libnotify", "hyprland", "procps-ng", "util-linux", "systemd"] }
+
+  source st = cmd("cat ~/.local/state/eye-rest/state.json 2>/dev/null || echo '{}'") every 5s json
+  source now = clock every 1s
+  state setupResult = ""
+
+  let interval = max(60, num(st.interval, 1200))
+  let paused = st.paused == true
+  let screenOn = st.screen == true
+  let locked = st.locked == true
+  let hasState = st.updated != null
+  let fresh = hasState && now - num(st.updated) < 120
+  let base = num(st.active, 0)
+  let drift = fresh && screenOn && !locked && !paused ? clamp(now - num(st.updated), 0, 60) : 0
+  let active = min(base + drift, interval)
+  let left = max(0, interval - active)
+  let pct = interval > 0 ? active / interval * 100 : 0
+  let due = active >= interval
+  let helper = st.helper == 1 && fresh
+  let tone = due ? red : pct >= 80 ? yellow : green
+  let mins = round(interval / 60)
+  let today = num(st.today, 0)
+  let headline = !hasState ? "Set up reminder" : !helper ? "Reminder service off" : locked ? "Locked" : due ? "Look 20 ft away" : paused ? "Paused" : "${ceil(left / 60)} min left"
+  let headlineColor = !hasState || !helper || due ? red : locked ? muted : paused ? yellow : foreground
+
+  onTap: screen()
+
+  component Rule() {
+    Spacer { height: 1; fill: width; background: alpha(muted, 0.25) }
+  }
+
+  Row {
+    fill: true
+    gap: 6
+    align: center
+    Box {
+      width: 44
+      height: 44
+      align: center
+      Ring {
+        value: active
+        max: interval
+        color: tone
+        track: surface
+        thickness: 5
+        start: 225
+        sweep: 270
+        width: 44
+        height: 44
+      }
+      Text { text: "${round(pct)}%"; fontSize: 11; bold: true; color: tone; align: center }
+    }
+    Column {
+      gap: 2
+      weight: 1
+      Text { text: headline; style: body; color: headlineColor; maxLines: 1 }
+      Row {
+        gap: 3
+        wrap: false
+        if helper {
+          Text {
+            text: paused ? "play" : "pause"
+            style: label
+            color: accent
+            padding: [2, 2]
+            background: surface
+            radius: 4 * corners
+            maxLines: 1
+            onTap: run("~/.local/bin/eye-rest toggle")
+          }
+          Text {
+            text: "break"
+            style: label
+            color: accent
+            padding: [2, 2]
+            background: surface
+            radius: 4 * corners
+            maxLines: 1
+            onTap: run("~/.local/bin/eye-rest reset")
+          }
+        } else {
+          Text {
+            text: "set up"
+            style: label
+            color: background
+            padding: [2, 2]
+            background: accent
+            radius: 4 * corners
+            maxLines: 1
+            onTap: screen()
+          }
+        }
+      }
+    }
+  }
+
+  screen {
+    title: "Eye rest"
+    Column {
+      fill: true
+      scroll: true
+      gap: 14
+      padding: 4
+
+      Row {
+        gap: 16
+        align: center
+        Box {
+          width: 96
+          height: 96
+          align: center
+          Ring {
+            value: active
+            max: interval
+            color: tone
+            track: surface
+            thickness: 9
+            start: 225
+            sweep: 270
+            width: 96
+            height: 96
+          }
+          Text { text: due ? "!" : "${round(pct)}%"; style: huge; color: tone; align: center }
+        }
+        Column {
+          gap: 4
+          weight: 1
+          Text { text: headline; style: title; color: headlineColor; maxLines: 2 }
+          Text {
+            text: !hasState ? "The reminder service is not set up yet. Set it up below." : !helper ? "The reminder service is not running." : locked ? "The screen is locked, so screen time is not counting." : paused ? "Counting is paused." : due ? "Look at something 20 feet away for 20 seconds." : "Next reminder in ${fmtDuration(left)}."
+            style: body
+            color: muted
+            maxLines: 3
+          }
+          Text { text: "Screen time today: ${fmtDuration(today)}"; style: small; color: muted }
+          Text { text: num(st.lastBreak, 0) > 0 ? "Last break: ${fmtTime(num(st.lastBreak), "HH:mm")}" : "No break yet"; style: small; color: muted }
+        }
+      }
+
+      if !helper {
+        Column {
+          gap: 8
+          padding: [12, 10]
+          background: surface
+          radius: 6 * corners
+          Text { text: hasState ? "The reminder service stopped" : "Set up the reminder service"; style: title; color: foreground }
+          Text {
+            text: "Writes a small helper to ~/.local/bin/eye-rest and a systemd user timer. Reminders then arrive while this panel is closed. Removing the widget removes all of it."
+            style: small
+            color: muted
+            maxLines: 4
+          }
+          Row {
+            gap: 8
+            align: center
+            Text {
+              text: "Set up reminders"
+              style: body
+              color: background
+              padding: [12, 7]
+              background: accent
+              radius: 4 * corners
+              onTap: setupResult = run("""
+              #!/usr/bin/env bash
+              # Eye Rest setup: install the helper, its notification icon and its systemd
+              # timer in the user account. The timer keeps counting and reminding while the
+              # widgets panel is closed.
+              set -u
+
+              DIR="${XDG_STATE_HOME:-$HOME/.local/state}/eye-rest"
+              MARKER="$DIR/install-version"
+              VERSION=5
+              SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/eye-rest"
+              ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+              ICON="$ICON_DIR/256x256/apps/eye-rest.png"
+              INDEX="$ICON_DIR/index.theme"
+              APP="${XDG_DATA_HOME:-$HOME/.local/share}/applications/eye-rest.desktop"
+              BIN="$HOME/.local/bin/eye-rest"
+              UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+              SERVICE="$UNIT_DIR/eye-rest.service"
+              TIMER="$UNIT_DIR/eye-rest.timer"
+
+              if [ -f "$MARKER" ] && [ "$(cat "$MARKER" 2>/dev/null)" = "$VERSION" ] && [ -x "$BIN" ] && [ -f "$ICON" ] && [ -f "$INDEX" ] && [ -f "$SERVICE" ] && [ -f "$TIMER" ]; then
+                if systemctl --user start eye-rest.timer >/dev/null 2>&1; then
+                  exit 0
+                fi
+                echo "The reminder service is installed, but the timer could not start."
+                exit 1
+              fi
+
+              tmpbin="$BIN.tmp.$$"
+              tmpicon="$ICON.tmp.$$"
+              tmpsvc="$SERVICE.tmp.$$"
+              tmptimer="$TIMER.tmp.$$"
+              tmpmarker="$MARKER.tmp.$$"
+              trap 'rm -f "$tmpbin" "$tmpicon" "$tmpsvc" "$tmptimer" "$tmpmarker"' EXIT
+
+              mkdir -p "$DIR" "$(dirname "$BIN")" "$UNIT_DIR" "$ICON_DIR/256x256/apps" || { echo "Could not create the install folders."; exit 1; }
+
+              cat >"$tmpbin" <<'EYE_REST_HELPER'
+              #!/usr/bin/env bash
+              # eye-rest — screen-time tracker for the "eye-rest" OWL widget.
+              #
+              # Counts the seconds the Hyprland screen is on and unlocked, and sends a
+              # desktop notification when it is time to look away. eye-rest.timer runs
+              # "eye-rest tick" every 30 s, so it keeps working while the widgets panel is
+              # closed. The widget reads state.json and calls the commands at the bottom.
+              #
+              # When the widget is gone from the widgets folder for a few minutes, the
+              # helper stops its timer and removes itself, so an uninstalled widget leaves
+              # nothing behind.
+              #
+              #   eye-rest [tick]          count this slice, remind if due
+              #   eye-rest reset           I took a break: start the stretch over
+              #   eye-rest pause|resume    stop or start counting
+              #   eye-rest toggle
+              #   eye-rest snooze SECONDS  delay the next reminder
+              #   eye-rest interval SEC    set the stretch length (60..86400)
+              #   eye-rest test            send a test notification
+              #   eye-rest status          print state.json
+
+              set -u
+
+              DIR="${XDG_STATE_HOME:-$HOME/.local/state}/eye-rest"
+              STATE="$DIR/state.json"
+              DATA="$DIR/data"
+              SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/eye-rest"
+              ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+              ICON="$ICON_DIR/256x256/apps/eye-rest.png"
+              INDEX="$ICON_DIR/index.theme"
+              APP="${XDG_DATA_HOME:-$HOME/.local/share}/applications/eye-rest.desktop"
+              BIN="$HOME/.local/bin/eye-rest"
+              UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+              WIDGETS="${OWL_WIDGETS:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-widgets}"
+              mkdir -p "$DIR" || exit 1
+
+              # One tick at a time: the timer and a button can meet.
+              exec 9>"$DIR/lock" || exit 1
+              flock -w 5 9 || exit 0
+
+              # A service started outside the graphical session has no Hyprland socket.
+              if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+                for d in "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/hypr/*; do
+                  [ -d "$d" ] || continue
+                  export HYPRLAND_INSTANCE_SIGNATURE="${d##*/}"
+                  break
+                done
+              fi
+
+              notify() {
+                notify-send -a "Eye Rest" -i eye-rest -u "${1:-normal}" "Time to look away" "$2" 2>/dev/null || true
+              }
+
+              isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+              # The widget file the store or the user leaves here; any name with "eye-rest".
+              widget_here() {
+                local f
+                for f in "$WIDGETS"/*eye-rest*.owl; do
+                  [ -e "$f" ] && return 0
+                done
+                return 1
+              }
+
+              # The widget was removed: stop the timer and take the helper with us.
+              cleanup() {
+                systemctl --user disable --now eye-rest.timer >/dev/null 2>&1 || true
+                systemctl --user stop eye-rest.service >/dev/null 2>&1 || true
+                rm -f "$UNIT_DIR/eye-rest.service" "$UNIT_DIR/eye-rest.timer"
+                systemctl --user daemon-reload >/dev/null 2>&1 || true
+                rm -f "$BIN" "$APP" "$ICON"
+                rm -rf "$SHARE" "$DIR"
+                if [ -f "$ICON_DIR/.eye-rest-index" ]; then
+                  rm -f "$INDEX" "$ICON_DIR/.eye-rest-index"
+                fi
+                rmdir "$ICON_DIR/256x256/apps" "$ICON_DIR/256x256" "$ICON_DIR" 2>/dev/null || true
+              }
+
+              tick() {
+                local now today interval active today_secs day last_break last_notify away last_ts missing
+                local paused screen locked delta due_before s tmp
+
+                now=$(date +%s)
+                today=$(date +%Y%m%d)
+
+                interval=$(cat "$DIR/interval" 2>/dev/null || echo 1200)
+                isnum "$interval" || interval=1200
+                [ "$interval" -ge 60 ] || interval=1200
+                [ "$interval" -le 86400 ] || interval=86400
+
+                # What the last tick left.
+                active=0; today_secs=0; day="$today"; last_break=0; last_notify=0; away=0; last_ts=$now; missing=0
+                # shellcheck disable=SC1090
+                [ -f "$DATA" ] && . "$DATA" 2>/dev/null || true
+                isnum "$active" || active=0
+                isnum "$today_secs" || today_secs=0
+                isnum "$last_break" || last_break=0
+                isnum "$last_notify" || last_notify=0
+                isnum "$away" || away=0
+                isnum "$last_ts" || last_ts=$now
+                isnum "$missing" || missing=0
+                [ "$day" = "$today" ] || { today_secs=0; day="$today"; }
+
+                # Ten ticks without a widget file: about five minutes, so a short edit or a
+                # moved folder does not remove a service the user still wants.
+                if widget_here; then
+                  missing=0
+                else
+                  missing=$((missing + 1))
+                  if [ "$missing" -ge 10 ]; then
+                    cleanup
+                    exit 0
+                  fi
+                fi
+
+                paused=0
+                [ -e "$DIR/paused" ] && paused=1
+
+                screen=0
+                hyprctl monitors 2>/dev/null | grep -q 'dpmsStatus: 1' && screen=1
+
+                locked=0
+                # Omarchy's lock screen is held by the shell itself, not a separate hyprlock,
+                # so ask its helper first; loginctl's hint and hyprlock are fallbacks.
+                if command -v omarchy-hyprland-session-locked >/dev/null 2>&1; then
+                  omarchy-hyprland-session-locked && locked=1
+                elif [ "$(loginctl show-session "${XDG_SESSION_ID:-0}" -p LockedHint --value 2>/dev/null)" = "yes" ]; then
+                  locked=1
+                fi
+                pgrep -x hyprlock >/dev/null 2>&1 && locked=1
+
+                # A long gap is suspend or a stopped timer, not screen time.
+                delta=$((now - last_ts))
+                [ "$delta" -lt 0 ] && delta=0
+                [ "$delta" -gt 90 ] && delta=0
+
+                due_before=0
+                [ "$active" -ge "$interval" ] && due_before=1
+
+                if [ "$paused" -eq 1 ]; then
+                  :
+                elif [ "$screen" -eq 1 ] && [ "$locked" -eq 0 ]; then
+                  active=$((active + delta))
+                  today_secs=$((today_secs + delta))
+                  away=0
+                else
+                  away=$((away + delta))
+                  # Half a minute away from the screen is a break: the next stretch starts over.
+                  if [ "$away" -ge 30 ] && [ "$active" -gt 0 ]; then
+                    active=0
+                    last_break=$now
+                    last_notify=0
+                  fi
+                fi
+
+                # Requests from the widget.
+                if [ -e "$DIR/reset" ]; then
+                  rm -f "$DIR/reset"
+                  active=0; away=0; last_break=$now; last_notify=0
+                fi
+                if [ -s "$DIR/snooze" ]; then
+                  s=$(cat "$DIR/snooze" 2>/dev/null || echo 0)
+                  rm -f "$DIR/snooze"
+                  isnum "$s" || s=0
+                  [ "$s" -gt 0 ] && active=$((interval - s))
+                  [ "$active" -lt 0 ] && active=0
+                  last_notify=0
+                fi
+
+                # Due: remind now, and again every five minutes until a break.
+                if [ "$active" -ge "$interval" ] && [ "$paused" -eq 0 ]; then
+                  if [ "$last_notify" -eq 0 ] || [ $((now - last_notify)) -ge 300 ]; then
+                    if [ "$due_before" -eq 1 ]; then
+                      notify normal "Still at the screen. Look 20 feet away for 20 seconds."
+                    else
+                      notify critical "You have been at the screen for $((interval / 60)) minutes. Look 20 feet away for 20 seconds."
+                    fi
+                    last_notify=$now
+                  fi
+                fi
+
+                # state.json, which the widget reads.
+                tmp="$STATE.tmp.$$"
+                printf '{"active":%d,"today":%d,"interval":%d,"paused":%s,"screen":%s,"locked":%s,"updated":%d,"lastBreak":%d,"helper":1}\n' \
+                  "$active" "$today_secs" "$interval" \
+                  "$([ "$paused" -eq 1 ] && echo true || echo false)" \
+                  "$([ "$screen" -eq 1 ] && echo true || echo false)" \
+                  "$([ "$locked" -eq 1 ] && echo true || echo false)" \
+                  "$now" "$last_break" > "$tmp" && mv -f "$tmp" "$STATE"
+
+                printf 'active=%d\ntoday_secs=%d\nday=%s\nlast_break=%d\nlast_notify=%d\naway=%d\nlast_ts=%d\nmissing=%d\n' \
+                  "$active" "$today_secs" "$day" "$last_break" "$last_notify" "$away" "$now" "$missing" > "$DATA.tmp.$$" \
+                  && mv -f "$DATA.tmp.$$" "$DATA"
+              }
+
+              case "${1:-tick}" in
+                tick) tick ;;
+                reset) : > "$DIR/reset"; tick ;;
+                pause) touch "$DIR/paused"; tick ;;
+                resume) rm -f "$DIR/paused"; tick ;;
+                toggle)
+                  if [ -e "$DIR/paused" ]; then rm -f "$DIR/paused"; else touch "$DIR/paused"; fi
+                  tick ;;
+                snooze)
+                  s="${2:-300}"; isnum "$s" || s=300
+                  [ "$s" -ge 1 ] || s=300
+                  printf '%s\n' "$s" > "$DIR/snooze"; tick ;;
+                interval)
+                  s="${2:-1200}"; isnum "$s" || s=1200
+                  [ "$s" -ge 60 ] || s=1200
+                  [ "$s" -le 86400 ] || s=86400
+                  printf '%s\n' "$s" > "$DIR/interval"; tick ;;
+                test)
+                  notify normal "If you can read this, notifications are working. The next reminder comes when the stretch is up." ;;
+                status) cat "$STATE" 2>/dev/null || echo '{}' ;;
+                *) echo "usage: eye-rest [tick|reset|pause|resume|toggle|snooze SECONDS|interval SECONDS|test|status]" >&2; exit 2 ;;
+              esac
+              EYE_REST_HELPER
+              chmod 755 "$tmpbin" && mv -f "$tmpbin" "$BIN" || { echo "Could not write $BIN."; exit 1; }
+
+              printf '%s' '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' | base64 -d >"$tmpicon" || { echo "Could not write the notification icon."; exit 1; }
+              chmod 644 "$tmpicon" && mv -f "$tmpicon" "$ICON" || { echo "Could not write $ICON."; exit 1; }
+
+              # A local hicolor theme makes the icon name resolvable by the shell's
+              # notification cards. Do not replace an index that is already there.
+              if [ ! -f "$INDEX" ]; then
+                cat >"$INDEX" <<'EYE_REST_INDEX'
+              [Icon Theme]
+              Name=Hicolor
+              Comment=Fallback icon theme
+              Directories=256x256/apps
+
+              [256x256/apps]
+              Size=256
+              Context=Applications
+              Type=Fixed
+              EYE_REST_INDEX
+                : >"$ICON_DIR/.eye-rest-index"
+              fi
+
+              # An earlier build installed a desktop entry; the icon theme alone is enough.
+              rm -f "$APP"
+
+              cat >"$tmpsvc" <<'EYE_REST_SERVICE'
+              [Unit]
+              Description=Eye Rest screen-time tick
+
+              [Service]
+              Type=oneshot
+              ExecStart=%h/.local/bin/eye-rest tick
+              EYE_REST_SERVICE
+              cat >"$tmptimer" <<'EYE_REST_TIMER'
+              [Unit]
+              Description=Eye Rest reminder timer
+
+              [Timer]
+              OnBootSec=20s
+              OnUnitActiveSec=30s
+              AccuracySec=1s
+              Unit=eye-rest.service
+
+              [Install]
+              WantedBy=timers.target
+              EYE_REST_TIMER
+              chmod 644 "$tmpsvc" "$tmptimer" && mv -f "$tmpsvc" "$SERVICE" && mv -f "$tmptimer" "$TIMER" || { echo "Could not write the systemd units."; exit 1; }
+
+              if systemctl --user daemon-reload >/dev/null 2>&1 \
+                 && systemctl --user enable eye-rest.timer >/dev/null 2>&1 \
+                 && systemctl --user restart eye-rest.timer >/dev/null 2>&1; then
+                printf '%s\n' "$VERSION" >"$tmpmarker" && mv -f "$tmpmarker" "$MARKER"
+                echo "Eye Rest reminder service installed."
+                exit 0
+              fi
+
+              echo "The reminder files are in place, but systemd could not start the timer."
+              exit 1
+              """)
+            }
+            if setupResult != "" {
+              Text { text: setupResult; style: small; color: muted; weight: 1; maxLines: 2 }
+            }
+          }
+        }
+      }
+
+      Rule { }
+
+      Text { text: "Remind me every"; style: label; color: muted }
+      Row {
+        gap: 6
+        for m in [20, 30, 45, 60] {
+          Text {
+            text: "${m} min"
+            style: body
+            color: mins == m ? background : accent
+            background: mins == m ? accent : surface
+            padding: [12, 7]
+            radius: 4 * corners
+            onTap: run("~/.local/bin/eye-rest interval ${m * 60}")
+          }
+        }
+      }
+
+      Row {
+        gap: 8
+        Text {
+          text: paused ? "Resume" : "Pause"
+          style: body
+          color: accent
+          padding: [12, 7]
+          background: surface
+          radius: 4 * corners
+          onTap: run("~/.local/bin/eye-rest toggle")
+        }
+        Text {
+          text: "I took a break"
+          style: body
+          color: accent
+          padding: [12, 7]
+          background: surface
+          radius: 4 * corners
+          onTap: run("~/.local/bin/eye-rest reset")
+        }
+        if due {
+          Text {
+            text: "Snooze 5 min"
+            style: body
+            color: yellow
+            padding: [12, 7]
+            background: surface
+            radius: 4 * corners
+            onTap: run("~/.local/bin/eye-rest snooze 300")
+          }
+        }
+      }
+
+      if hasState && !helper {
+        Text { text: "The timer stopped; use Set up reminders above."; style: small; color: red }
+      }
+
+      Rule { }
+
+      Text {
+        text: "The 20-20-20 rule: every 20 minutes, look at something 20 feet away for 20 seconds. The reminder arrives as a desktop notification, even when this panel is closed."
+        style: small
+        color: muted
+        maxLines: 4
+      }
+      Text {
+        text: "Screen time counts while the Hyprland screen is on and unlocked. Locking or turning the screen off for half a minute counts as a break. Pausing stops the clock."
+        style: small
+        color: muted
+        maxLines: 4
+      }
+
+      Spacer { weight: 1 }
+
+      Row {
+        gap: 8
+        if helper {
+          Text {
+            text: "Test notification"
+            style: body
+            color: accent
+            padding: [12, 7]
+            background: surface
+            radius: 4 * corners
+            onTap: run("~/.local/bin/eye-rest test")
+          }
+        }
+        Spacer { weight: 1 }
+        Text {
+          text: "Close"
+          style: body
+          color: muted
+          padding: [12, 7]
+          background: surface
+          radius: 4 * corners
+          onTap: close()
+        }
+      }
+    }
+  }
+}
