@@ -1,0 +1,2847 @@
+face "arch-boy" {
+  meta { owl: 29; description: "Arch-Boy 3000: calendar, Gmail, Claude Code and OpenCode sessions, phone gauges and a terminal on a glowing wrist-computer CRT with tabs."; version: "1.0"; license: "MIT"; category: "productivity" }
+
+  requires { pacman: ["python", "curl", "procps-ng", "iproute2"] }
+
+  // ── Embedded helper scripts, run with python3 -I -c ──
+  let gmailPy = """
+#!/usr/bin/env python3
+'''Gmail for the face arch-boy, connected one of two ways.
+
+  gmail-widget login-password  the simple way: address + Google app password (IMAP), typed in a terminal
+  gmail-widget login           sign in with Google in the browser (OAuth); needs an OAuth client
+                               ("Desktop app") from Google Cloud Console saved as client_secret*.json in Downloads
+  gmail-widget list            unread inbox mail as JSON, for the widget
+  gmail-widget body <id>       one letter's text as JSON
+  gmail-widget read <id>       mark one letter read
+  gmail-widget unread <id>     mark one letter unread
+  gmail-widget send '<json>'   send a letter: {to, subject, body}; "to" may hold several addresses, comma-separated
+  gmail-widget logout          forget whichever is connected
+
+Everything is kept in ~/.config/gmail-widget/, readable only by root.'''
+import base64, email.header, email.utils, getpass, glob, hashlib, html, http.server, imaplib, json, os, re
+import email.message, secrets, shutil, signal, smtplib, ssl, subprocess, sys, time
+import urllib.error, urllib.parse, urllib.request
+
+# Messages in the face's language: it passes WIDGET_LANG ("ru" or "en"); without it, Russian.
+RU = os.environ.get("WIDGET_LANG", "ru").startswith("ru")
+
+
+def T(ru, en):
+    return ru if RU else en
+
+
+DIR = os.path.expanduser("~/.config/gmail-widget")
+CLIENT = os.path.join(DIR, "client_secret.json")
+TOKEN = os.path.join(DIR, "token.json")
+ACCOUNT = os.path.join(DIR, "account.json")
+STATUS = os.path.join(DIR, "login-status")
+CACHE = os.path.expanduser("~/.cache/gmail-widget.json")
+SCOPE = "https://www.googleapis.com/auth/gmail.modify"
+API = "https://gmail.googleapis.com/gmail/v1/users/me"
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+# Python's imaplib and smtplib don't check the server's certificate unless given a context that does:
+# without one, anyone on the same Wi-Fi could pose as Gmail and take the password.
+TLS = ssl.create_default_context()
+
+
+def write_private(path, data):
+    '''Write a file only its owner can read, whole or not at all: a reader never sees it half-written.'''
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def check_id(mid):
+    '''A letter's id as list gave it: digits for IMAP, hex for the Gmail API. Anything else is refused.'''
+    if not re.fullmatch(r"\d{1,20}" if os.path.exists(ACCOUNT) else r"[0-9a-fA-F]{1,32}", mid or ""):
+        raise ValueError(T("неверный номер письма", "bad letter id"))
+    return mid
+
+
+def imap(acc):
+    m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=20, ssl_context=TLS)
+    m.login(acc["user"], acc["password"])
+    return m
+
+
+def out(obj):
+    json.dump(obj, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+def refresh_widget():
+    pass
+
+
+def set_status(s):
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    with open(STATUS, "w") as f:
+        f.write(s)
+    refresh_widget()
+
+
+def find_client():
+    if os.path.exists(CLIENT):
+        return True
+    pats = ["~/Downloads/client_secret*.json", "/sdcard/Download/client_secret*.json", "~/client_secret*.json"]
+    files = [f for p in pats for f in glob.glob(os.path.expanduser(p))]
+    # Only a Google "Desktop app" client is taken: /sdcard is writable by other apps, so anything
+    # else lying there under that name is left alone.
+    for f in sorted(files, key=os.path.getmtime, reverse=True):
+        try:
+            with open(f) as fh:
+                c = json.load(fh)
+            inst = c.get("installed") or {}
+            if (re.fullmatch(r"[\w-]{1,200}\.apps\.googleusercontent\.com", str(inst.get("client_id", "")))
+                    and str(inst.get("token_uri", "https://oauth2.googleapis.com/token")).startswith("https://oauth2.googleapis.com/")):
+                write_private(CLIENT, json.dumps(c))
+                return True
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+def client():
+    with open(CLIENT) as f:
+        c = json.load(f)
+    return c.get("installed") or c.get("web") or c
+
+
+def post(url, data):
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode(), method="POST")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def save_token(t):
+    write_private(TOKEN, json.dumps(t))
+
+
+def login():
+    if not find_client():
+        set_status(T("нет client_secret*.json в Загрузках", "no client_secret*.json in Downloads"))
+        return 1
+    c = client()
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    got = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            # Only Google's answer to this sign-in, with its state, ends the wait.
+            if q.get("state", [""])[0] == state and ("code" in q or "error" in q):
+                got.update({k: v[0] for k, v in q.items()})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            msg = T("Готово, вернитесь на домашний экран.", "Done, go back to the home screen.") if "code" in q else T("Вход не удался: ", "Sign-in failed: ") + html.escape(q.get("error", ["?"])[0])
+            self.wfile.write(f"<meta name=viewport content='width=device-width'><h2 style='font-family:sans-serif'>{msg}</h2>".encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    redirect = f"http://127.0.0.1:{srv.server_port}"
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+        "client_id": c["client_id"], "redirect_uri": redirect, "response_type": "code",
+        "scope": SCOPE + " email", "state": state, "code_challenge": challenge,
+        "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent"})
+    write_private(os.path.join(DIR, "login-url"), url)
+    set_status(T("ждём вход в браузере…", "waiting for the sign-in in the browser…"))
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    srv.timeout = 10
+    deadline = time.time() + 300
+    while not got and time.time() < deadline:
+        srv.handle_request()
+    if "code" not in got or got.get("state") != state:
+        set_status(T("вход не удался: ", "sign-in failed: ") + got.get("error", T("время вышло", "timed out")))
+        return 1
+    try:
+        t = post("https://oauth2.googleapis.com/token", {
+            "code": got["code"], "client_id": c["client_id"], "client_secret": c.get("client_secret", ""),
+            "redirect_uri": redirect, "grant_type": "authorization_code", "code_verifier": verifier})
+    except urllib.error.HTTPError as e:
+        set_status(T("вход не удался: ", "sign-in failed: ") + e.read().decode(errors="replace")[:100])
+        return 1
+    t["expires_at"] = time.time() + t.get("expires_in", 3600) - 60
+    save_token(t)
+    try:
+        t["email"] = api("/profile").get("emailAddress", "")
+        save_token(t)
+    except Exception:
+        pass
+    for f in (STATUS, ACCOUNT):
+        if os.path.exists(f):
+            os.remove(f)
+    refresh_widget()
+    return 0
+
+
+def access_token():
+    with open(TOKEN) as f:
+        t = json.load(f)
+    if time.time() < t.get("expires_at", 0):
+        return t["access_token"]
+    c = client()
+    n = post("https://oauth2.googleapis.com/token", {
+        "refresh_token": t["refresh_token"], "client_id": c["client_id"],
+        "client_secret": c.get("client_secret", ""), "grant_type": "refresh_token"})
+    t.update(n)
+    t["expires_at"] = time.time() + n.get("expires_in", 3600) - 60
+    save_token(t)
+    return t["access_token"]
+
+
+def api(path, **q):
+    url = API + path + ("?" + urllib.parse.urlencode(q, doseq=True) if q else "")
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def parse_from(v):
+    name, addr = email.utils.parseaddr(v)
+    return name or addr
+
+
+def domain(v):
+    '''The sender's domain, shown beside the name: a display name alone ("Google") can be anyone.'''
+    addr = email.utils.parseaddr(v)[1]
+    return addr.rsplit("@", 1)[1].lower() if "@" in addr else ""
+
+
+def login_password():
+    print(T("Подключение Gmail паролем приложения.", "Connecting Gmail with an app password."))
+    print(T("Пароль создаётся на https://myaccount.google.com/apppasswords (нужна двухэтапная проверка).\n", "Make the password at https://myaccount.google.com/apppasswords (2-Step Verification needed).\n"))
+    user = input(T("Адрес Gmail: ", "Gmail address: ")).strip()
+    pw = getpass.getpass(T("Пароль приложения (16 букв, ввод не виден): ", "App password (16 letters, hidden as you type): ")).replace(" ", "").strip()
+    try:
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=20, ssl_context=TLS)
+        m.login(user, pw)
+        m.logout()
+    except Exception as e:
+        print(T("\nНе удалось войти:", "\nCouldn't sign in:"), e)
+        print(T("Нужен именно пароль приложения, не обычный пароль от аккаунта.", "It takes an app password, not the account's own password."))
+        input(T("\nEnter — закрыть", "\nEnter to close"))
+        return 1
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    fd = os.open(ACCOUNT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"user": user, "password": pw}, f)
+    for f in (TOKEN, STATUS):
+        if os.path.exists(f):
+            os.remove(f)
+    refresh_widget()
+    print(T("\nГотово: почта", "\nDone:"), user, T("подключена. Окно можно закрыть.", "is connected. You can close this window."))
+    input(T("\nEnter — закрыть", "\nEnter to close"))
+    return 0
+
+
+def dec(v):
+    try:
+        return str(email.header.make_header(email.header.decode_header(v or ""))).strip()
+    except Exception:
+        return (v or "").strip()
+
+
+def imap_list(acc):
+    try:
+        m = imap(acc)
+    except imaplib.IMAP4.error:
+        return None
+    m.select("INBOX", readonly=True)
+    typ, data = m.uid("SEARCH", None, "UNSEEN")
+    ids = data[0].split() if data and data[0] else []
+    items = []
+    for i in reversed(ids[-20:]):
+        typ, d = m.uid("FETCH", i, "(X-GM-THRID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+        thr = re.search(rb"X-GM-THRID (\d+)", d[0][0])
+        t = imaplib.Internaldate2tuple(d[0][0])
+        hdr = email.message_from_bytes(d[0][1])
+        name, addr = email.utils.parseaddr(dec(hdr.get("From")))
+        items.append({"id": i.decode(), "thread": format(int(thr.group(1)), "x") if thr else "",
+                      "from": name or addr, "addr": addr, "domain": domain(addr), "subject": dec(hdr.get("Subject")),
+                      "time": int(time.mktime(t)) if t else 0})
+    m.logout()
+    return {"status": "ok", "method": "password", "account": acc["user"], "unread": len(ids), "items": items}
+
+
+def api_list():
+    r = api("/messages", q="is:unread in:inbox", maxResults=20)
+    items = []
+    for m0 in r.get("messages", []):
+        m = api(f"/messages/{m0['id']}", format="metadata", metadataHeaders=["From", "Subject"])
+        h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
+        items.append({"id": m0["id"], "thread": m.get("threadId", m0["id"]), "from": parse_from(h.get("from", "")), "addr": email.utils.parseaddr(h.get("from", ""))[1], "domain": domain(h.get("from", "")),
+                      "subject": h.get("subject", ""), "time": int(m.get("internalDate", "0")) // 1000})
+    unread = api("/labels/INBOX").get("messagesUnread", len(items))
+    return {"status": "ok", "method": "google", "account": load(TOKEN).get("email", ""),
+            "unread": unread, "items": items}
+
+
+URL = re.compile(r'''(?:https?://|mailto:)[^\s<>"'\x00]+''', re.I)
+MARK = re.compile(r"\x00(\d+)\x00")
+
+
+def html_to_text(h, links=None):
+    '''HTML as text. With `links` (a list), each <a href> becomes a \\x00n\\x00 mark and links[n] its (label, url).'''
+    h = re.sub(r"(?is)<(script|style|head|title)[^>]*>.*?</\1>", "", h)
+    h = re.sub(r"(?s)<!--.*?-->", "", h)
+    if links is not None:
+        def anchor(m):
+            url = html.unescape(m.group(2)).strip()
+            label = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(3)))).strip()
+            if not URL.fullmatch(url):
+                return " " + label + " "
+            links.append((label, url))
+            return f"\x00{len(links) - 1}\x00"
+        h = h.replace("\x00", "")
+        h = re.sub(r'''(?is)<a\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1[^>]*>(.*?)</a>''', anchor, h)
+    h = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</h\d>|</li>|</table>", "\n", h)
+    h = re.sub(r"<[^>]+>", "", h)
+    return html.unescape(h)
+
+
+def tidy(t):
+    t = t.replace("\r", "")
+    t = re.sub(r"[ \t ​‌‍͏﻿­]+", " ", t)
+    t = re.sub(r" ?\n ?", "\n", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+def link_part(label, url):
+    '''A link as the face shows it: what it says, and the host it really goes to.'''
+    url = url.rstrip(".,;:!?)]}>")
+    if url.lower().startswith("mailto:"):
+        host = url[7:].split("?")[0]
+    else:
+        u = urllib.parse.urlsplit(url)
+        host = (u.hostname or "").removeprefix("www.")
+    if not host:
+        return None
+    label = label.strip(" \n<>[]()")
+    if not label or URL.match(label) or label.lower().removeprefix("www.").rstrip("/") == host:
+        path = "" if url.lower().startswith("mailto:") else urllib.parse.urlsplit(url).path.rstrip("/")
+        tail = path.rsplit("/", 1)[-1][:24] if path else ""
+        label, host = host + ("/…/" + tail if tail and path.count("/") > 1 else path[:25]), ""
+    return {"link": url[:2000], "label": label[:70], "host": host[:60]}
+
+
+def body_parts(msg):
+    '''The letter as pieces in order: {"text": …} and {"link": url, "label": …, "host": …}.
+
+    Long addresses are unreadable in the middle of a letter, so each link is its own piece, shown by
+    its words (or its host) and opened on a tap.
+    '''
+    plain = htm = None
+    for part in (msg.walk() if msg.is_multipart() else [msg]):
+        if part.get_content_maintype() == "multipart" or part.get("Content-Disposition", "").startswith("attachment"):
+            continue
+        ct = part.get_content_type()
+        try:
+            data = part.get_payload(decode=True) or b""
+            txt = data.decode(part.get_content_charset() or "utf-8", errors="replace")
+        except Exception:
+            continue
+        if ct == "text/plain" and plain is None:
+            plain = txt
+        elif ct == "text/html" and htm is None:
+            htm = txt
+    links = []
+    # The plain part when it has no addresses in it; else the HTML, whose links have words.
+    if plain and plain.strip() and not (htm and URL.search(plain)):
+        t = plain.replace("\x00", "")
+    else:
+        t = html_to_text(htm or "", links)
+        if not t.strip() and plain:
+            t, links = plain.replace("\x00", ""), []
+
+    def bare(m):  # an address written out in the text
+        links.append(("", m.group(0)))
+        return f"\x00{len(links) - 1}\x00"
+    t = tidy(URL.sub(bare, t))[:12000]
+
+    parts, seen, n = [], set(), 0
+    for i, piece in enumerate(MARK.split(t)):
+        if i % 2 == 0:
+            piece = re.sub(r"^[)>\].,;]+(?=\s|$)", "", piece.strip(" \n"))   # what closed a link before it
+            piece = re.sub(r"(?<=\s)[(<\[]+$", "", piece).strip(" \n")        # what opens the one after
+            piece = re.sub(r"^[\s<>\[\]()|·•:-]+$", "", piece)  # only the brackets a link stood in
+            if piece:
+                parts.append({"text": piece})
+            continue
+        label, url = links[int(piece)]
+        lp = link_part(label, url)
+        if not lp or n >= 60:
+            continue
+        key = (lp["link"], lp["label"])
+        if key in seen or (not label and lp["link"] in {k[0] for k in seen}):
+            continue
+        seen.add(key)
+        n += 1
+        parts.append(lp)
+    return parts
+
+
+def b64url(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def body(mid):
+    check_id(mid)
+    if os.path.exists(ACCOUNT):
+        m = imap(load(ACCOUNT))
+        m.select("INBOX", readonly=True)
+        typ, d = m.uid("FETCH", mid.encode(), "(BODY.PEEK[])")
+        m.logout()
+        if not d or not d[0] or not isinstance(d[0], tuple):
+            return out({"id": mid, "error": T("письмо не найдено", "letter not found")})
+        msg = email.message_from_bytes(d[0][1])
+    else:
+        r = api(f"/messages/{mid}", format="raw")
+        msg = email.message_from_bytes(b64url(r["raw"]))
+    name, addr = email.utils.parseaddr(dec(msg.get("From")))
+    try:
+        t = int(email.utils.parsedate_to_datetime(msg.get("Date")).timestamp())
+    except Exception:
+        t = 0
+    out({"id": mid, "from": name or addr, "address": addr, "subject": dec(msg.get("Subject")), "time": t, "parts": body_parts(msg)})
+
+
+def mark(mid, seen):
+    '''Mark one letter read (seen=True) or unread (seen=False).'''
+    check_id(mid)
+    if os.path.exists(ACCOUNT):
+        m = imap(load(ACCOUNT))
+        m.select("INBOX")
+        m.uid("STORE", mid.encode(), "+FLAGS" if seen else "-FLAGS", "(\\Seen)")
+        m.logout()
+    else:
+        change = {"removeLabelIds": ["UNREAD"]} if seen else {"addLabelIds": ["UNREAD"]}
+        req = urllib.request.Request(API + f"/messages/{mid}/modify", method="POST",
+                                     data=json.dumps(change).encode(),
+                                     headers={"Authorization": "Bearer " + access_token(), "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=20).read()
+    out({"ok": True})
+
+
+def send(letter):
+    to = [a.strip() for a in re.split(r"[,;\s]+", letter.get("to", "")) if a.strip()]
+    bad = [a for a in to if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", a)]
+    if not to or bad:
+        return out({"error": T("проверьте адрес: ", "check the address: ") + (", ".join(bad) or T("он пустой", "it's empty"))})
+    msg = email.message.EmailMessage()
+    msg["To"] = ", ".join(to)
+    msg["Subject"] = letter.get("subject", "").strip()
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain="omalauncher")
+    msg.set_content(letter.get("body", ""))
+    if os.path.exists(ACCOUNT):
+        acc = load(ACCOUNT)
+        msg["From"] = acc["user"]
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20, context=TLS) as s:
+            s.login(acc["user"], acc["password"])
+            s.send_message(msg)
+    elif os.path.exists(TOKEN):
+        msg["From"] = load(TOKEN).get("email", "")
+        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+        req = urllib.request.Request(API + "/messages/send", method="POST", data=json.dumps({"raw": raw}).encode(),
+                                     headers={"Authorization": "Bearer " + access_token(), "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=20).read()
+    else:
+        return out({"error": T("почта не подключена", "mail isn't connected")})
+    out({"ok": True})
+
+
+def listing():
+    note = open(STATUS).read().strip() if os.path.exists(STATUS) else None
+    if not os.path.exists(ACCOUNT) and not os.path.exists(TOKEN):
+        return out({"status": "none", "hasClient": find_client(), "note": note})
+    try:
+        if os.path.exists(ACCOUNT):
+            res = imap_list(load(ACCOUNT))
+            if res is None:
+                return out({"status": "none", "hasClient": find_client(), "note": T("пароль больше не подходит, подключите заново", "the password no longer works, connect again")})
+        else:
+            res = api_list()
+        write_private(CACHE, json.dumps(res, ensure_ascii=False))
+        return out(res)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")
+        if e.code in (400, 401) or "invalid_grant" in detail:
+            return out({"status": "none", "hasClient": True, "note": T("вход истёк, войдите снова", "the sign-in expired, sign in again")})
+        err = f"Gmail API {e.code}"
+    except Exception as e:
+        err = str(e)[:120]
+    try:
+        res = load(CACHE)
+        res.update(stale=True, error=err)
+        return out(res)
+    except Exception:
+        return out({"status": "error", "error": err})
+
+
+def too_slow(*_):
+    raise TimeoutError(T("нет ответа от Google", "no answer from Google"))
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
+    # The face's run() and cmd() stop a command after 30 s without its answer: give one before that.
+    if cmd not in ("login", "login-password"):
+        signal.signal(signal.SIGALRM, too_slow)
+        signal.alarm(25)
+    if cmd == "login":
+        sys.exit(login())
+    elif cmd == "login-password":
+        sys.exit(login_password())
+    elif cmd == "body":
+        try:
+            body(sys.argv[2])
+        except Exception as e:
+            out({"id": sys.argv[2], "error": str(e)[:200]})
+    elif cmd == "send":
+        # "at" makes every answer different, so the face sees each one, even two alike in a row.
+        _out = out
+        out = lambda o: _out(dict(o, at=time.time()))
+        try:
+            send(json.loads(sys.argv[2]))
+        except smtplib.SMTPAuthenticationError:
+            out({"error": T("Gmail не принял пароль приложения, подключите почту заново", "Gmail refused the app password, connect the mail again")})
+        except TimeoutError:
+            # The letter may already be out: say so, so a second tap doesn't send it twice unknowingly.
+            out({"error": T("нет ответа от Google: письмо могло уйти, проверьте «Отправленные» перед повтором", "no answer from Google: the letter may have gone, check Sent before trying again")})
+        except Exception as e:
+            out({"error": str(e)[:200]})
+    elif cmd in ("read", "unread"):
+        try:
+            mark(sys.argv[2], cmd == "read")
+        except Exception as e:
+            out({"error": str(e)[:200]})
+    elif cmd == "logout":
+        try:  # Signed in with Google: take the sign-in back at Google too, so a copy of the token stops working.
+            if os.path.exists(TOKEN):
+                t = load(TOKEN)
+                post("https://oauth2.googleapis.com/revoke", {"token": t.get("refresh_token") or t.get("access_token", "")})
+        except Exception:
+            pass
+        for f in (TOKEN, ACCOUNT, CACHE, STATUS, os.path.join(DIR, "login-url")):
+            if os.path.exists(f):
+                os.remove(f)
+        refresh_widget()
+    else:
+        listing()
+"""
+  let gcalPy = """
+#!/usr/bin/env python3
+'''Google Calendar writes for the face arch-boy (the phone's calendar is read-only there),
+over CalDAV with the same Google app password the mail uses (~/.config/gmail-widget/account.json,
+set with `gmail-widget login-password`).
+
+  gcal-widget status                     {status: ok|no-login, calendars: [{id, name}]}
+  gcal-widget add '<json>'               {title, location, allDay, start, end, day}
+  gcal-widget update '<find>' '<json>'
+  gcal-widget delete '<find>'
+
+<find> is the event as the phone shows it, {title, start, end, allDay, day}; start/end are Unix seconds,
+day is yyyy-MM-dd. A repeating event is changed or deleted only at that time, not the whole series.'''
+import base64, datetime, html, json, os, re, signal, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+from zoneinfo import ZoneInfo
+
+# Messages in the face's language: it passes WIDGET_LANG ("ru" or "en"); without it, Russian.
+RU = os.environ.get("WIDGET_LANG", "ru").startswith("ru")
+
+
+def T(ru, en):
+    return ru if RU else en
+
+
+ACCOUNT = os.path.expanduser("~/.config/gmail-widget/account.json")
+HOST = "https://www.google.com"
+UTC = datetime.timezone.utc
+
+
+def out(o):
+    # "at" makes every answer different, so the face sees each one, even two alike in a row.
+    o = dict(o, at=time.time())
+    json.dump(o, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+def acc():
+    with open(ACCOUNT) as f:
+        return json.load(f)
+
+
+def cal_path():
+    return f"/calendar/dav/{urllib.parse.quote(acc()['user'])}/events/"
+
+
+def dav(method, path, body=None, headers=None):
+    a = acc()
+    req = urllib.request.Request(HOST + path, method=method, data=body.encode() if body is not None else None, headers=headers or {})
+    # Unredirected: the password goes to Google's CalDAV host only, never on to wherever a redirect points.
+    req.add_unredirected_header("Authorization", "Basic " + base64.b64encode(f"{a['user']}:{a['password']}".encode()).decode())
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return r.status, r.headers, r.read().decode(errors="replace")
+
+
+# ── iCalendar ──
+
+def unfold(text):
+    return re.sub(r"\r?\n[ \t]", "", text).replace("\r\n", "\n").split("\n")
+
+
+def unfold_text(text):
+    return re.sub(r"\r?\n[ \t]", "", text)
+
+
+def esc(s):
+    # A lone CR would end the line on Google's side and start a property of the caller's choosing.
+    s = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", s.replace("\r\n", "\n").replace("\r", "\n"))
+    return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+def unesc(s):
+    return re.sub(r"\\(.)", lambda m: "\n" if m.group(1) in "nN" else m.group(1), s)
+
+
+def prop(line):
+    ''''DTSTART;TZID=X:2025…' -> ('DTSTART', {'TZID': 'X'}, '2025…')'''
+    head, _, value = line.partition(":")
+    parts = head.split(";")
+    params = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+    return parts[0].upper(), params, value
+
+
+def zone(name):
+    '''An IANA zone, or None (local time) for one Python doesn't know, like Outlook's "Pacific Standard Time".'''
+    try:
+        return ZoneInfo(name.strip('"'))
+    except Exception:
+        return None
+
+
+def when(params, value):
+    '''('t', epoch) for a time, ('d', 'yyyy-mm-dd') for a date, plus the tz it was written in.'''
+    if params.get("VALUE") == "DATE" or re.fullmatch(r"\d{8}", value):
+        return ("d", f"{value[:4]}-{value[4:6]}-{value[6:8]}"), None
+    tz = UTC if value.endswith("Z") else (zone(params["TZID"]) if "TZID" in params else None)
+    dt = datetime.datetime.strptime(value.rstrip("Z"), "%Y%m%dT%H%M%S")
+    dt = dt.replace(tzinfo=tz) if tz else dt.astimezone()
+    return ("t", int(dt.timestamp())), tz
+
+
+def events(lines):
+    '''The VEVENTs as (begin, end) line indexes.'''
+    res, start = [], None
+    for i, l in enumerate(lines):
+        if l == "BEGIN:VEVENT":
+            start = i
+        elif l == "END:VEVENT" and start is not None:
+            res.append((start, i))
+            start = None
+    return res
+
+
+def fields(lines, b, e):
+    f = {}
+    for l in lines[b + 1:e]:
+        name, params, value = prop(l)
+        if name in ("SUMMARY", "DTSTART", "RRULE", "RECURRENCE-ID", "UID") and name not in f:
+            f[name] = (params, value)
+    return f
+
+
+def time_lines(e):
+    if e.get("allDay"):
+        d = datetime.date.fromisoformat(e["day"])
+        try:  # how many days it spans: an edited multi-day event keeps its length
+            days = min(366, max(1, int(e.get("days") or 1)))
+        except (TypeError, ValueError):
+            days = 1
+        n = d + datetime.timedelta(days=days)
+        return [f"DTSTART;VALUE=DATE:{d:%Y%m%d}", f"DTEND;VALUE=DATE:{n:%Y%m%d}"]
+    s = datetime.datetime.fromtimestamp(int(e["start"]), UTC)
+    t = datetime.datetime.fromtimestamp(int(e["end"]), UTC)
+    return [f"DTSTART:{s:%Y%m%dT%H%M%SZ}", f"DTEND:{t:%Y%m%dT%H%M%SZ}"]
+
+
+def stamp():
+    return "DTSTAMP:" + datetime.datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def content_lines(e):
+    ls = [f"SUMMARY:{esc(e.get('title', ''))}"] + time_lines(e)
+    if e.get("location"):
+        ls.append(f"LOCATION:{esc(e['location'])}")
+    return ls
+
+
+def rewrite(lines, b, e, new):
+    '''The VEVENT at b..e with its title, times and place replaced by new's.'''
+    keep = [l for l in lines[b + 1:e] if prop(l)[0] not in ("SUMMARY", "DTSTART", "DTEND", "DURATION", "LOCATION", "DTSTAMP", "SEQUENCE")]
+    seq = max([int(prop(l)[2]) for l in lines[b + 1:e] if prop(l)[0] == "SEQUENCE"] or [0]) + 1
+    return lines[:b + 1] + keep + content_lines(new) + [stamp(), f"SEQUENCE:{seq}"] + lines[e:]
+
+
+# ── finding the event the phone shows ──
+
+def query(lo, hi):
+    body = f'''<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+ <d:prop><d:getetag/><c:calendar-data/></d:prop>
+ <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">
+  <c:time-range start="{lo:%Y%m%dT%H%M%SZ}" end="{hi:%Y%m%dT%H%M%SZ}"/>
+ </c:comp-filter></c:comp-filter></c:filter>
+</c:calendar-query>'''
+    _, _, t = dav("REPORT", cal_path(), body, {"Depth": "1", "Content-Type": "application/xml; charset=utf-8"})
+    res = []
+    for r in re.findall(r"<D:response[^>]*>(.*?)</D:response>", t, re.S):
+        href = re.search(r"<D:href>(.*?)</D:href>", r)
+        etag = re.search(r"<D:getetag>(.*?)</D:getetag>", r)
+        data = re.search(r"<caldav:calendar-data[^>]*>(.*?)</caldav:calendar-data>", r, re.S)
+        if href and data:
+            res.append((html.unescape(href.group(1)), html.unescape(etag.group(1)) if etag else None, html.unescape(data.group(1))))
+    return res
+
+
+def find(e):
+    '''(href, etag, lines, kind, index) for the event: kind is single, override (a moved time of a
+    repeating event) or instance (a plain time of one), with the master's index and the RECURRENCE-ID value.'''
+    title = e.get("title", "")
+    if e.get("allDay"):
+        want = ("d", e["day"])
+        lo = datetime.datetime.fromisoformat(e["day"]).replace(tzinfo=UTC) - datetime.timedelta(days=1)
+        hi = lo + datetime.timedelta(days=3)
+    else:
+        want = ("t", int(e["start"]))
+        lo = datetime.datetime.fromtimestamp(int(e["start"]) - 86400, UTC)
+        hi = datetime.datetime.fromtimestamp(int(e["end"]) + 86400, UTC)
+    for href, etag, data in query(lo, hi):
+        # The query's copy of a repeating event can hold only the parts in range: work on the whole file.
+        if title and esc(title) not in unfold_text(data):
+            continue
+        _, hdr, data = dav("GET", href)
+        etag = hdr.get("ETag", etag)
+        lines = [l for l in unfold(data) if l != ""]
+        evs = events(lines)
+        # A single event or a moved time, at exactly that start.
+        for b, en in evs:
+            f = fields(lines, b, en)
+            if unesc(f.get("SUMMARY", ({}, ""))[1]) != title or "DTSTART" not in f:
+                continue
+            if when(*f["DTSTART"])[0] == want and "RRULE" not in f:
+                return href, etag, lines, ("override" if "RECURRENCE-ID" in f else "single"), (b, en, f)
+        # A plain time of a repeating one: the series' time of day on that date.
+        for b, en in evs:
+            f = fields(lines, b, en)
+            if "RRULE" not in f or unesc(f.get("SUMMARY", ({}, ""))[1]) != title:
+                continue
+            params, value = f["DTSTART"]
+            (kind, v), tz = when(params, value)
+            if kind == "d" and want[0] == "d":
+                rid = ";VALUE=DATE:" + want[1].replace("-", "")
+                return href, etag, lines, "instance", (b, en, f, rid)
+            if kind == "t" and want[0] == "t":
+                z = tz or datetime.datetime.now().astimezone().tzinfo
+                first = datetime.datetime.fromtimestamp(v, z)
+                at = datetime.datetime.fromtimestamp(want[1], z)
+                if (at.hour, at.minute, at.second) == (first.hour, first.minute, first.second):
+                    if "TZID" in params:
+                        rid = f";TZID={params['TZID']}:{at:%Y%m%dT%H%M%S}"
+                    else:
+                        rid = ":" + at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+                    return href, etag, lines, "instance", (b, en, f, rid)
+    return None
+
+
+def put(href, etag, lines):
+    # No If-Match: Google answers 400 to the ETags its own REPORT gives, now and then.
+    dav("PUT", href, "\r\n".join(lines) + "\r\n", {"Content-Type": "text/calendar; charset=utf-8"})
+
+
+def master_index(lines):
+    for b, en in events(lines):
+        if "RRULE" in fields(lines, b, en):
+            return b, en
+    return None
+
+
+# ── commands ──
+
+def add(e):
+    uid = uuid.uuid4().hex + "@omalauncher"
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//omalauncher//arch-boy//EN", "BEGIN:VEVENT",
+             f"UID:{uid}", stamp()] + content_lines(e) + ["END:VEVENT", "END:VCALENDAR"]
+    dav("PUT", cal_path() + urllib.parse.quote(uid) + ".ics", "\r\n".join(lines) + "\r\n",
+        {"Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*"})
+    out({"ok": True})
+
+
+def delete(e):
+    hit = find(e)
+    if not hit:
+        return out({"error": T("событие не найдено в Google Календаре (может, оно из другого календаря телефона)", "event not found in Google Calendar (it may be from another of the phone's calendars)")})
+    href, etag, lines, kind, info = hit
+    if kind == "single":
+        h = {"If-Match": etag} if etag else {}
+        dav("DELETE", href, None, h)
+    elif kind == "instance":
+        b, en, f, rid = info
+        lines = lines[:en] + ["EXDATE" + rid] + lines[en:]
+        put(href, etag, lines)
+    else:  # a moved time: drop it and leave its original time out of the series
+        b, en, f = info
+        params, value = f["RECURRENCE-ID"]
+        rid = "".join(f";{k}={v}" for k, v in params.items()) + ":" + value
+        lines = lines[:b] + lines[en + 1:]
+        m = master_index(lines)
+        if m:
+            lines = lines[:m[1]] + ["EXDATE" + rid] + lines[m[1]:]
+        put(href, etag, lines)
+    out({"ok": True})
+
+
+def update(e, new):
+    hit = find(e)
+    if not hit:
+        return out({"error": T("событие не найдено в Google Календаре (может, оно из другого календаря телефона)", "event not found in Google Calendar (it may be from another of the phone's calendars)")})
+    href, etag, lines, kind, info = hit
+    if kind in ("single", "override"):
+        b, en = info[0], info[1]
+        lines = rewrite(lines, b, en, new)
+    else:  # a plain time of a repeating one: add a changed copy of just that time
+        b, en, f, rid = info
+        uid = f["UID"][1]
+        ov = ["BEGIN:VEVENT", f"UID:{uid}", "RECURRENCE-ID" + rid, stamp(), "SEQUENCE:1"] + content_lines(new) + ["END:VEVENT"]
+        end = max(i for i, l in enumerate(lines) if l == "END:VCALENDAR")
+        lines = lines[:end] + ov + lines[end:]
+    put(href, etag, lines)
+    out({"ok": True})
+
+
+def status():
+    if not os.path.exists(ACCOUNT):
+        return out({"status": "no-login"})
+    try:
+        dav("PROPFIND", cal_path(), '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/></d:prop></d:propfind>',
+            {"Depth": "0", "Content-Type": "application/xml"})
+        return out({"status": "ok", "calendars": [{"id": "primary", "name": acc()["user"]}]})
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return out({"status": "no-login", "note": T("пароль приложения не подходит, подключите заново", "the app password doesn't work, connect again")})
+        return out({"status": "ok", "stale": True, "error": f"Google Calendar {e.code}", "calendars": []})
+    except Exception as e:
+        return out({"status": "ok", "stale": True, "error": str(e)[:100], "calendars": []})
+
+
+def too_slow(*_):
+    raise TimeoutError(T("Google Календарь не ответил вовремя", "Google Calendar didn't answer in time"))
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    # The face's run() stops a command after 30 s, and a form waiting for its answer would wait forever.
+    signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(25)
+    try:
+        if cmd == "add":
+            add(json.loads(sys.argv[2]))
+        elif cmd == "delete":
+            delete(json.loads(sys.argv[2]))
+        elif cmd == "update":
+            update(json.loads(sys.argv[2]), json.loads(sys.argv[3]))
+        else:
+            status()
+    except urllib.error.HTTPError as e:
+        out({"error": f"Google Calendar {e.code}: " + e.read().decode(errors="replace")[:150]})
+    except Exception as e:
+        out({"error": str(e)[:200]})
+"""
+  let sessionsPy = """
+#!/usr/bin/env python3
+'''Recent local Claude Code and OpenCode sessions as JSON, newest first.
+
+  agent-sessions [limit]                     the list: each {agent, id, title, cwd, time}
+  agent-sessions rename <agent> <id> <title> rename one, in the agent's own store, so the agent shows it too
+  agent-sessions delete <agent> <id>         delete one from the agent for good
+
+Claude Code's are cached by file mtime, since its .jsonl files can be many MB.'''
+import glob, json, os, re, shutil, sqlite3, subprocess, sys, time
+
+# Messages in the face's language: it passes WIDGET_LANG ("ru" or "en"); without it, Russian.
+RU = os.environ.get("WIDGET_LANG", "ru").startswith("ru")
+
+
+def T(ru, en):
+    return ru if RU else en
+
+
+OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+CACHE = os.path.expanduser("~/.cache/agent-sessions.json")
+
+
+def load_cache():
+    try:
+        with open(CACHE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def claude_session(path):
+    custom = auto = first = cwd = None
+    with open(path, errors="replace") as f:
+        for line in f:
+            if '"ai-title"' in line or '"custom-title"' in line or '"summary"' in line:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                # A name you gave (/rename, or rename here) wins over one Claude made up, whichever came last.
+                if o.get("customTitle"):
+                    custom = o["customTitle"]
+                elif o.get("aiTitle") or (o.get("type") == "summary" and o.get("summary")):
+                    auto = o.get("aiTitle") or o.get("summary")
+            elif first is None and '"type":"user"' in line:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                cwd = cwd or o.get("cwd")
+                c = (o.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+                if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
+                    first = " ".join(c.split())[:120]
+    title = custom or auto or first
+    if not title:
+        return None
+    return {"title": title, "cwd": cwd or ""}
+
+
+def claude(limit):
+    cache, out = load_cache(), []
+    new_cache = {}
+    for path in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
+        try:
+            mtime = int(os.path.getmtime(path))
+        except OSError:
+            continue
+        c = cache.get(path)
+        if not c or c.get("mtime") != mtime:
+            try:
+                s = claude_session(path)
+            except Exception:
+                s = None
+            c = {"mtime": mtime, "s": s}
+        new_cache[path] = c
+        if c["s"]:
+            out.append({"agent": "claude", "id": os.path.basename(path)[:-6],
+                        "title": c["s"]["title"], "cwd": c["s"]["cwd"], "time": mtime})
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        # Holds the start of each session's first prompt: readable only by its owner.
+        os.makedirs(os.path.dirname(CACHE), mode=0o700, exist_ok=True)
+        tmp = f"{CACHE}.{os.getpid()}.tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(new_cache, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CACHE)
+    except Exception:
+        pass
+    return out
+
+
+def opencode(limit):
+    if not os.path.exists(OPENCODE_DB):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=2)
+        rows = con.execute(
+            "select id, title, directory, time_updated from session_v2 "
+            "where parent_id is null and time_archived is null order by time_updated desc limit ?", (limit,)).fetchall()
+    except Exception:
+        return []
+    return [{"agent": "opencode", "id": r[0], "title": r[1] or "(untitled)", "cwd": r[2] or "",
+             "time": int((r[3] or 0) / 1000) if (r[3] or 0) > 10**11 else int(r[3] or 0)} for r in rows]
+
+
+def valid_id(sid):
+    '''Session ids are letters, digits, - and _, never starting with -: no paths, globs or options.'''
+    return bool(sid) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,99}", sid) is not None
+
+
+def claude_file(sid):
+    '''The session's .jsonl, or None. Only a plain session id is looked up, never a path.'''
+    if not valid_id(sid):
+        return None
+    return next((p for p in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl"))
+                 if os.path.basename(p) == sid + ".jsonl"), None)
+
+
+def rename(agent, sid, title):
+    if not valid_id(sid):
+        return {"error": T("неверный id сессии", "bad session id")}
+    title = " ".join(title.split())[:200]
+    if not title:
+        return {"error": T("пустое имя", "empty name")}
+    if agent == "claude":
+        path = claude_file(sid)
+        if not path:
+            return {"error": T("сессия не найдена", "session not found")}
+        # The same line Claude Code's /rename writes; the newest one counts.
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "custom-title", "customTitle": title, "sessionId": sid}, ensure_ascii=False, separators=(",", ":")) + "\n")
+    elif agent == "opencode":
+        con = sqlite3.connect(OPENCODE_DB, timeout=5)
+        with con:
+            n = con.execute("update session_v2 set title = ? where id = ?", (title, sid)).rowcount
+        if not n:
+            return {"error": T("сессия не найдена", "session not found")}
+    else:
+        return {"error": T("не умею переименовывать ", "can't rename ") + agent}
+    return {"ok": True}
+
+
+def delete(agent, sid):
+    if not valid_id(sid):
+        return {"error": T("неверный id сессии", "bad session id")}
+    if agent == "claude":
+        path = claude_file(sid)
+        if not path:
+            return {"error": T("сессия не найдена", "session not found")}
+        os.remove(path)
+        # What Claude Code keeps next to it: subagents and tool output, file snapshots, todos.
+        for extra in [path[:-6], os.path.expanduser(f"~/.claude/file-history/{sid}")]:
+            if os.path.isdir(extra):
+                shutil.rmtree(extra, ignore_errors=True)
+        for todo in glob.glob(os.path.expanduser(f"~/.claude/todos/{sid}-*.json")):
+            os.remove(todo)
+    elif agent == "opencode":
+        # OpenCode's own command, which also removes the session's messages and child sessions.
+        exe = shutil.which("opencode") or os.path.expanduser("~/.local/share/mise/installs/opencode/latest/opencode")
+        r = subprocess.run([exe, "session", "delete", sid], capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return {"error": (r.stderr or r.stdout or T("opencode не смог удалить", "opencode couldn't delete it")).strip()[:200]}
+    else:
+        return {"error": T("не умею удалять ", "can't delete ") + agent}
+    return {"ok": True}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("rename", "delete"):
+        try:
+            if sys.argv[1] == "rename":
+                res = rename(sys.argv[2], sys.argv[3], sys.argv[4])
+            else:
+                res = delete(sys.argv[2], sys.argv[3])
+        except Exception as e:
+            res = {"error": str(e)[:200]}
+        # "at" makes every answer different, so the face sees each one.
+        json.dump(dict(res, at=time.time()), sys.stdout, ensure_ascii=False)
+    else:
+        limit = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 15
+        items = sorted(claude(limit) + opencode(limit), key=lambda s: -s["time"])[:limit]
+        home = os.path.expanduser("~")
+        for it in items:  # "where": the folder as it's shown, home as ~
+            c = it["cwd"]
+            it["where"] = "~" + c[len(home):] if c == home or c.startswith(home + "/") else c
+        json.dump(items, sys.stdout, ensure_ascii=False)
+"""
+  let sysPy = """
+#!/usr/bin/env python3
+'''This Linux's load for the Arch-Boy face: the CPU in use and the busiest processes.
+
+  sysstat   prints {"cpu": percent, "top": [{pid, name, cpu, rss}], "at": time} as JSON
+
+Linux here sees only its own processes, not Android's apps: their use is in Android's battery settings.
+'''
+import json, os, time
+
+TICK = os.sysconf("SC_CLK_TCK")
+
+
+def cpu_total():
+    try:
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        return sum(v), v[3] + (v[4] if len(v) > 4 else 0)  # all, idle
+    except Exception:
+        return None
+
+
+def procs():
+    out = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():  # not this script itself
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                s = f.read()
+            name = s[s.index("(") + 1:s.rindex(")")]
+            rest = s[s.rindex(")") + 2:].split()
+            ticks = int(rest[11]) + int(rest[12])  # utime + stime
+            rss = int(rest[21]) * os.sysconf("SC_PAGE_SIZE")
+            out[pid] = (name, ticks, rss)
+        except Exception:
+            pass
+    return out
+
+
+def main():
+    c1, p1, t1 = cpu_total(), procs(), time.time()
+    time.sleep(0.5)
+    c2, p2, t2 = cpu_total(), procs(), time.time()
+    cpu = None
+    if c1 and c2 and c2[0] > c1[0]:
+        cpu = round(100 * (1 - (c2[1] - c1[1]) / (c2[0] - c1[0])), 1)
+    top = []
+    for pid, (name, ticks, rss) in p2.items():
+        before = p1.get(pid)
+        used = (ticks - before[1]) / TICK / (t2 - t1) * 100 if before else 0
+        top.append({"pid": int(pid), "name": name, "cpu": round(used, 1), "rss": rss})
+    if cpu is None:  # /proc/stat frozen (proot): this Linux's own processes, over all cores
+        cpu = round(min(100.0, sum(p["cpu"] for p in top) / (os.cpu_count() or 1)), 1)
+    top.sort(key=lambda p: (-p["cpu"], -p["rss"]))
+    print(json.dumps({"cpu": cpu, "procs": len(top), "top": top[:6], "at": time.time()}))
+
+
+main()
+"""
+  strings {
+    en {
+      calendar: "Calendar"
+      mail: "Mail"
+      dialogs: "Dialogs"
+      archive: "Archive"
+      archiveEmpty: "The archive is empty"
+      toArchive: "Archive"
+      unarchive: "Back from the archive"
+      toDialogs: "← Dialogs"
+      noDialogs: "No dialogs yet"
+      resume: "Resume"
+      rename: "Rename"
+      newName: "New name"
+      delete: "Delete"
+      deleteSure: "Delete for good?"
+      deleteSureShort: "Delete for sure?"
+      deleting: "Deleting…"
+      dialogLive: "This dialog ran in the last minutes: close it first if it's still open."
+      inCalendar: "In calendar"
+      edit: "Edit"
+      editEvent: "Edit event"
+      newEvent: "New event"
+      title: "Title"
+      place: "Place (optional)"
+      startHint: "start, 19:00"
+      endHint: "end, 20:00"
+      timeBad: "Can't read the time: write 19, 19:30 or 1930"
+      today: "Today"
+      tomorrow: "Tomorrow"
+      allDay: "all day"
+      allDayOff: "☐ all day"
+      allDayOn: "☑ all day"
+      now: "now"
+      untitled: "(untitled)"
+      noEvents: "Nothing in the next two weeks"
+      allowCalendar: "Allow the calendar"
+      create: "Create"
+      save: "Save"
+      cancel: "Cancel"
+      next: "Next"
+      calendarOf: "Calendar: "
+      calendarReady: "Done, the calendar is connected."
+      calendarConnect: "To add, change and delete events, connect Google with an app password, the same as for mail."
+      makePassword: "1. Make a password"
+      connect: "2. Connect"
+      connectHow: "Connect Gmail one of two ways:"
+      byPassword: "App password (simpler)"
+      byGoogle: "Google sign-in"
+      passwordSteps: "1. Make an app password (any name) and copy it.\n2. Tap Connect, type the address and the password."
+      otherWay: "← the other way"
+      signIn: "Sign in with Google"
+      needClient: "First a Google key: in Google Cloud Console turn on the Gmail API, make an OAuth client of type Desktop app and download its JSON to Downloads."
+      check: "Check"
+      disconnect: "Disconnect mail"
+      stale: "offline, showing the last list"
+      noUnread: "No unread mail"
+      loading: "Loading the letter…"
+      noSubject: "(no subject)"
+      emptyLetter: "(empty letter)"
+      back: "← Back"
+      markUnread: "Unread"
+      markRead: "Read"
+      markReadLong: "Mark as read"
+      openGmail: "Open in Gmail"
+      to: "To (address)"
+      subject: "Subject"
+      body: "Text"
+      sending: "Sending…"
+      send: "✈ Send"
+      sent: "Letter sent"
+      noAnswer: "No answer, try again"
+      noAnswerSend: "No answer: the letter may have gone, check Sent"
+      minutes: "m"
+      hours: "h"
+      days: "d"
+      weeks: "w"
+      years: "y"
+      lang: "en"
+      monoFont: "https://raw.githubusercontent.com/google/fonts/main/ofl/sharetechmono/ShareTechMono-Regular.ttf"
+      tabStat: "STAT"
+      tabCal: "CAL"
+      tabMail: "COMMS"
+      chipMail: "MAIL"
+      chipNotes: "NOTIFICATIONS"
+      readWord: "mark as read"
+      swClear: "✕ clear"
+      swRead: "✓ read"
+      swReply: "↩ reply"
+      swGmail: "↗ open in Gmail"
+      swEdit: "✎ edit"
+      swDelete: "✕ delete"
+      notesNone: "No notifications"
+      notesNeed: "Allow notification access to see them here."
+      allow: "Allow"
+      clearAll: "Clear all"
+      nextNone: "Nothing coming up"
+      tabAi: "AI"
+      tabTerm: "TERM"
+      gauges: "GAUGES"
+      gBat: "BAT"
+      gRam: "RAM"
+      gDisk: "DISK"
+      gCpu: "LINUX CPU"
+      power: "POWER"
+      draw: "Current"
+      watts: "Power"
+      temp: "Temperature"
+      volt: "Voltage"
+      timeLeft: "Lasts"
+      toFull: "To full"
+      netH: "NETWORK AND SYSTEM"
+      down: "Down"
+      up: "Up"
+      uptime: "Uptime"
+      phone: "Phone"
+      loadH: "POWER DRAW"
+      peak: "peak"
+      memH: "MEMORY"
+      ram: "RAM used"
+      diskFree: "Disk free"
+      screen: "Display"
+      apps: "Apps"
+      procH: "LINUX PROCESSES"
+      quick: "QUICK COMMANDS"
+      qShell: "Shell"
+      qTop: "Processes"
+      qMem: "Memory"
+      qDisk: "Disk"
+      qBat: "Battery"
+      qNet: "Network"
+      qWeather: "Weather"
+      qUpdate: "Update"
+      qClean: "Clean up"
+      events: "EVENTS"
+      inbox: "INBOX"
+      sessions: "SESSIONS"
+      archiveUp: "ARCHIVE"
+      dur: t => fmtDuration(t)
+      unread: n => "${n} unread"
+      archiveN: n => "Archive (${n})"
+      openFail: e => "Couldn't open it: " + e
+      fetchFail: e => "Couldn't get the mail: " + e
+      newFrom: a => "New letter · from " + a
+    }
+    ru {
+      calendar: "Календарь"
+      mail: "Почта"
+      dialogs: "Диалоги"
+      archive: "Архив"
+      archiveEmpty: "Архив пуст"
+      toArchive: "В архив"
+      unarchive: "Вернуть из архива"
+      toDialogs: "← К диалогам"
+      noDialogs: "Пока нет диалогов"
+      resume: "Продолжить"
+      rename: "Переименовать"
+      newName: "Новое имя"
+      delete: "Удалить"
+      deleteSure: "Точно удалить? Навсегда"
+      deleteSureShort: "Точно удалить?"
+      deleting: "Удаляю…"
+      dialogLive: "Диалог шёл последние минуты: если он ещё открыт, закройте его сначала."
+      inCalendar: "В календаре"
+      edit: "Изменить"
+      editEvent: "Изменить событие"
+      newEvent: "Новое событие"
+      title: "Название"
+      place: "Место (необязательно)"
+      startHint: "начало, 19:00"
+      endHint: "конец, 20:00"
+      timeBad: "Время не понял: пишите 19, 19:30 или 1930"
+      today: "Сегодня"
+      tomorrow: "Завтра"
+      allDay: "весь день"
+      allDayOff: "☐ весь день"
+      allDayOn: "☑ весь день"
+      now: "сейчас"
+      untitled: "(без названия)"
+      noEvents: "Нет встреч в ближайшие две недели"
+      allowCalendar: "Разрешить доступ к календарю"
+      create: "Создать"
+      save: "Сохранить"
+      cancel: "Отмена"
+      next: "Дальше"
+      calendarOf: "Календарь: "
+      calendarReady: "Готово, календарь подключён."
+      calendarConnect: "Чтобы добавлять, менять и удалять события, подключите Google паролем приложения — тем же, что для почты."
+      makePassword: "1. Создать пароль"
+      connect: "2. Подключить"
+      connectHow: "Подключите Gmail одним из способов:"
+      byPassword: "Пароль приложения (проще)"
+      byGoogle: "Вход Google"
+      passwordSteps: "1. Создайте пароль приложения (любое название) и скопируйте его.\n2. Нажмите «Подключить», введите адрес и пароль."
+      otherWay: "← другой способ"
+      signIn: "Войти через Google"
+      needClient: "Сначала нужен ключ Google: в Google Cloud Console включите Gmail API, создайте OAuth-клиент типа «Desktop app» и скачайте его JSON в Загрузки."
+      check: "Проверить"
+      disconnect: "Отключить почту"
+      stale: "нет связи, показано последнее"
+      noUnread: "Непрочитанных писем нет"
+      loading: "Загружаю письмо…"
+      noSubject: "(без темы)"
+      emptyLetter: "(пустое письмо)"
+      back: "← Назад"
+      markUnread: "Не прочитано"
+      markRead: "Прочитано"
+      markReadLong: "Отметить прочитанным"
+      openGmail: "Открыть в Gmail"
+      to: "Кому (адрес)"
+      subject: "Тема"
+      body: "Текст письма"
+      sending: "Отправляю…"
+      send: "✈ Отправить"
+      sent: "Письмо отправлено"
+      noAnswer: "Нет ответа, попробуйте ещё раз"
+      noAnswerSend: "Нет ответа: письмо могло уйти, проверьте «Отправленные»"
+      minutes: " мин"
+      hours: " ч"
+      days: " д"
+      weeks: " нед"
+      years: " г"
+      lang: "ru"
+      monoFont: "https://raw.githubusercontent.com/google/fonts/main/ofl/ptmono/PTM55FT.ttf"
+      tabStat: "СТАТ"
+      tabCal: "КАЛ"
+      tabMail: "СВЯЗЬ"
+      chipMail: "ПОЧТА"
+      chipNotes: "УВЕДОМЛЕНИЯ"
+      readWord: "прочит"
+      swClear: "✕ убрать"
+      swRead: "✓ прочитано"
+      swReply: "↩ ответить"
+      swGmail: "↗ открыть в Gmail"
+      swEdit: "✎ изменить"
+      swDelete: "✕ удалить"
+      notesNone: "Уведомлений нет"
+      notesNeed: "Чтобы видеть уведомления, разрешите доступ к ним."
+      allow: "Разрешить"
+      clearAll: "Очистить"
+      nextNone: "Ближайших событий нет"
+      tabAi: "ИИ"
+      tabTerm: "ТЕРМ"
+      gauges: "ДАТЧИКИ"
+      gBat: "БАТ"
+      gRam: "ОЗУ"
+      gDisk: "ДИСК"
+      gCpu: "ЦП LINUX"
+      power: "ПИТАНИЕ"
+      draw: "Ток"
+      watts: "Мощность"
+      temp: "Температура"
+      volt: "Напряжение"
+      timeLeft: "Хватит на"
+      toFull: "До полной"
+      netH: "СЕТЬ И СИСТЕМА"
+      down: "Приём"
+      up: "Передача"
+      uptime: "Без перезагрузки"
+      phone: "Телефон"
+      loadH: "РАСХОД"
+      peak: "пик"
+      memH: "ПАМЯТЬ"
+      ram: "ОЗУ занято"
+      diskFree: "Диск свободно"
+      screen: "Экран"
+      apps: "Приложений"
+      procH: "ПРОЦЕССЫ LINUX"
+      quick: "БЫСТРЫЕ КОМАНДЫ"
+      qShell: "Шелл"
+      qTop: "Процессы"
+      qMem: "Память"
+      qDisk: "Диск"
+      qBat: "Батарея"
+      qNet: "Сеть"
+      qWeather: "Погода"
+      qUpdate: "Обновить"
+      qClean: "Чистка"
+      events: "СОБЫТИЯ"
+      inbox: "ВХОДЯЩИЕ"
+      sessions: "СЕССИИ"
+      archiveUp: "АРХИВ"
+      dur: t => replace(replace(replace(replace(fmtDuration(t), "d", " д"), "h", " ч"), "m", " мин"), "s", " с")
+      unread: n => "${n} непрочитанных"
+      archiveN: n => "Архив (${n})"
+      openFail: e => "Не удалось открыть: " + e
+      fetchFail: e => "Не удалось получить почту: " + e
+      newFrom: a => "Новое письмо · от " + a
+    }
+  }
+
+  // ── Look: a green CRT. One phosphor in four strengths; the screen's glow, scanlines and rolling band are a Shader ──
+  // The ◐ in the status bar switches between it and the colors of the launcher's theme, on the same glass.
+  state scheme = "crt" persist
+  let crt = scheme == "crt"
+  let phos = crt ? #3dff86 : foreground      // text, lines, the active tab
+  let hi = crt ? #c8ffdc : accent            // headings and what's live: the phosphor at its brightest
+  let dim = crt ? #1f9c55 : muted            // quieter text
+  let faint = crt ? #0c3b22 : mix(background, foreground, 0.12)   // the status bar's cells
+  let bg = crt ? #020c06 : background        // the glass
+  let alert = crt ? #ff6a4d : red            // errors and deleting
+  let mono = str.monoFont                   // Share Tech Mono; PT Mono for Cyrillic, which Share Tech lacks
+  let term = "https://raw.githubusercontent.com/google/fonts/main/ofl/ptmono/PTM55FT.ttf"
+  let tabs = [{id: "stat", label: str.tabStat}, {id: "mail", label: str.tabMail}, {id: "sh", label: str.tabTerm}]
+  state calFull = false                      // the calendar over the whole STAT page: its full list
+  state termBig = false                      // the terminal over the whole TERM page: a dialog resumed in it
+  state termTouch = 0                        // fingers on the terminal's box
+  state swipeKey = ""                        // the notification being swiped aside, and how far
+  state swipeX = 0
+  state swiped = ""                          // the notification just swiped away, hidden until the phone drops it
+  let termFull = tab == "sh" && termBig       // then the header, the tabs and the status bar step aside
+  source md = android.modes                  // battery saver slows the screen's animation
+  source mu = android.media                  // what's playing, shown over the scope
+  state tab = "stat" persist
+  statusBar: false
+  edge: true                                 // the glass runs to the screen's edges, under where the status bar was
+  padding: 0
+
+  // ── COMMS: mail and the phone's notifications on one tab ──
+  source dr = android.drawer                 // for `monochrome`: silhouette icons take the phosphor's color
+
+  // ── STAT: the phone's gauges, its power, network and this Linux's busiest processes ──
+  source sys = android.system every 5s
+  source pw = android.power every 2s
+  source net = android.network every 2s
+  source dev = android.device
+  source st = cmd(tab == "stat" ? "python3 -I -c ${sh(sysPy)}" : null) every 5s json   // null: paused off its tab
+  state down = 0
+  state up = 0
+  on net {
+    if old != null && value.rx >= old.rx && value.uptime > old.uptime {
+      down = (value.rx - old.rx) / (value.uptime - old.uptime)
+      up = (value.tx - old.tx) / (value.uptime - old.uptime)
+    }
+  }
+  state hist = []                            // the battery's power in W, the last 44 readings
+  on pw { hist = flatten([drop(hist, max(0, len(hist) - 43)), [abs(value.watts ?? 0)]]) }
+  let histMax = reduce(hist, (t, x) => max(t, x), 1)
+  let ramPct = sys.memory != null ? round(sys.memory.used * 100 / sys.memory.total, 0) : 0
+  let diskPct = sys.storage != null ? round(sys.storage.used * 100 / sys.storage.total, 0) : 0
+  let cpuPct = st.cpu ?? 0
+  let draining = bat.charging != true
+
+  // ── TERM: a terminal on the page, and quick commands that start it over with one ──
+  let quick = [
+    {id: "sh", label: str.qShell, cmd: "bash -l"},
+    {id: "top", label: str.qTop, cmd: "if command -v btop >/dev/null; then btop; else top -o %CPU; fi; exec bash -l"},
+    {id: "mem", label: str.qMem, cmd: "free -h; echo; ps -eo pid,comm,rss,%mem --sort=-rss | head -14; exec bash -l"},
+    {id: "disk", label: str.qDisk, cmd: "df -h / /sdcard 2>/dev/null; echo; du -xsh ~/* ~/.cache ~/.local 2>/dev/null | sort -rh | head -12; exec bash -l"},
+    {id: "bat", label: str.qBat, cmd: "omalauncher battery; echo; exec bash -l"},
+    {id: "net", label: str.qNet, cmd: "ip -br addr 2>/dev/null; echo; echo -n 'IP: '; curl -s --max-time 6 https://ifconfig.me; echo; exec bash -l"},
+    {id: "wttr", label: str.qWeather, cmd: "curl -s --max-time 10 'https://wttr.in/?0Q'; exec bash -l"},
+    {id: "upd", label: str.qUpdate, cmd: "pacman -Syu; exec bash -l"},
+    {id: "clean", label: str.qClean, cmd: "pacman -Sc; echo; du -sh ~/.cache 2>/dev/null; exec bash -l"}
+  ]
+  state termRun = {id: "sh", n: 0, cmd: "bash -l"}
+  state aiRun = {n: 0, cmd: ""}              // the dialog in the dialogs' terminal
+  state termShow = "sh"                      // which of the two terminals shows: "sh" or "ai"
+  source bat = android.battery
+  background: bg
+  fps: swipeKey != "" ? 60 : (md.saver == true ? 2 : (tab == "sh" ? 4 : 10))
+
+  // ── Sources ──
+  // Helper scripts, embedded above and run with python3 -I -c (isolated: no modules from the working folder):
+  //   gmail-widget    Gmail: list, body, read (IMAP with an app password, or the Gmail API after Google sign-in)
+  //   gcal-widget     writes to Google Calendar over CalDAV, with the same app password
+  //   agent-sessions  recent local Claude Code and OpenCode sessions
+  source now = clock every 1m
+  source c = android.calendar
+  source n = android.notifications            // Gmail's own notifications, to open a letter in the app
+  // timeout 30s: the scripts give up at 25 s with an answer of their own (the last list, offline), not killed at 10 s.
+  source gm = cmd("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} list") every 2m json timeout 30s
+  // gcPoll changes the command, which runs it again: the connect form asks every few seconds until it's connected.
+  source gc = cmd("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} status ${int(gcPoll)}") every 10m json timeout 30s
+  source ses = cmd(tab == "sh" ? "WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(sessionsPy)} 60" : null) every 30s json
+
+  // ── Calendar state ──
+  state gcPoll = 0
+  state busyTicks = 0                        // 5 s ticks some helper has been running
+  state openEvent = null                     // the event shown inside the box
+  state form = ""                            // "", "add", "edit" or "connect"
+  state fTitle = ""
+  state fDay = 0                             // the day's midnight, Unix seconds
+  state fAllDay = false
+  state fStart = ""
+  state fEnd = ""
+  state fLoc = ""
+  state fOrig = null                         // the event being edited, as the phone shows it
+  state calResult = null                     // gcal-widget's answer (JSON text)
+  state calBusy = false
+  state evMenu = ""                          // id of the event whose long-press menu is open
+  state confirmDel = ""
+
+  // ── Mail state ──
+  state mailHow = ""                         // the connect method being shown: "", "password" or "google"
+  state openMail = null                      // the letter shown inside the box
+  state mailRaw = null                       // gmail-widget body's answer for it
+  state mailMenu = ""                        // id of the letter whose long-press menu is open
+  state mailHeadMenu = false                 // the "disconnect" menu on the box's title
+  state justRead = {}                        // letters marked read, hidden until the next fetch
+  state composing = false                    // the new-letter form is open
+  state cTo = ""
+  state cSubj = ""
+  state cBody = ""
+  state sendResult = null                    // gmail-widget send's answer (JSON text)
+  state sendBusy = false
+  state sentNote = ""                        // str.sent, until the next fetch
+
+  // ── Dialogs state ──
+  state archived = {} persist                // "agent:id" -> true
+  state showArchive = false
+  state menu = ""                            // "agent:id" of the dialog whose long-press menu is open
+  state renaming = ""                        // "agent:id" of the dialog being renamed
+  state renameText = ""
+  state renameResult = null                  // agent-sessions rename's answer (JSON text)
+  state renameBusy = false
+  state confirmDelS = ""                     // "agent:id" of the dialog whose deletion awaits a second tap
+  state delResult = null                     // agent-sessions delete's answer (JSON text)
+  state delBusy = false
+
+  // A calendar write finished: close the form or menu on success, keep the error on failure.
+  // `first` so the very first answer counts; gcal-widget stamps each answer with "at", so two alike still differ.
+  on calResult first {
+    calBusy = false
+    if calRes != null && calRes.ok == true {
+      form = ""
+      fOrig = null
+      openEvent = null
+      evMenu = ""
+      confirmDel = ""
+    }
+  }
+
+  // A rename finished: close the field on success (run() has refreshed the list), keep the error on failure.
+  on renameResult first {
+    renameBusy = false
+    if renameRes != null && renameRes.ok == true {
+      renaming = ""
+    }
+  }
+
+  // A deletion finished: close the menu and forget the dialog's archive mark; keep the error on failure.
+  on delResult first {
+    delBusy = false
+    if delRes != null && delRes.ok == true {
+      archived = remove(archived, confirmDelS)
+      confirmDelS = ""
+      menu = ""
+    }
+  }
+
+  // A new fetch already leaves out what was marked read.
+  on gm { justRead = {}; sentNote = "" }
+
+  // A helper that never answered (Linux stopped, or killed at 30 s twice in a row with the same empty answer,
+  // which `on` doesn't see as a change) mustn't leave its button on "…" for good: after ~45 s it lets go.
+  every 5s {
+    if calBusy || sendBusy || renameBusy || delBusy {
+      busyTicks = busyTicks + 1
+      if busyTicks >= 9 {
+        if calBusy { calResult = toJson({error: str.noAnswer}) }
+        if sendBusy { sendResult = toJson({error: str.noAnswerSend}) }
+        if renameBusy { renameResult = toJson({error: str.noAnswer}) }
+        if delBusy { delResult = toJson({error: str.noAnswer}) }
+        calBusy = false
+        sendBusy = false
+        renameBusy = false
+        delBusy = false
+        busyTicks = 0
+      }
+    } else {
+      busyTicks = 0
+    }
+    // Waiting for a sign-in typed in a terminal: look again until it's there.
+    if form == "connect" && !gcOk { gcPoll = gcPoll + 1 }
+    if gm.status == "none" && mailHow != "" { refresh() }
+  }
+
+  // A letter went out: close the form and clear it; on failure keep both and show why.
+  on sendResult first {
+    sendBusy = false
+    if sendRes != null && sendRes.ok == true {
+      composing = false
+      cTo = ""
+      cSubj = ""
+      cBody = ""
+      sentNote = str.sent
+    }
+  }
+
+  // ── Calendar ──
+  let today = fmtTime(now, "yyyy-MM-dd")
+  let tomorrow = fmtTime(now + 86400, "yyyy-MM-dd")
+  let todayStart = parseTime(today)
+  // The same event from two calendars (birthdays) once; one that began before today is listed under today.
+  let uniq = filter(c.events, (e, i) => i == 0 || !any(take(c.events, i), o => o.title == e.title && o.start == e.start))
+  let evs = map(uniq, e => merge(e, {day: e.start < todayStart ? today : fmtTime(e.start, "yyyy-MM-dd")}))
+  let calBig = form != "" || openEvent != null || calFull
+
+  // The form's times: "19" → 19:00, "19.30" → 19:30, "1930" → 19:30, "930" → 09:30.
+  let fDayStr = fmtTime(fDay, "yyyy-MM-dd")
+  let fTimes = map([trim(fStart), trim(fEnd)], t => t == "" ? "" : (len(t) <= 2 ? pad(t, 2, "0") + ":00" : (!contains(t, ":") && !contains(t, ".") ? sub(pad(t, 4, "0"), 0, 2) + ":" + sub(pad(t, 4, "0"), 2, 4) : (sub(t, 1, 2) == ":" || sub(t, 1, 2) == "." ? "0" : "") + replace(t, ".", ":"))))
+  let fStartTs = fTimes[0] != "" ? parseTime(fDayStr + " " + fTimes[0], "yyyy-MM-dd HH:mm") : null
+  let fEndRaw = fTimes[1] != "" ? parseTime(fDayStr + " " + fTimes[1], "yyyy-MM-dd HH:mm") : null
+  // No end: an hour. An end before the start: the next day.
+  let fEndTs = fStartTs == null ? null : (fEndRaw == null ? fStartTs + 3600 : (fEndRaw <= fStartTs ? fEndRaw + 86400 : fEndRaw))
+  let fTimeBad = !fAllDay && ((fTimes[0] != "" && fStartTs == null) || (fTimes[1] != "" && fEndRaw == null))
+  let fValid = trim(fTitle) != "" && (fAllDay || fStartTs != null) && !fTimeBad
+  // An all-day event being edited keeps how many days it spans (the form picks only its first day).
+  let fDays = fOrig != null && fOrig.allDay && fAllDay ? max(1, round((fOrig.end - fOrig.start) / 86400, 0)) : 1
+  let fJson = toJson({title: trim(fTitle), location: trim(fLoc), allDay: fAllDay, day: fDayStr, days: fDays, start: fStartTs, end: fEndTs})
+  let calRes = calResult != null ? parseJson(calResult) : null
+  let gcOk = gc.status == "ok"
+
+  // ── Mail ──
+  let mail = filter(gm.items ?? [], m => !contains(justRead, m.id))
+  // Only the answer for the letter that's open: a slower one for an earlier tap is ignored.
+  let mailBody = mailRaw != null ? parseJson(mailRaw) : null
+  let sendRes = sendResult != null ? parseJson(sendResult) : null
+  let cValid = contains(cTo, "@") && !sendBusy
+  let mailText = mailBody != null && openMail != null && (mailBody.id == null || mailBody.id == openMail.id) ? mailBody : null
+  let gmailNotes = filter(n.items ?? [], x => x.package == "com.google.android.gm")
+  let noteApps = filter(n.items ?? [], (x, i) => !any(take(n.items, i), o => o.package == x.package))
+  let inCount = (gm.status == "ok" ? gm.unread : 0) + (n.count ?? 0)
+
+  // ── Dialogs ──
+  let nArchived = len(filter(ses ?? [], s => contains(archived, s.agent + ":" + s.id)))
+  let renameRes = renameResult != null ? parseJson(renameResult) : null
+  let delRes = delResult != null ? parseJson(delResult) : null
+  let shown = take(filter(ses ?? [], s => contains(archived, s.agent + ":" + s.id) == showArchive), 20)
+  let sesW = 3.5                             // the dialogs' share of the TERM page, the terminal's being 6.5: about 65%
+
+  Box {
+    fill: true
+
+    // The glass: a glow brighter in the middle, scanlines, a band of light that rolls down, a faint shimmer.
+    Shader {
+      fill: true
+      fallback: bg
+      uniforms: { glow: phos, base: bg, shade: crt ? 1 : 0.3 }
+      code: """
+        uniform half4 glow;
+        uniform half4 base;
+        uniform float shade;
+        half4 main(float2 p) {
+          float2 uv = p / size;
+          float2 c = uv - 0.5;
+          float vig = clamp(1.0 - dot(c, c) * 2.2, 0.0, 1.0);
+          float scan = 0.55 + 0.45 * sin(p.y * 2.0944);
+          float band = exp(-pow((uv.y - fract(time * 0.07)) * 9.0, 2.0));
+          float grain = fract(sin(dot(floor(p / 3.0) + floor(time * 15.0), float2(12.9898, 78.233))) * 43758.5453);
+          float light = (0.085 * vig + 0.05 * band) * scan + 0.012 * grain;
+          half3 col = base.rgb * (1.0 - 0.4 * (1.0 - vig) * shade) + glow.rgb * light * (0.4 + 0.6 * shade);
+          return half4(col, 1.0);
+        }
+      """
+    }
+  Column {
+      gap: 10
+      padding: [screenLeft + (termFull ? 8 : 20), 12, screenRight + (termFull ? 8 : 20), termFull ? 6 : 10]
+      fill: true
+  
+      if !termFull {
+      // ── Header: the device's name, a blinking cursor and the time; under it the tabs on a rule ──
+      Row {
+        align: center
+        gap: 8
+        Text { spans: [{text: "ARCH-BOY", bold: true}, " 3000"]; font: mono; fontSize: 13; letterSpacing: 2; color: hi }
+        Text { text: "█"; font: mono; fontSize: 11; color: phos; opacity: sin(time * 4) > 0 ? 1 : 0 }
+        // The status bar is hidden, so what it showed is here: an icon for each app with a notification
+        // (a tap lists them), the battery and the time.
+        Row {
+          weight: 1
+          gap: 7
+          justify: end
+          align: center
+          onLongPress: { swiped = swiped }; onTap: tab = "mail"
+          for i in take(noteApps, 6) key i.package {
+            if dr.monochrome == true {
+              Image { src: i.icon; size: 17; tint: phos }
+            } else {
+              Image { src: i.icon; size: 17 }
+            }
+          }
+          if len(noteApps) > 6 {
+            Text { text: "+${len(noteApps) - 6}"; font: mono; fontSize: 12; color: dim }
+          }
+        }
+        Text { text: bat.level != null ? "${bat.level}%" : ""; font: mono; fontSize: 13; color: (bat.level ?? 100) < 20 ? alert : dim }
+        Text { text: fmtTime(now, "HH:mm"); font: mono; fontSize: 17; letterSpacing: 2; color: hi }
+      }
+      Box {
+        fill: width
+        align: bottomStart
+        Box { fill: width; height: 2; background: phos }
+        Row {
+          fill: width
+          gap: 6
+          padding: [6, 0, 6, 0]
+          for t in tabs key t.id {
+            let on = tab == t.id
+            // The active tab is a frame open at the bottom, joined to the rule; the others are only words.
+            Box {
+              weight: 1
+              align: bottom
+              onLongPress: { swiped = swiped }; onTap: { tab = t.id; calFull = false; termBig = false }
+              Text {
+                fill: width; align: center; maxLines: 1
+                text: t.label + (t.id == "mail" && inCount > 0 ? " ${inCount}" : "")
+                font: mono; fontSize: 14; letterSpacing: 1
+                color: on ? hi : dim
+                padding: [4, 8, 4, 10]
+                border: 2; borderColor: on ? phos : alpha(phos, 0); radius: 0
+                background: on ? bg : alpha(bg, 0)
+              }
+              if on {
+                Row { fill: width; gap: 0; Spacer { width: 2 }; Box { weight: 1; height: 2; background: bg }; Spacer { width: 2 } }
+              }
+            }
+          }
+        }
+      }
+      }
+  
+  
+  
+      // ── Mail ──
+      if tab == "mail" {
+      Column {
+        weight: 1
+        gap: 10
+      // ── Calendar ──
+      if !calBig && openMail == null && !composing {
+      Column {
+        weight: 1
+        gap: 8
+        padding: [2, 6, 2, 0]
+        Row {
+          gap: 6
+          Text { text: "▸ " + str.events; bold: true; font: mono; letterSpacing: 1; color: hi; weight: 1; onLongPress: { swiped = swiped }; onTap: calFull = !calFull }
+          if form == "" && openEvent == null && c.granted {
+            Text { font: term; text: len(evs); style: small; color: dim }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono;
+              text: "+"
+              onLongPress: { swiped = swiped }; onTap: { calResult = null; fOrig = null; fTitle = ""; fLoc = ""; fStart = ""; fEnd = ""; fAllDay = false; fDay = todayStart; form = gcOk ? "add" : "connect" }
+            }
+          }
+        }
+  
+        if !c.granted {
+          Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.allowCalendar; onLongPress: { swiped = swiped }; onTap: calendar("request") }
+  
+        } else if form == "connect" {
+          // Writing uses the same Google app password as the mail.
+          if gcOk {
+            Text { font: term; text: str.calendarReady; style: small; color: phos }
+          } else {
+            Text { font: term; text: gc.note ?? str.calendarConnect; style: small; color: dim }
+            Row {
+              gap: 6
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.makePassword; onLongPress: { swiped = swiped }; onTap: url("https://myaccount.google.com/apppasswords") }
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.connect; onLongPress: { swiped = swiped }; onTap: terminal("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} login-password", "Gmail") }
+            }
+          }
+          Spacer { weight: 1 }
+          Row {
+            Spacer { weight: 1 }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: gcOk ? str.next : str.cancel; onLongPress: { swiped = swiped }; onTap: form = gcOk ? (fOrig != null ? "edit" : "add") : "" }
+          }
+  
+        } else if form != "" {
+          // Add or edit an event.
+          Column {
+            gap: 6
+            weight: 1
+            scroll: true
+            Text { font: term; text: form == "edit" ? str.editEvent : str.newEvent; style: label; color: dim }
+            Input { font: term; color: phos; text: fTitle; placeholder: str.title; onChange: fTitle = value }
+            Row {
+              gap: 6
+              // ±12 h / +36 h, then back to midnight: a day either way, whatever summer time does.
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "‹"; onLongPress: { swiped = swiped }; onTap: fDay = parseTime(fmtTime(fDay - 43200, "yyyy-MM-dd")) }
+              Text { font: term; color: phos; text: fmtTime(fDay, "EEE, d MMMM"); weight: 1; align: center }
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "›"; onLongPress: { swiped = swiped }; onTap: fDay = parseTime(fmtTime(fDay + 129600, "yyyy-MM-dd")) }
+            }
+            Row {
+              gap: 6
+              Text { font: term; text: str.today; style: small; color: fDayStr == today ? hi : dim; padding: [8, 4]; radius: 0; border: 1; borderColor: fDayStr == today ? hi : alpha(dim, 0.5); onLongPress: { swiped = swiped }; onTap: fDay = todayStart }
+              Text { font: term; text: str.tomorrow; style: small; color: fDayStr == tomorrow ? hi : dim; padding: [8, 4]; radius: 0; border: 1; borderColor: fDayStr == tomorrow ? hi : alpha(dim, 0.5); onLongPress: { swiped = swiped }; onTap: fDay = parseTime(tomorrow) }
+              Spacer { weight: 1 }
+              Text { font: term; text: fAllDay ? str.allDayOn : str.allDayOff; style: small; color: fAllDay ? hi : dim; padding: [8, 4]; onLongPress: { swiped = swiped }; onTap: fAllDay = !fAllDay }
+            }
+            if !fAllDay {
+              Row {
+                gap: 8
+                Input { font: term; color: phos; text: fStart; placeholder: str.startHint; weight: 1; onChange: fStart = value }
+                Input { font: term; color: phos; text: fEnd; placeholder: str.endHint; weight: 1; onChange: fEnd = value }
+              }
+              if fTimeBad {
+                Text { font: term; text: str.timeBad; style: small; color: hi }
+              }
+            }
+            Input { font: term; color: phos; text: fLoc; placeholder: str.place; onChange: fLoc = value }
+            if calRes != null && calRes.error != null {
+              Text { font: term; text: calRes.error; style: small; color: alert; maxLines: 4 }
+            }
+          }
+          Row {
+            gap: 6
+            Spacer { weight: 1 }
+            // Not while saving: a late answer would close the next form opened.
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.cancel; onLongPress: { swiped = swiped }; onTap: { if !calBusy { form = ""; fOrig = null; calResult = null } } }
+            Text { padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono;
+              text: calBusy ? "…" : (form == "edit" ? str.save : str.create)
+              color: fValid ? hi : dim
+              onLongPress: { swiped = swiped }; onTap: {
+                if fValid && !calBusy {
+                  calBusy = true
+                  calResult = null
+                  if form == "edit" {
+                    calResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} update ${sh(toJson({title: fOrig.title, start: fOrig.start, end: fOrig.end, allDay: fOrig.allDay, day: fmtTime(fOrig.start, "yyyy-MM-dd")}))} ${sh(fJson)}")
+                  } else {
+                    calResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} add ${sh(fJson)}")
+                  }
+                }
+              }
+            }
+          }
+  
+        } else if openEvent != null {
+          // One event.
+          Row {
+            gap: 6
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.back; onLongPress: { swiped = swiped }; onTap: openEvent = null }
+            Spacer { weight: 1 }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.inCalendar; onLongPress: { swiped = swiped }; onTap: calendar("open", openEvent) }
+          }
+          Row {
+            gap: 8
+            Box { width: 4; height: 24; radius: 0; background: hi }
+            Text { font: term; color: phos; text: openEvent.title != "" ? openEvent.title : str.untitled; style: title; maxLines: 3; weight: 1 }
+          }
+          Text { font: term; color: phos;
+            text: fmtTime(openEvent.start, "EEEE, d MMMM") + " · " + (openEvent.allDay ? str.allDay : fmtTime(openEvent.start, "HH:mm") + " – " + fmtTime(openEvent.end, fmtTime(openEvent.end, "yyyy-MM-dd") == fmtTime(openEvent.start, "yyyy-MM-dd") ? "HH:mm" : "d MMM HH:mm"))
+          }
+          if openEvent.location != "" {
+            Text { font: term; text: "📍 " + openEvent.location; style: small; color: dim; maxLines: 3 }
+          }
+          Text { font: term; text: str.calendarOf + openEvent.calendar; style: small; color: dim }
+  
+        } else {
+          // The list, by day.
+          if len(evs) == 0 {
+            Text { font: term; text: str.noEvents; style: small; color: dim }
+          }
+          Column {
+            gap: 4
+            weight: 1
+            scroll: true
+            for e, i in evs key e.id {
+              let first = i == 0 || evs[max(i - 1, 0)].day != e.day
+              let running = !e.allDay && e.start <= now && e.end > now
+              if first {
+                Text { font: term;
+                  text: e.day == today ? str.today : (e.day == tomorrow ? str.tomorrow : fmtTime(e.start, "EEEE, d MMMM"))
+                  style: label
+                  color: e.day == today ? hi : dim
+                  padding: [0, i == 0 ? 0 : 4, 0, 0]
+                }
+              }
+              Box {
+                fill: width
+                if swipeKey == "e:" + e.id && swipeX > 24 {
+                  Text { font: term; text: ""; style: small; color: hi; padding: [2, 8] }
+                }
+                if swipeKey == "e:" + e.id && swipeX < -24 {
+                  Row { fill: width; Spacer { weight: 1 }; Text { font: term; text: swipeX < -170 ? str.swDelete : str.swEdit; style: small; color: swipeX < -170 ? alert : hi; padding: [2, 8] } }
+                }
+                Row {
+                  gap: 8
+                  fill: width
+                  offset: [swipeKey == "e:" + e.id ? swipeX : 0, 0]
+                  animate offset: spring(1, 500)
+                  opacity: swipeKey == "e:" + e.id ? max(0.35, 1 - abs(swipeX) / 420) : 1
+                  onTap: openEvent = e
+                  onLongPress: { evMenu = e.id; confirmDel = ""; calResult = null }
+                  drag: horizontal
+                  onDrag: { if swipeKey != "e:" + e.id { swipeKey = "e:" + e.id; swipeX = 0 }; swipeX = min(0, swipeX + dx) }
+                  onDragEnd: { if swipeX < -170 { calResult = null; evMenu = e.id; confirmDel = gcOk ? e.id : "" } else { if swipeX < -70 { calResult = null; fOrig = e; fTitle = e.title; fLoc = e.location; fAllDay = e.allDay; fDay = parseTime(fmtTime(e.start, "yyyy-MM-dd")); fStart = e.allDay ? "" : fmtTime(e.start, "HH:mm"); fEnd = e.allDay ? "" : fmtTime(e.end, "HH:mm"); form = gcOk ? "edit" : "connect" } }; swipeKey = ""; swipeX = 0 }
+                  Text { font: term; text: e.allDay ? str.allDay : (running ? str.now : fmtTime(e.start, "HH:mm")); style: small; color: running ? hi : dim; width: 64 }
+                  Box { width: 3; height: 18; radius: 0; background: phos }
+                  Text { font: term; color: phos; text: e.title != "" ? e.title : str.untitled; maxLines: 1; weight: 1 }
+                }
+                Popup { background: bg; border: 1; borderColor: phos; radius: 0;
+                  visible: evMenu == e.id
+                  onDismiss: { evMenu = ""; confirmDel = "" }
+                  width: 240
+                  gap: 0
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { evMenu = ""; calResult = null; fOrig = e; fTitle = e.title; fLoc = e.location; fAllDay = e.allDay; fDay = parseTime(fmtTime(e.start, "yyyy-MM-dd")); fStart = e.allDay ? "" : fmtTime(e.start, "HH:mm"); fEnd = e.allDay ? "" : fmtTime(e.end, "HH:mm"); form = gcOk ? "edit" : "connect" }
+                    MenuItem { label: str.edit }
+                  }
+                  if confirmDel == e.id {
+                    Box {
+                      fill: width
+                      onLongPress: { swiped = swiped }; onTap: { if !calBusy { calBusy = true; calResult = null; calResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} delete ${sh(toJson({title: e.title, start: e.start, end: e.end, allDay: e.allDay, day: fmtTime(e.start, "yyyy-MM-dd")}))}") } }
+                      MenuItem { label: calBusy ? str.deleting : str.deleteSureShort; tint: alert }
+                    }
+                    if calRes != null && calRes.error != null {
+                      Text { font: term; text: calRes.error; style: small; color: alert; padding: [14, 0, 14, 10] }
+                    }
+                  } else {
+                    Box {
+                      fill: width
+                      onLongPress: { swiped = swiped }; onTap: { if gcOk { confirmDel = e.id } else { evMenu = ""; fOrig = null; fTitle = ""; fLoc = ""; fStart = ""; fEnd = ""; fAllDay = false; fDay = todayStart; form = "connect" } }
+                      MenuItem { label: str.delete; tint: alert }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      }
+  
+      // ── Calendar ──
+      if calBig {
+      Column {
+        weight: 1
+        gap: 8
+        padding: [2, 6, 2, 0]
+        Row {
+          gap: 6
+          Text { text: (calFull ? "← " : "▸ ") + str.events; bold: true; font: mono; letterSpacing: 1; color: hi; weight: 1; onLongPress: { swiped = swiped }; onTap: calFull = !calFull }
+          if form == "" && openEvent == null && c.granted {
+            Text { font: term; text: len(evs); style: small; color: dim }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono;
+              text: "+"
+              onLongPress: { swiped = swiped }; onTap: { calResult = null; fOrig = null; fTitle = ""; fLoc = ""; fStart = ""; fEnd = ""; fAllDay = false; fDay = todayStart; form = gcOk ? "add" : "connect" }
+            }
+          }
+        }
+  
+        if !c.granted {
+          Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.allowCalendar; onLongPress: { swiped = swiped }; onTap: calendar("request") }
+  
+        } else if form == "connect" {
+          // Writing uses the same Google app password as the mail.
+          if gcOk {
+            Text { font: term; text: str.calendarReady; style: small; color: phos }
+          } else {
+            Text { font: term; text: gc.note ?? str.calendarConnect; style: small; color: dim }
+            Row {
+              gap: 6
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.makePassword; onLongPress: { swiped = swiped }; onTap: url("https://myaccount.google.com/apppasswords") }
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.connect; onLongPress: { swiped = swiped }; onTap: terminal("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} login-password", "Gmail") }
+            }
+          }
+          Spacer { weight: 1 }
+          Row {
+            Spacer { weight: 1 }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: gcOk ? str.next : str.cancel; onLongPress: { swiped = swiped }; onTap: form = gcOk ? (fOrig != null ? "edit" : "add") : "" }
+          }
+  
+        } else if form != "" {
+          // Add or edit an event.
+          Column {
+            gap: 6
+            weight: 1
+            scroll: true
+            Text { font: term; text: form == "edit" ? str.editEvent : str.newEvent; style: label; color: dim }
+            Input { font: term; color: phos; text: fTitle; placeholder: str.title; onChange: fTitle = value }
+            Row {
+              gap: 6
+              // ±12 h / +36 h, then back to midnight: a day either way, whatever summer time does.
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "‹"; onLongPress: { swiped = swiped }; onTap: fDay = parseTime(fmtTime(fDay - 43200, "yyyy-MM-dd")) }
+              Text { font: term; color: phos; text: fmtTime(fDay, "EEE, d MMMM"); weight: 1; align: center }
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "›"; onLongPress: { swiped = swiped }; onTap: fDay = parseTime(fmtTime(fDay + 129600, "yyyy-MM-dd")) }
+            }
+            Row {
+              gap: 6
+              Text { font: term; text: str.today; style: small; color: fDayStr == today ? hi : dim; padding: [8, 4]; radius: 0; border: 1; borderColor: fDayStr == today ? hi : alpha(dim, 0.5); onLongPress: { swiped = swiped }; onTap: fDay = todayStart }
+              Text { font: term; text: str.tomorrow; style: small; color: fDayStr == tomorrow ? hi : dim; padding: [8, 4]; radius: 0; border: 1; borderColor: fDayStr == tomorrow ? hi : alpha(dim, 0.5); onLongPress: { swiped = swiped }; onTap: fDay = parseTime(tomorrow) }
+              Spacer { weight: 1 }
+              Text { font: term; text: fAllDay ? str.allDayOn : str.allDayOff; style: small; color: fAllDay ? hi : dim; padding: [8, 4]; onLongPress: { swiped = swiped }; onTap: fAllDay = !fAllDay }
+            }
+            if !fAllDay {
+              Row {
+                gap: 8
+                Input { font: term; color: phos; text: fStart; placeholder: str.startHint; weight: 1; onChange: fStart = value }
+                Input { font: term; color: phos; text: fEnd; placeholder: str.endHint; weight: 1; onChange: fEnd = value }
+              }
+              if fTimeBad {
+                Text { font: term; text: str.timeBad; style: small; color: hi }
+              }
+            }
+            Input { font: term; color: phos; text: fLoc; placeholder: str.place; onChange: fLoc = value }
+            if calRes != null && calRes.error != null {
+              Text { font: term; text: calRes.error; style: small; color: alert; maxLines: 4 }
+            }
+          }
+          Row {
+            gap: 6
+            Spacer { weight: 1 }
+            // Not while saving: a late answer would close the next form opened.
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.cancel; onLongPress: { swiped = swiped }; onTap: { if !calBusy { form = ""; fOrig = null; calResult = null } } }
+            Text { padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono;
+              text: calBusy ? "…" : (form == "edit" ? str.save : str.create)
+              color: fValid ? hi : dim
+              onLongPress: { swiped = swiped }; onTap: {
+                if fValid && !calBusy {
+                  calBusy = true
+                  calResult = null
+                  if form == "edit" {
+                    calResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} update ${sh(toJson({title: fOrig.title, start: fOrig.start, end: fOrig.end, allDay: fOrig.allDay, day: fmtTime(fOrig.start, "yyyy-MM-dd")}))} ${sh(fJson)}")
+                  } else {
+                    calResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} add ${sh(fJson)}")
+                  }
+                }
+              }
+            }
+          }
+  
+        } else if openEvent != null {
+          // One event.
+          Row {
+            gap: 6
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.back; onLongPress: { swiped = swiped }; onTap: openEvent = null }
+            Spacer { weight: 1 }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.inCalendar; onLongPress: { swiped = swiped }; onTap: calendar("open", openEvent) }
+          }
+          Row {
+            gap: 8
+            Box { width: 4; height: 24; radius: 0; background: hi }
+            Text { font: term; color: phos; text: openEvent.title != "" ? openEvent.title : str.untitled; style: title; maxLines: 3; weight: 1 }
+          }
+          Text { font: term; color: phos;
+            text: fmtTime(openEvent.start, "EEEE, d MMMM") + " · " + (openEvent.allDay ? str.allDay : fmtTime(openEvent.start, "HH:mm") + " – " + fmtTime(openEvent.end, fmtTime(openEvent.end, "yyyy-MM-dd") == fmtTime(openEvent.start, "yyyy-MM-dd") ? "HH:mm" : "d MMM HH:mm"))
+          }
+          if openEvent.location != "" {
+            Text { font: term; text: "📍 " + openEvent.location; style: small; color: dim; maxLines: 3 }
+          }
+          Text { font: term; text: str.calendarOf + openEvent.calendar; style: small; color: dim }
+  
+        } else {
+          // The list, by day.
+          if len(evs) == 0 {
+            Text { font: term; text: str.noEvents; style: small; color: dim }
+          }
+          Column {
+            gap: 4
+            weight: 1
+            scroll: true
+            for e, i in evs key e.id {
+              let first = i == 0 || evs[max(i - 1, 0)].day != e.day
+              let running = !e.allDay && e.start <= now && e.end > now
+              if first {
+                Text { font: term;
+                  text: e.day == today ? str.today : (e.day == tomorrow ? str.tomorrow : fmtTime(e.start, "EEEE, d MMMM"))
+                  style: label
+                  color: e.day == today ? hi : dim
+                  padding: [0, i == 0 ? 0 : 4, 0, 0]
+                }
+              }
+              Box {
+                fill: width
+                if swipeKey == "e:" + e.id && swipeX > 24 {
+                  Text { font: term; text: ""; style: small; color: hi; padding: [2, 8] }
+                }
+                if swipeKey == "e:" + e.id && swipeX < -24 {
+                  Row { fill: width; Spacer { weight: 1 }; Text { font: term; text: swipeX < -170 ? str.swDelete : str.swEdit; style: small; color: swipeX < -170 ? alert : hi; padding: [2, 8] } }
+                }
+                Row {
+                  gap: 8
+                  fill: width
+                  offset: [swipeKey == "e:" + e.id ? swipeX : 0, 0]
+                  animate offset: spring(1, 500)
+                  opacity: swipeKey == "e:" + e.id ? max(0.35, 1 - abs(swipeX) / 420) : 1
+                  onTap: openEvent = e
+                  onLongPress: { evMenu = e.id; confirmDel = ""; calResult = null }
+                  drag: horizontal
+                  onDrag: { if swipeKey != "e:" + e.id { swipeKey = "e:" + e.id; swipeX = 0 }; swipeX = min(0, swipeX + dx) }
+                  onDragEnd: { if swipeX < -170 { calResult = null; evMenu = e.id; confirmDel = gcOk ? e.id : "" } else { if swipeX < -70 { calResult = null; fOrig = e; fTitle = e.title; fLoc = e.location; fAllDay = e.allDay; fDay = parseTime(fmtTime(e.start, "yyyy-MM-dd")); fStart = e.allDay ? "" : fmtTime(e.start, "HH:mm"); fEnd = e.allDay ? "" : fmtTime(e.end, "HH:mm"); form = gcOk ? "edit" : "connect" } }; swipeKey = ""; swipeX = 0 }
+                  Text { font: term; text: e.allDay ? str.allDay : (running ? str.now : fmtTime(e.start, "HH:mm")); style: small; color: running ? hi : dim; width: 64 }
+                  Box { width: 3; height: 18; radius: 0; background: phos }
+                  Text { font: term; color: phos; text: e.title != "" ? e.title : str.untitled; maxLines: 1; weight: 1 }
+                }
+                Popup { background: bg; border: 1; borderColor: phos; radius: 0;
+                  visible: evMenu == e.id
+                  onDismiss: { evMenu = ""; confirmDel = "" }
+                  width: 240
+                  gap: 0
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { evMenu = ""; calResult = null; fOrig = e; fTitle = e.title; fLoc = e.location; fAllDay = e.allDay; fDay = parseTime(fmtTime(e.start, "yyyy-MM-dd")); fStart = e.allDay ? "" : fmtTime(e.start, "HH:mm"); fEnd = e.allDay ? "" : fmtTime(e.end, "HH:mm"); form = gcOk ? "edit" : "connect" }
+                    MenuItem { label: str.edit }
+                  }
+                  if confirmDel == e.id {
+                    Box {
+                      fill: width
+                      onLongPress: { swiped = swiped }; onTap: { if !calBusy { calBusy = true; calResult = null; calResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gcalPy)} delete ${sh(toJson({title: e.title, start: e.start, end: e.end, allDay: e.allDay, day: fmtTime(e.start, "yyyy-MM-dd")}))}") } }
+                      MenuItem { label: calBusy ? str.deleting : str.deleteSureShort; tint: alert }
+                    }
+                    if calRes != null && calRes.error != null {
+                      Text { font: term; text: calRes.error; style: small; color: alert; padding: [14, 0, 14, 10] }
+                    }
+                  } else {
+                    Box {
+                      fill: width
+                      onLongPress: { swiped = swiped }; onTap: { if gcOk { confirmDel = e.id } else { evMenu = ""; fOrig = null; fTitle = ""; fLoc = ""; fStart = ""; fEnd = ""; fAllDay = false; fDay = todayStart; form = "connect" } }
+                      MenuItem { label: str.delete; tint: alert }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      }
+  
+        if !calBig {
+      Column {
+        weight: 1
+        gap: 8
+        padding: [2, 6, 2, 0]
+        Row {
+          gap: 8
+          Box {
+            weight: 1
+            onTap: androidApp("com.google.android.gm")
+            onLongPress: { if gm.status == "ok" { mailHeadMenu = true } }
+            Row {
+              Text { text: "▸ " + str.inbox; bold: true; font: mono; letterSpacing: 1; color: hi; weight: 1 }
+              Text { font: term; text: gm.status == "ok" ? (gm.unread > 0 ? str.unread(gm.unread) : gm.account) : ""; style: small; color: dim; maxLines: 1 }
+            }
+            Popup { background: bg; border: 1; borderColor: phos; radius: 0;
+              visible: mailHeadMenu
+              onDismiss: mailHeadMenu = false
+              width: 260
+              gap: 0
+              Text { font: term; text: gm.account ?? ""; style: small; color: dim; padding: [14, 10, 14, 4] }
+              Box {
+                fill: width
+                onLongPress: { swiped = swiped }; onTap: { mailHeadMenu = false; openMail = null; composing = false; mailHow = ""; cTo = ""; cSubj = ""; cBody = ""; sendResult = null; run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} logout") }
+                MenuItem { label: str.disconnect; tint: alert }
+              }
+            }
+          }
+          // New letter.
+          if (gm.status == "ok" || gm.stale) && !composing && openMail == null {
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "✈"; onLongPress: { swiped = swiped }; onTap: { composing = true; sendResult = null } }
+          }
+        }
+  
+        if gm.status == "none" {
+          // Not connected: pick a way.
+          if gm.note != null {
+            Text { font: term; text: gm.note; style: small; color: hi }
+          }
+          if mailHow == "" {
+            Text { font: term; text: str.connectHow; style: small; color: dim }
+            Row {
+              gap: 6
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.byPassword; weight: 1; onLongPress: { swiped = swiped }; onTap: mailHow = "password" }
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.byGoogle; onLongPress: { swiped = swiped }; onTap: mailHow = "google" }
+            }
+          } else if mailHow == "password" {
+            Text { font: term; text: str.passwordSteps; style: small; color: dim }
+            Row {
+              gap: 6
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.makePassword; onLongPress: { swiped = swiped }; onTap: url("https://myaccount.google.com/apppasswords") }
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.connect; onLongPress: { swiped = swiped }; onTap: terminal("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} login-password", "Gmail") }
+            }
+            Text { font: term; text: str.otherWay; style: small; color: dim; onLongPress: { swiped = swiped }; onTap: mailHow = "" }
+          } else {
+            if gm.hasClient {
+              // Detached: run() stops a command after 30 s, and the sign-in waits up to 5 min.
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.signIn; onLongPress: { swiped = swiped }; onTap: run("setsid -f WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} login >/dev/null 2>&1") }
+            } else {
+              Text { font: term; text: str.needClient; style: small; color: dim }
+              Row {
+                gap: 6
+                Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "Google Cloud"; onLongPress: { swiped = swiped }; onTap: url("https://console.cloud.google.com/apis/credentials") }
+                Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.check; onLongPress: { swiped = swiped }; onTap: refresh() }
+              }
+            }
+            Text { font: term; text: str.otherWay; style: small; color: dim; onLongPress: { swiped = swiped }; onTap: mailHow = "" }
+          }
+  
+        } else if gm.status == "error" {
+          Text { font: term; text: str.fetchFail(gm.error); style: small; color: alert; maxLines: 2 }
+  
+        } else if composing {
+          // A new letter, from the connected address: to whom, the subject, the text.
+          Text { font: term; text: str.newFrom(gm.account); style: label; color: dim; maxLines: 1 }
+          Input { font: term; color: phos; text: cTo; placeholder: str.to; onChange: cTo = value }
+          Input { font: term; color: phos; text: cSubj; placeholder: str.subject; onChange: cSubj = value }
+          Column {
+            weight: 1
+            scroll: true
+            Input { font: term; color: phos; text: cBody; placeholder: str.body; lines: 8; onChange: cBody = value }
+          }
+          if sendRes != null && sendRes.error != null {
+            Text { font: term; text: sendRes.error; style: small; color: alert; maxLines: 3 }
+          }
+          Row {
+            gap: 6
+            Spacer { weight: 1 }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.cancel; onLongPress: { swiped = swiped }; onTap: { composing = false; sendResult = null } }
+            Text { padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono;
+              text: sendBusy ? str.sending : str.send
+              color: cValid ? hi : dim
+              onLongPress: { swiped = swiped }; onTap: {
+                if cValid {
+                  sendBusy = true
+                  sendResult = null
+                  sendResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} send ${sh(toJson({to: cTo, subject: cSubj, body: cBody}))}")
+                }
+              }
+            }
+          }
+  
+        } else if openMail != null {
+          // One letter.
+          Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.back; onLongPress: { swiped = swiped }; onTap: { openMail = null; mailRaw = null } }
+          Text { font: term; color: phos; text: openMail.subject != "" ? openMail.subject : str.noSubject; bold: true; maxLines: 3 }
+          Text { font: term; text: "${openMail.from} · ${fmtTime(openMail.time, "d MMMM, HH:mm")}"; style: small; color: dim; maxLines: 1 }
+          Column {
+            weight: 1
+            scroll: true
+            if mailText == null {
+              Text { font: term; text: str.loading; style: small; color: dim }
+            } else if mailText.error != null {
+              Text { font: term; text: str.openFail(mailText.error); style: small; color: alert }
+            } else {
+              if len(mailText.parts ?? []) == 0 {
+                Text { font: term; text: str.emptyLetter; style: small; color: dim }
+              }
+              // The letter in pieces: its text, and each link on a line of its own, by its words and the
+              // host it really goes to, opened on a tap (a long address in the text is unreadable).
+              for p in mailText.parts ?? [] {
+                if p.link != null {
+                  Text { font: term; color: phos;
+                    spans: [{text: "↗ " + p.label, color: hi}, {text: p.host != "" ? "   " + p.host : "", color: dim}]
+                    style: small; maxLines: 2; padding: [0, 7]
+                    onLongPress: { swiped = swiped }; onTap: url(p.link)
+                  }
+                } else {
+                  Text { font: term; color: phos; text: p.text; style: small }
+                }
+              }
+            }
+          }
+          // At the end of the letter: leave it unread, or mark it read and hide it from the list.
+          Row {
+            gap: 6
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.markUnread; weight: 1; onLongPress: { swiped = swiped }; onTap: { run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} unread ${sh(openMail.id)}"); openMail = null; mailRaw = null } }
+            Text { padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.markRead; weight: 1; color: hi; onLongPress: { swiped = swiped }; onTap: { justRead = set(justRead, openMail.id, true); run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} read ${sh(openMail.id)}"); openMail = null; mailRaw = null } }
+          }
+  
+        } else {
+          // The unread list.
+          if sentNote != "" {
+            Text { font: term; text: sentNote; style: small; color: phos }
+          }
+          if gm.stale {
+            Text { font: term; text: str.stale; style: small; color: hi }
+          }
+          if gm.status == "ok" && len(mail) == 0 {
+            Text { font: term; text: str.noUnread; style: small; color: dim }
+          }
+          Column {
+            gap: 6
+            weight: 1
+            scroll: true
+            for m in mail key m.id {
+              let note = find(gmailNotes, x => (m.subject != "" && contains(x.text ?? "", m.subject)) || (m.from != "" && x.title == m.from))
+              Box {
+                fill: width
+                if swipeKey == "m:" + m.id && swipeX > 24 {
+                  Text { font: term; text: str.swRead; style: small; color: hi; padding: [2, 8] }
+                }
+                if swipeKey == "m:" + m.id && swipeX < -24 {
+                  Row { fill: width; Spacer { weight: 1 }; Text { font: term; text: swipeX < -170 ? str.swGmail : str.swReply; style: small; color: swipeX < -170 ? alert : hi; padding: [2, 8] } }
+                }
+                Column {
+                  gap: 0
+                  fill: width
+                  offset: [swipeKey == "m:" + m.id ? swipeX : 0, 0]
+                  animate offset: spring(1, 500)
+                  opacity: swipeKey == "m:" + m.id ? max(0.35, 1 - abs(swipeX) / 420) : 1
+                  onTap: { openMail = m; mailRaw = null; mailRaw = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} body ${sh(m.id)}") }
+                  onLongPress: mailMenu = m.id
+                  drag: horizontal
+                  onDrag: { if swipeKey != "m:" + m.id { swipeKey = "m:" + m.id; swipeX = 0 }; swipeX = swipeX + dx }
+                  onDragEnd: { if swipeX > 90 { justRead = set(justRead, m.id, true); run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} read ${sh(m.id)}") } else { if swipeX < -170 { if note != null { notification("open", note.key) } else { androidApp("com.google.android.gm") } } else { if swipeX < -70 { openMail = null; sendResult = null; cTo = m.addr ?? ""; cSubj = startsWith(lower(m.subject), "re:") ? m.subject : "Re: " + m.subject; cBody = ""; composing = true } } }; swipeKey = ""; swipeX = 0 }
+                  Row {
+                    Text { font: term; color: phos; spans: [{text: m.from, bold: true}, {text: m.domain != null && m.domain != "" ? "  " + m.domain : "", color: dim}]; maxLines: 1; weight: 1 }
+                    Text { font: term; text: fmtTime(m.time, m.time >= todayStart ? "HH:mm" : "d MMM"); style: small; color: dim }
+                  }
+                  Text { font: term; text: m.subject != "" ? m.subject : str.noSubject; style: small; color: dim; maxLines: 1 }
+                }
+                Popup { background: bg; border: 1; borderColor: phos; radius: 0;
+                  visible: mailMenu == m.id
+                  onDismiss: mailMenu = ""
+                  width: 240
+                  gap: 0
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { mailMenu = ""; justRead = set(justRead, m.id, true); run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(gmailPy)} read ${sh(m.id)}") }
+                    MenuItem { label: str.markReadLong }
+                  }
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { mailMenu = ""; if note != null { notification("open", note.key) } else { androidApp("com.google.android.gm") } }
+                    MenuItem { label: str.openGmail }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+        }
+        if openMail == null && !composing && !calBig {
+          let cnt = len(n.items ?? [])
+          Column {
+            weight: 1
+            gap: 8
+            padding: [2, 0, 2, 0]
+            Row {
+              fill: width
+              gap: 10
+              align: center
+              Text { text: "▸ " + str.chipNotes + (cnt > 0 ? " ${n.count ?? cnt}" : ""); bold: true; color: hi; font: mono; letterSpacing: 1 }
+              Box { weight: 1; height: 1; background: alpha(phos, 0.45) }
+              if n.available == true && cnt > 0 {
+                Text { text: str.clearAll; font: mono; color: hi; padding: [10, 5]; border: 1; borderColor: alpha(phos, 0.6); radius: 0; onLongPress: { swiped = swiped }; onTap: notification("clear") }
+              }
+            }
+            if n.available != true {
+              Text { font: term; text: str.notesNeed; style: small; color: dim }
+              // Without access, any notification(...) opens the setting that grants it.
+              Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.allow; onLongPress: { swiped = swiped }; onTap: notification("open", "") }
+            } else if cnt == 0 {
+              Text { font: term; text: str.notesNone; style: small; color: dim }
+            } else {
+              Column {
+                weight: 1
+                gap: 10
+                scroll: true
+                for i in n.items ?? [] key i.key {
+                  // Right presses the app's own "mark as read" where it has one and then clears; left only clears, and it stays unread.
+                  let acts = i.actions ?? []
+                  let ra = indexOf(map(acts, a => a.reply != true && (contains(lower(a.title ?? ""), "read") || contains(lower(a.title ?? ""), str.readWord))), true)
+                  Box {
+                  fill: width
+                  visible: i.key != swiped
+                  if swipeKey == i.key && swipeX > 24 {
+                    Text { font: term; text: ra >= 0 ? str.swRead : str.swClear; style: small; color: hi; padding: [2, 8] }
+                  }
+                  if swipeKey == i.key && swipeX < -24 {
+                    Row { fill: width; Spacer { weight: 1 }; Text { font: term; text: str.swClear; style: small; color: hi; padding: [2, 8] } }
+                  }
+                  Row {
+                    gap: 10
+                    align: center
+                    fill: width
+                    offset: [swipeKey == i.key ? swipeX : 0, 0]
+                    animate offset: spring(1, 400)
+                    opacity: swipeKey == i.key ? max(0.15, 1 - abs(swipeX) / 260) : 1
+                    drag: horizontal
+                    onDrag: { if i.clearable { if swipeKey != i.key { swipeKey = i.key; swipeX = 0 }; swipeX = swipeX + dx } }
+                    onDragEnd: { if swipeKey == i.key && (abs(swipeX) > 110 || abs(vx) > 900 && sign(vx) == sign(swipeX)) { swiped = i.key; if swipeX > 0 && ra >= 0 { notification("action", i.key, ra) }; notification("dismiss", i.key) }; swipeKey = ""; swipeX = 0 }
+                    Box {
+                      size: 22
+                      if dr.monochrome == true {
+                        Image { src: i.icon; size: 22; tint: phos }
+                      } else {
+                        Image { src: i.icon; size: 22 }
+                      }
+                    }
+                    Column {
+                      weight: 1
+                      gap: 0
+                      onLongPress: { swiped = swiped }; onTap: notification("open", i.key)
+                      Text { font: term; text: "${i.app} · ${fmtTime(i.time, fmtTime(i.time, "yyyy-MM-dd") == today ? "HH:mm" : "d MMM")}"; style: small; color: dim; maxLines: 1 }
+                      Text { font: term; color: phos; text: i.title ?? ""; bold: true; maxLines: 1 }
+                      Text { font: term; color: phos; text: i.text ?? ""; style: small; maxLines: 1 }
+                    }
+                    if i.clearable {
+                      Text { font: term; text: "✕"; color: dim; padding: [12, 8]; onLongPress: { swiped = swiped }; onTap: notification("dismiss", i.key) }
+                    }
+                  }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      }
+  
+      // ── Agent dialogs ──
+      if tab == "sh" && !termBig && screenInset < 120 {
+      Column {
+        weight: sesW
+        gap: 8
+        padding: [2, 6, 2, 0]
+        Row {
+          gap: 6
+          Text { text: "▸ " + (showArchive ? str.archiveUp : str.sessions); bold: true; font: mono; letterSpacing: 1; color: hi; weight: 1 }
+          if !showArchive {
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "+ Claude"; onLongPress: { swiped = swiped }; onTap: { if aiRun.cmd != "cd ~ && claude" { aiRun = {n: aiRun.n + 1, cmd: "cd ~ && claude"} }; termShow = "ai"; termBig = true } }
+            Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: "+ OpenCode"; onLongPress: { swiped = swiped }; onTap: { if aiRun.cmd != "cd ~ && opencode" { aiRun = {n: aiRun.n + 1, cmd: "cd ~ && opencode"} }; termShow = "ai"; termBig = true } }
+          }
+        }
+        if len(shown) == 0 {
+          Text { font: term; text: showArchive ? str.archiveEmpty : str.noDialogs; style: small; color: dim }
+        }
+        Column {
+          gap: 6
+          weight: 1
+          scroll: true
+          for s in shown key s.agent + s.id {
+            let k = s.agent + ":" + s.id
+            // In the dialog's folder when it's still there, else home.
+            let resume = "cd ${sh(s.cwd)} 2>/dev/null || cd ~; " + (s.agent == "claude" ? "claude --resume ${sh(s.id)}" : "opencode -s ${sh(s.id)}")
+            let renameCmd = "WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(sessionsPy)} rename ${sh(s.agent)} ${sh(s.id)} ${sh(renameText)}"
+            if renaming == k {
+              // Rename in place: saved in the agent's own store, so the agent shows the new name too.
+              Column {
+                gap: 4
+                fill: width
+                Input { font: term; color: phos;
+                  text: renameText
+                  placeholder: str.newName
+                  onChange: renameText = value
+                  onSubmit: { if trim(renameText) != "" && !renameBusy { renameBusy = true; renameResult = null; renameResult = run(renameCmd) } }
+                }
+                if renameRes != null && renameRes.error != null {
+                  Text { font: term; text: renameRes.error; style: small; color: alert }
+                }
+                Row {
+                  gap: 6
+                  Spacer { weight: 1 }
+                  Text { color: phos; padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono; text: str.cancel; onLongPress: { swiped = swiped }; onTap: { renaming = ""; renameResult = null } }
+                  Text { padding: [14, 12]; border: 1; borderColor: phos; radius: 0; align: center; font: mono;
+                    text: renameBusy ? "…" : str.save
+                    color: trim(renameText) != "" ? hi : dim
+                    onLongPress: { swiped = swiped }; onTap: { if trim(renameText) != "" && !renameBusy { renameBusy = true; renameResult = null; renameResult = run(renameCmd) } }
+                  }
+                }
+              }
+            } else {
+              Box {
+                fill: width
+                onTap: { if aiRun.cmd != resume { aiRun = {n: aiRun.n + 1, cmd: resume} }; termShow = "ai"; termBig = true }
+                onLongPress: menu = k
+                Row {
+                  gap: 8
+                  Text { font: term; text: s.agent == "claude" ? "CC" : "OC"; style: label; bold: true; color: s.agent == "claude" ? hi : phos; width: 24 }
+                  Column {
+                    gap: 0
+                    weight: 1
+                    Text { font: term; text: s.title; maxLines: 1; color: showArchive ? dim : phos }
+                    Text { font: term; text: s.where ?? s.cwd; style: small; color: dim; maxLines: 1 }
+                  }
+                  Ago { t: s.time; now: now }
+                }
+                Popup { background: bg; border: 1; borderColor: phos; radius: 0;
+                  visible: menu == k
+                  onDismiss: { menu = ""; confirmDelS = ""; delResult = null }
+                  width: 240
+                  gap: 0
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { menu = ""; if aiRun.cmd != resume { aiRun = {n: aiRun.n + 1, cmd: resume} }; termShow = "ai"; termBig = true }
+                    MenuItem { label: str.resume }
+                  }
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { menu = ""; renaming = k; renameText = s.title; renameResult = null; renameBusy = false }
+                    MenuItem { label: str.rename }
+                  }
+                  Box {
+                    fill: width
+                    onLongPress: { swiped = swiped }; onTap: { menu = ""; archived = showArchive ? remove(archived, k) : set(archived, k, true) }
+                    MenuItem { label: showArchive ? str.unarchive : str.toArchive }
+                  }
+                  // Deleting is for good, so it takes a second tap.
+                  if confirmDelS == k {
+                    if s.time > now - 300 {
+                      Text { font: term; text: str.dialogLive; style: small; color: hi; padding: [14, 8, 14, 0] }
+                    }
+                    Box {
+                      fill: width
+                      onLongPress: { swiped = swiped }; onTap: { if !delBusy { delBusy = true; delResult = null; delResult = run("WIDGET_LANG=${sh(str.lang)} python3 -I -c ${sh(sessionsPy)} delete ${sh(s.agent)} ${sh(s.id)}") } }
+                      MenuItem { label: delBusy ? str.deleting : str.deleteSure; tint: alert }
+                    }
+                    if delRes != null && delRes.error != null {
+                      Text { font: term; text: delRes.error; style: small; color: alert; padding: [14, 0, 14, 10] }
+                    }
+                  } else {
+                    Box {
+                      fill: width
+                      onLongPress: { swiped = swiped }; onTap: { confirmDelS = k; delResult = null }
+                      MenuItem { label: str.delete; tint: alert }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if nArchived > 0 || showArchive {
+          Text { font: term;
+            text: showArchive ? str.toDialogs : str.archiveN(nArchived)
+            style: small
+            color: dim
+            align: end
+            fill: width
+            padding: [0, 4, 0, 0]
+            onLongPress: { swiped = swiped }; onTap: showArchive = !showArchive
+          }
+        }
+      }
+      }
+  
+      // ── STAT: all of it on one screen, nothing scrolls; spare room spreads between its sections ──
+      if tab == "stat" {
+        Column {
+          weight: 1
+          gap: 6
+          padding: [2, 6, 2, 0]
+          Head { f: mono; label: str.gauges }
+          Grid {
+            columns: 4
+            gap: 4
+            Gauge { f: mono; label: str.gBat; value: bat.level ?? 0; shown: bat.level != null ? "${bat.level}%" : "—"; hot: (bat.level ?? 100) < 20 }
+            Gauge { f: mono; label: str.gRam; value: ramPct; shown: "${ramPct}%"; hot: ramPct > 90 }
+            Gauge { f: mono; label: str.gDisk; value: diskPct; shown: "${diskPct}%"; hot: diskPct > 90 }
+            Gauge { f: mono; label: str.gCpu; value: cpuPct; shown: "${round(cpuPct, 0)}%"; hot: cpuPct > 80 }
+          }
+          Box { weight: 1 }
+          // The last minute and a half of the battery's power, a bar a reading, the tallest the peak.
+          Row {
+            fill: width; gap: 10; align: center
+            Text { text: str.loadH; font: mono; color: hi; letterSpacing: 2 }
+            Box { weight: 1; height: 1; background: alpha(phos, 0.45) }
+            Text { text: "${str.peak} ${round(histMax, 1)} W"; font: mono; style: small; color: dim }
+          }
+          Row {
+            fill: width; height: 54; gap: 2; align: bottom
+            if len(hist) < 44 { Spacer { weight: 44 - len(hist) } }
+            for h, i in hist key i {
+              Box { weight: 1; height: max(2, 54 * h / histMax); background: alpha(h > 6 ? alert : phos, i == len(hist) - 1 ? 1 : 0.55) }
+            }
+          }
+          Box { weight: 1 }
+          Head { f: mono; label: str.power }
+          Grid {
+            columns: 2
+            gap: 6
+            Cell { f: mono; label: str.draw; value: pw.current != null ? "${pw.current > 0 ? "+" : ""}${round(pw.current, 0)} mA" : "—" }
+            Cell { f: mono; label: str.watts; value: pw.watts != null ? "${round(abs(pw.watts), 1)} W" : "—" }
+            Cell { f: mono; label: str.temp; value: bat.temp != null ? "${round(bat.temp, 1)} °C" : "—"; hot: (bat.temp ?? 0) > 42 }
+            Cell { f: mono; label: str.volt; value: bat.voltage != null ? "${round(bat.voltage, 2)} V" : "—" }
+            Cell { f: mono;
+              label: draining ? str.timeLeft : str.toFull
+              value: draining && pw.charge != null && (pw.current ?? 0) < 0 ? "~" + str.dur(pw.charge / abs(pw.current) * 3600) : (!draining && pw.chargeTime != null ? str.dur(pw.chargeTime) : "—")
+            }
+            Cell { f: mono; label: "mAh"; value: pw.charge != null ? "${round(pw.charge, 0)}" : "—" }
+          }
+          Box { weight: 1 }
+          Head { f: mono; label: str.memH }
+          Grid {
+            columns: 2
+            gap: 6
+            Cell { f: mono; label: str.ram; value: sys.memory != null ? "${fmtBytes(sys.memory.used)} / ${fmtBytes(sys.memory.total)}" : "—"; hot: ramPct > 90 }
+            Cell { f: mono; label: str.diskFree; value: sys.storage != null ? "${fmtBytes(sys.storage.free)} / ${fmtBytes(sys.storage.total)}" : "—"; hot: diskPct > 90 }
+          }
+          Box { weight: 1 }
+          Head { f: mono; label: str.procH }
+          Column {
+            gap: 2
+            for pr in take(st.top ?? [], 5) key pr.pid {
+              Row {
+                fill: width
+                Text { text: pr.name; font: mono; color: phos; weight: 1; maxLines: 1 }
+                Text { text: "${pr.cpu}%"; font: mono; color: pr.cpu > 50 ? alert : hi; width: 64; align: end }
+                Text { text: fmtBytes(pr.rss); font: mono; color: dim; width: 72; align: end }
+              }
+            }
+          }
+          Box { weight: 1 }
+          Head { f: mono; label: str.netH }
+          Grid {
+            columns: 2
+            gap: 6
+            Cell { f: mono; label: "↓ " + str.down; value: fmtBytes(down) + "/s" }
+            Cell { f: mono; label: "↑ " + str.up; value: fmtBytes(up) + "/s" }
+            Cell { f: mono; label: str.uptime; value: sys.uptime != null ? str.dur(sys.uptime) : "—" }
+            Cell { f: mono; label: str.phone; value: dev.model != null ? "${dev.model} · A${dev.android}" : "—" }
+            Cell { f: mono; label: str.screen; value: sys.display != null ? "${sys.display.width}×${sys.display.height} · ${round(sys.display.hz, 0)} Hz" : "—" }
+            Cell { f: mono; label: str.apps; value: sys.apps != null ? "${sys.apps}" : "—" }
+          }
+          Box { weight: 1 }
+        }
+      }
+      // ── TERM ──
+      if tab == "sh" {
+        Column {
+          weight: 6.5
+          gap: 8
+          padding: [termBig ? 0 : 2, termBig ? 0 : 6, termBig ? 0 : 2, 0]
+          Row {
+            fill: width
+            gap: 10
+            align: center
+            if termBig {
+              Text { text: str.back; font: mono; color: hi; padding: [12, 7]; border: 1; borderColor: phos; radius: 0; onLongPress: { swiped = swiped }; onTap: termBig = false }
+            }
+            if !termBig {
+              Text { text: str.tabTerm; font: mono; color: hi; letterSpacing: 2 }
+              Box { weight: 1; height: 1; background: alpha(phos, 0.45) }
+              Text { font: term; text: "⤢"; fontSize: 24; color: hi; padding: [12, 3]; onLongPress: { swiped = swiped }; onTap: termBig = true }
+            }
+          }
+          // A new key starts a new terminal with the chosen command.
+          // The dialogs have a terminal of their own, which a quick command doesn't end; the one out of sight keeps running.
+          // The box keeps the fingers' moves, so a swipe over the terminal doesn't turn home's page or open its panels,
+          // and a hold doesn't open home's menu. No `lock:`, which frames the screen and puts an unlock chip on it.
+          Box {
+          weight: 1
+          fill: width
+          onTouch: termTouch = len(touches)
+          onLongPress: { swiped = swiped }
+          if termShow == "ai" {
+            for r in [aiRun] key r.n {
+              Terminal { fill: true; command: ": ${int(r.n)}; " + r.cmd; background: alpha(#000000, crt ? 0.55 : 0.25); border: termBig ? 0 : 1; borderColor: alpha(phos, 0.45); radius: 0 }
+            }
+          } else {
+            for r in [termRun] key r.n {
+              Terminal { fill: true; command: ": ${int(r.n)}; " + r.cmd; background: alpha(#000000, crt ? 0.55 : 0.25); border: termBig ? 0 : 1; borderColor: alpha(phos, 0.45); radius: 0 }
+            }
+          }
+          }
+          // The quick commands, three across, out of the way of a big terminal and the keyboard.
+          if !termBig && screenInset < 120 {
+            Grid {
+              columns: 3
+              gap: 6
+              for q in quick key q.id {
+                Text {
+                  text: q.label; font: mono; fill: width; align: center; maxLines: 1; padding: [4, 9]; radius: 0; border: 1
+                  color: termShow == "sh" && termRun.id == q.id ? bg : hi
+                  background: termShow == "sh" && termRun.id == q.id ? phos : alpha(phos, 0.06)
+                  borderColor: termShow == "sh" && termRun.id == q.id ? phos : alpha(phos, 0.45)
+                  onLongPress: { swiped = swiped }; onTap: { termShow = "sh"; termRun = {id: q.id, n: termRun.n + 1, cmd: q.cmd} }
+                }
+              }
+            }
+          }
+        }
+      }
+      // ── A radio scope: a grid and a drifting wave, as on a field radio's screen ──
+      if tab != "sh" {
+      let playing = mu.available == true && (mu.title ?? "") != ""
+      Box {
+      fill: width
+      height: 44
+      Shader {
+        fill: true
+        fallback: alpha(bg, 0)
+        uniforms: { glow: phos, gain: playing ? 0.25 : 1 }
+        code: """
+          uniform half4 glow;
+          uniform float gain;
+          half4 main(float2 p) {
+            float2 uv = p / size;
+            float gx = step(fract(p.x / (size.y * 0.5)), 2.0 / (size.y * 0.5));
+            float gy = step(abs(uv.y - 0.5) * size.y, 0.75);
+            float t = time;
+            float y = 0.5 + 0.28 * sin(uv.x * 19.0 - t * 3.1) * (0.6 + 0.4 * sin(uv.x * 4.0 + t * 0.7)) + 0.06 * sin(uv.x * 71.0 + t * 9.0);
+            float d = abs(uv.y - y) * size.y;
+            float line = smoothstep(2.2, 0.0, d) + 0.35 * smoothstep(9.0, 0.0, d);
+            float fade = smoothstep(0.0, 0.08, uv.x) * smoothstep(1.0, 0.92, uv.x);
+            float a = clamp(line * fade + 0.18 * max(gx, gy), 0.0, 1.0);
+            return half4(glow.rgb * a, a) * gain;
+          }
+        """
+      }
+      // What's playing, over the wave: its name opens the player, and the three keys steer it.
+      if playing {
+        Row {
+          fill: true
+          gap: 4
+          align: center
+          Text { font: term;
+            spans: ["♪ ", {text: mu.title, color: hi}, (mu.artist ?? "") != "" ? "  " + mu.artist : ""]
+            weight: 1; maxLines: 1; color: dim; padding: [0, 10]
+            onLongPress: { swiped = swiped }; onTap: media("open")
+          }
+          Text { text: "<<"; font: mono; color: hi; padding: [10, 9]; onLongPress: { swiped = swiped }; onTap: media("previous") }
+          Text { text: mu.playing == true ? "||" : " >"; font: mono; bold: true; color: hi; padding: [12, 8]; border: 1; borderColor: alpha(phos, 0.6); radius: 0; background: alpha(bg, 0.5); onLongPress: { swiped = swiped }; onTap: media("toggle") }
+          Text { text: ">>"; font: mono; color: hi; padding: [10, 9]; onLongPress: { swiped = swiped }; onTap: media("next") }
+        }
+      }
+      }
+      }
+      // ── Status bar: what's next in the calendar, the date, and the switch between the phos CRT and the theme's colors ──
+      if !termFull {
+      Row {
+        gap: 4
+        fill: width
+        let nextEv = find(evs, e => e.end > now)
+        Text {
+          weight: 6; padding: [10, 7]; background: faint; font: mono; color: hi; maxLines: 1
+          text: nextEv != null ? "▸ " + (nextEv.allDay ? fmtTime(nextEv.start, "d MMM") : fmtTime(nextEv.start, nextEv.day == today ? "HH:mm" : "EEE HH:mm")) + "  " + (nextEv.title != "" ? nextEv.title : str.untitled) : str.nextNone
+          onLongPress: { swiped = swiped }; onTap: { calFull = tab == "mail" && !calFull; tab = "mail"; openMail = null; composing = false }
+        }
+        Text { weight: 4; padding: [10, 7]; background: faint; align: center; font: mono; color: hi; maxLines: 1; text: fmtTime(now, "dd.MM.yyyy") }
+        Text { font: term; width: 46; padding: [0, 3]; background: faint; align: center; fontSize: 20; color: hi; text: crt ? "◐" : "◑"; onLongPress: { swiped = swiped }; onTap: scheme = crt ? "theme" : "crt" }
+      }
+      }
+      Spacer { height: screenInset }
+    }
+
+    Shader {
+      fill: true
+      fallback: alpha(bg, 0)
+      uniforms: { glow: phos, r: 30, dpw: screenWidth ?? 400, shade: crt ? 1 : 0.35 }
+      code: """
+        uniform half4 glow;
+        uniform float r;
+        uniform float dpw;
+        uniform float shade;
+        half4 main(float2 p0) {
+          float k = dpw / size.x;           // dp per pixel
+          float2 uv = p0 / size;
+          float2 p = p0;
+          float lines = 0.5 + 0.5 * sin(p.y * 2.0944);
+          float dark = 0.16 * (1.0 - lines);
+          float band = exp(-pow((uv.y - fract(time * 0.07)) * 7.0, 2.0)) * 0.05;
+          float2 sz = size * k;
+          float2 q = abs(p0 * k - sz * 0.5) - (sz * 0.5 - r - 1.0);
+          float edge = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+          float bezel = smoothstep(-0.6, 0.6, edge);
+          float rim = exp(-abs(edge + 1.5) / 1.5) * 0.45;
+          float2 c = uv - 0.5;
+          dark = (dark + smoothstep(0.18, 0.5, dot(c, c)) * 0.35) * shade;
+          // Past the rim nothing is drawn: the page's own color runs on to the screen's corners.
+          float inside = 1.0 - bezel;
+          half3 light = glow.rgb * (band + rim) * inside;
+          return half4(light, clamp(dark + band + rim, 0.0, 1.0) * inside);
+        }
+      """
+    }
+  }
+
+  // A section heading: the words, then a rule to the edge.
+  component Head(label, f) {
+    Row {
+      fill: width
+      gap: 10
+      align: center
+      Text { text: label; font: f; color: hi; letterSpacing: 2 }
+      Box { weight: 1; height: 1; background: alpha(phos, 0.45) }
+    }
+  }
+
+  // A gauge: a ring open at the bottom with its reading inside and its name under it.
+  component Gauge(label, value, shown, f, hot = false) {
+    Column {
+      fill: width
+      align: center
+      gap: 4
+      Box {
+        size: 74
+        align: center
+        Ring { size: 74; value: value; max: 100; thickness: 6; start: 225; sweep: 270; color: hot ? alert : phos; track: alpha(phos, 0.14) }
+        Text { text: shown; font: f; fontSize: 16; align: center; color: hot ? alert : hi }
+      }
+      Text { text: label; font: f; fontSize: 12; letterSpacing: 1; color: dim; fill: width; align: center }
+    }
+  }
+
+  // A reading in a faint cell: its name small, its value large.
+  component Cell(label, value, f, hot = false) {
+    Column {
+      fill: width
+      gap: 2
+      padding: [10, 7]
+      background: alpha(phos, 0.07)
+      border: 1
+      borderColor: alpha(phos, 0.22)
+      radius: 0
+      Text { text: label; font: f; fontSize: 12; color: dim; maxLines: 1 }
+      Text { text: value; font: f; fontSize: 17; color: hot ? alert : hi; maxLines: 1 }
+    }
+  }
+
+  // A line in a long-press menu; the tap goes on a Box around it.
+  component MenuItem(label, tint = phos) {
+    Text { font: term; text: label; color: tint; fill: width; padding: [14, 12] }
+  }
+
+  // "5 мин", "3 ч", "2 д" from fmtAgo's "5m", "3h", "2d".
+  component Ago(t, now) {
+    Text { font: term; text: replace(replace(replace(replace(replace(replace(fmtAgo(t, now), "now", str.now), "m", str.minutes), "h", str.hours), "d", str.days), "w", str.weeks), "y", str.years); style: small; color: dim }
+  }
+}
