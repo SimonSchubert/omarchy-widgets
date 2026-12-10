@@ -1,4 +1,11 @@
-# Omagara v2.1.0
+# Omagara v2.1.1
+
+## v2.1.1 changes
+
+- **Default shading:** MIXED, with only notification cards (48%) and the Alphabet background (35%) shaded, using Theme color. Clock/date/event, alphabet worm, media player, notification headings, app labels, and Search/buttons remain transparent. Existing explicit choices are preserved.
+
+- Alphabet app-row touch and highlight bounds stop before the right alphabet rail, retaining the existing left alignment.
+- **Shades → Alphabet background:** Wallpaper dimming while browsing A–Z, on by default (can be disabled), with 35% starting opacity and a live 0–100% slider. The shade uses the configured shade color and participates in the master shade cycle.
 
 ## v2.1.0 changes
 
@@ -74,7 +81,7 @@ No new permissions or packages required.
 ## v1.9.1 changes
 
 - **Inline shade visibility:** Home editing now offers individual eye/slashed-eye controls beside the clock, alphabet Worm, media player, notification headings and cards, pinned app labels (when present), and Search/buttons. Shades toggle immediately; Home ✓ saves changes, while × restores their previous values. Tap an individual shade eye to open its local live opacity slider beside the surface; hold the eye to toggle visibility directly. Compact header scaling defaults to on and can be toggled in Home editing. A non-interactive example notification appears in Home editing when no real card is visible. The Shades settings category also offers individual opacity, visibility, and reset controls.
-- **All Shades shortcut:** The Home editing button and Shades settings share the OFF → MIXED → ALL ON cycle across all seven shade categories, including temporarily hidden surfaces. MIXED restores the most recent individual visibility choices; if none have been saved, all except app labels are enabled. Individual opacity values are untouched. The mixed selection persists across restarts, is included in settings backups, and is restored by Home edit Cancel.
+- **All Shades shortcut:** The Home editing button and Shades settings share the OFF → MIXED → ALL ON cycle across all shade categories, including temporarily hidden surfaces. MIXED restores the most recent individual visibility choices; if none have been saved, the default mixed style (notification cards and Alphabet background) is restored. Individual opacity values are untouched. The mixed selection persists across restarts, is included in settings backups, and is restored by Home edit Cancel.
 - **Cleaner Home editor:** Relocate the Worm position handle and its shade eye beneath pinned apps, above pin-row alignment controls. Remove it from the clock area. Place the notification-card eye beside Alerts gap instead of over notification content.
 - **Clock and date:** Expand the clock shade to the full Home content width, keep the clock inside the shade at its smallest size, allow the compact date/battery row to align right, and increase spacing before the battery percentage.
 - **Media artwork:** Tapping the album art opens the current media app, like tapping the song details.
