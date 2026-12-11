@@ -7,7 +7,8 @@ face "riso" {
   //   Cover  the day's front page: the date over the sun, the weather, what's on today, the day's question, the
   //          newest headlines, Basecamp's counts and six apps
   //   Think  a philosophical question a day, its idea, the case for and against side by side, something to sit with
-  //   News   AI, tech, bio and health research, newest first, from public feeds
+  //   News   AI, tech, bio and health research from public feeds as a front page: the lead story with its picture
+  //          printed large in two inks, then the rest by day, two side by side and three in rows
   //   Desk   Basecamp: your to-dos (due today, late, coming up; tick one off) and your notifications
   // Tap a tab or swipe sideways anywhere to turn the page; the next one is printed in as it slides in, the pink pass
   // landing in register a moment after the ink.
@@ -16,11 +17,11 @@ face "riso" {
   meta {
     owl: 24
     description: "Home as a risograph zine: pink, blue and yellow ink on newsprint. A cover with your day, the weather and headlines, a question a day, the news and Basecamp."
-    version: "1.0.1"
+    version: "1.1"
     license: "MIT"
     category: "productivity"
   }
-  requires { pacman: ["jq", "curl", "openbsd-netcat", "util-linux", "perl"] }
+  requires { pacman: ["jq", "curl", "openbsd-netcat", "util-linux", "perl", "python-pillow"] }
   edge: true
   statusBar: false
   padding: 0
@@ -64,6 +65,7 @@ face "riso" {
   // ── the two scripts, kept here as text; each is written to its file unless the file is this text already ───────────
   state bcReady = false
   state nwReady = false
+  state pxReady = false
   let bcCode = """
 #!/bin/bash
 # Riso's Basecamp link, for the Riso face of Omalauncher: your Hey! menu, your @mentions, your to-dos and today's
@@ -420,8 +422,11 @@ esac
 # Writes ~/.local/share/riso/news.json as {state, at, items: [{cat, src, title, link, t, sum}]}, cat being
 # "ai", "tech" or "bio", "med" for the GLP-1, peptide and longevity section (with sub "glp1", "peptide" or
 # "longevity"). Each story has one home, and one told by several outlets shows once. A feed that fails is left out.
+# The newest stories of each section also get their picture, printed as ink for the page to colour: `img` (and `big`)
+# on a story say its files are in news-pics/ here, which the pics script next to this one makes and explains.
 set -u
 umask 077
+began=$(date +%s)
 DIR=~/.local/share/riso
 OUT=$DIR/news.json
 mkdir -p "$DIR"
@@ -458,11 +463,11 @@ exec 9>"$OUT.lock"
 flock -n 9 || exit 0
 
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp"/*.xml "$tmp"/*.meta; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp"/*.xml "$tmp"/*.meta "$tmp"/fresh.json; rmdir "$tmp"' EXIT
 i=0
 while IFS='|' read -r cat src url; do
   i=$((i + 1))
-  ( curl -sL -m 20 -A 'riso-news/1.0 (Omalauncher face; +https://github.com/SimonSchubert/omarchy-widgets)' -o "$tmp/$i.xml" "$url" \
+  ( curl -sL -m 20 -A 'Mozilla/5.0 (Linux; Android) riso-news' -o "$tmp/$i.xml" "$url" \
       && printf '%s\n%s\n' "$cat" "$src" > "$tmp/$i.meta" ) &
 done <<< "$FEEDS"
 wait
@@ -496,6 +501,21 @@ json=$(perl -MJSON::PP -MTime::Local -e '
   sub key { my $s = lc shift; $s =~ s/[^a-z0-9]+//g; return substr($s, 0, 60) }
   sub off { my $z = shift // return 0; return 0 unless $z =~ /^([+-])(\d\d):?(\d\d)$/;
     return ($1 eq "-" ? -1 : 1) * ($2 * 3600 + $3 * 60) }
+  # A story s picture, as its feed gives it: the full one over the thumbnail, and not an emoji or a tracker s dot.
+  sub pic { my $e = shift; my $u = "";
+    if ($e =~ m{<enclosure\b[^>]*?\burl="([^"]+)"[^>]*?type="image/}s || $e =~ m{<enclosure\b[^>]*?type="image/[^>]*?\burl="([^"]+)"}s) { $u = $1 }
+    elsif ($e =~ m{<media:content\b[^>]*?\burl="([^"]+)"}s) { $u = $1 }
+    elsif ($e =~ m{<media:thumbnail\b[^>]*?\burl="([^"]+)"}s) { $u = $1 }
+    else { my $h = ent($e);
+      while ($h =~ m{<img\b[^>]*?\bsrc=["\x27]([^"\x27]+)}gs) {
+        my $c = $1; next if $c =~ m{s\.w\.org|/emoji/|gravatar|feedburner|pixel|1x1|\.gif(\?|$)}i; $u = $c; last } }
+    $u = ent($u); $u =~ s/^\s+|\s+$//g;
+    return "" unless $u =~ m{^https://};
+    $u =~ s{/csz/news/tmb/}{/csz/news/800a/};                                   # Medical Xpress: the story s size
+    $u =~ s{(media\.wired\.com/photos/\w+/master)/pass/}{$1/w_960,c_limit/};     # Wired: no wider than it s printed
+    $u =~ s{\?quality=90$}{?quality=90&w=1000} if $u =~ m{platform\.theverge\.com};
+    $u =~ s{-\d{3}x\d{3}(\.\w+)$}{$1} if $u =~ m{lifespan\.io/wp-content};      # Lifespan.io: not the thumbnail
+    return $u }
   # Which of the medical section s three topics a story is about, the first that fits, else "".
   sub kind { my $s = shift;
     return "glp1" if $s =~ /\bGLP-?1|semaglutide|tirzepatide|ozempic|wegovy|mounjaro|zepbound|incretin|retatrutide|orforglipron|liraglutide|survodutide|cagrilintide|amycretin/i;
@@ -534,7 +554,7 @@ json=$(perl -MJSON::PP -MTime::Local -e '
       # One home for each story: a bio story about GLP-1, peptides or longevity goes under those instead.
       my $home = $cat eq "bio" && $sub ne "" ? "med" : $cat;
       next if $seen{key($title)}++;
-      push @items, {cat => $home, src => $from, title => $title, link => $link, t => $t + 0, sum => $sum, $home eq "med" ? (sub => $sub) : ()};
+      push @items, {cat => $home, src => $from, title => $title, link => $link, t => $t + 0, sum => $sum, pic => pic($e), $home eq "med" ? (sub => $sub) : ()};
       last if ++$n >= ($med ? 40 : 25);
     }
   }
@@ -553,10 +573,252 @@ if [ -n "$json" ]; then
   if [ -s "$OUT" ] && ! jq -e '.state == "ready"' <<< "$json" >/dev/null && jq -e '.state == "ready"' "$OUT" >/dev/null; then
     exit 1
   fi
-  put "$OUT" "$json"
+  # The pictures: the pics script writes the news with those already here at once, fetches and prints the new ones,
+  # and writes it again, within 25 seconds of this starting (the launcher stops a command at 30). Without Python's
+  # Pillow, or if it fails, the news goes out as before, with no pictures.
+  printf '%s\n' "$json" > "$tmp/fresh.json"
+  if ! python3 -I "$DIR/pics" "$tmp/fresh.json" "$OUT" "$((began + 25))" 2>"$DIR/pics.err"; then
+    put "$OUT" "$json"
+  fi
+  [ -s "$DIR/pics.err" ] || rm -f "$DIR/pics.err"
 fi
 """
-  source nwSetup = cmd(nwReady ? null : "d=~/.local/share/riso; [ \"$(cat $d/news 2>/dev/null | sha256sum | cut -c1-16)\" = fc72bb23bed78e65 ] || { mkdir -p $d && printf '%s\n' ${sh(nwCode)} > $d/.news.new && mv -f $d/.news.new $d/news; }") every 6h optional
+  let pxCode = """
+#!/usr/bin/env -S python3 -I
+# Riso's news pictures, for the News page of the Riso face of Omalauncher: printed in the zine's inks.
+#
+#   python3 -I pics FRESH.json OUT.json DEADLINE
+#
+# Reads the stories the news script just gathered (each with `pic`, a picture's link from its feed, or ""), and writes them
+# to OUT.json with `img` on those whose picture is ready and `big` on those that also have the large two-pass print.
+# Only the newest few of each section get one. A story whose feed had no picture gets its page's own (og:image): for
+# those, the start of the story's page is fetched, as a browser would.
+# Stops fetching at DEADLINE (Unix seconds): the launcher gives a command 30 seconds, and what isn't ready by then
+# comes with the next fetch.
+#
+# A picture is kept as ink only, black with see-through where the paper shows, so the face can print it in its
+# own inks (`tint`):
+#   news-pics/<key>-s.webp  384 x 248, one pass: all the picture's tones, for a card's small picture over a flat of colour
+#   news-pics/<key>-a.webp  800 x 450, the dark pass: the shadows, printed in the ink
+#   news-pics/<key>-b.webp  800 x 450, the second drum: everything but the highlights, printed under it in pink or blue
+# <key> is from the picture's link, so a new picture is a new file.
+import hashlib, html, json, os, re, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+
+UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36'
+PER_SECTION = 10      # pictures for the newest so many of each section
+BIG_PER_VIEW = 3      # the large print for the first so many pictured stories of each view
+RETRY = 12 * 3600     # a picture that wouldn't load is tried again after this long
+SMALL = (384, 248)
+BIG = (800, 450)
+
+
+def main():
+    fresh, out, deadline = sys.argv[1], sys.argv[2], float(sys.argv[3])
+    data = json.load(open(fresh, encoding='utf-8'))
+    items = data.get('items') or []
+    pics = os.path.join(os.path.dirname(os.path.abspath(out)), 'news-pics')
+    os.makedirs(pics, exist_ok=True)
+    tmp = os.path.join(pics, '.tmp')
+    subprocess.run(['rm', '-rf', tmp])
+    os.makedirs(tmp, exist_ok=True)
+    og = load(os.path.join(pics, 'og.json'))
+    miss = load(os.path.join(pics, 'miss.json'))
+    now = time.time()
+
+    # Which stories get a picture: the newest of each section (Health's three count as sections).
+    count, chosen = {}, []
+    for it in items:
+        sec = it.get('sub') or it.get('cat')
+        count[sec] = count.get(sec, 0) + 1
+        if count[sec] <= PER_SECTION:
+            chosen.append(it)
+    picked = {id(it) for it in chosen}
+
+    def key(u):
+        return hashlib.sha1(u.encode()).hexdigest()[:14]
+
+    def have(k, big=False):
+        names = ['-a.webp', '-b.webp'] if big else ['-s.webp']
+        return all(os.path.exists(os.path.join(pics, k + n)) for n in names)
+
+    def stamp():
+        # `img` and `big` on every story whose files are there, and which of them should have the large print.
+        want_big, views = set(), {}
+        for it in items:
+            u = it.get('pic') or og.get(it.get('link') or '') or ''
+            it.pop('img', None)
+            it.pop('big', None)
+            if not u:
+                continue
+            k = key(u)
+            if have(k):
+                it['img'] = k
+                if have(k, True):
+                    it['big'] = True
+            if id(it) in picked:
+                for v in ('all', it.get('cat'), it.get('sub')):
+                    if v and views.get(v, 0) < BIG_PER_VIEW:
+                        views[v] = views.get(v, 0) + 1
+                        want_big.add(k)
+        return want_big
+
+    def render():
+        clean = [{k: v for k, v in it.items() if k != 'pic'} for it in items]
+        return json.dumps(dict(data, items=clean), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+    def write(text):
+        fd, t = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)), prefix='news.json.')
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text + '\n')
+        os.chmod(t, 0o644)
+        os.replace(t, out)
+
+    # First the stories with the pictures already here, so the page has the news at once.
+    stamp()
+    first = render()
+    write(first)
+
+    # A page's own picture, for the chosen stories whose feed gave none.
+    def page_pic(it):
+        link = it.get('link') or ''
+        if time.time() > deadline or not link.startswith('https://') or 'news.google.' in link:
+            return None
+        r = subprocess.run(['curl', '-sL', '-m', '6', '-r', '0-300000', '-A', UA, link], capture_output=True)
+        page = r.stdout[:400000].decode('utf-8', 'replace')
+        if r.returncode not in (0, 18, 28, 33) or not page:
+            return None
+        m = (re.search(r'<meta[^>]+(?:property|name)=["\']og:image(?::secure_url|:url)?["\'][^>]*?content=["\']([^"\']+)', page)
+             or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*?(?:property|name)=["\']og:image', page)
+             or re.search(r'<meta[^>]+(?:property|name)=["\']twitter:image(?::src)?["\'][^>]*?content=["\']([^"\']+)', page))
+        u = html.unescape(m.group(1)).strip() if m else ''
+        # A site's own mark is no picture of the story.
+        if not u.startswith('https://') or re.search(r'logo|icon|default|placeholder|sprite|avatar|favicon|share[-_]?image|social[-_]?card', u, re.I):
+            u = ''
+        return (link, u)
+
+    need = [it for it in chosen if not it.get('pic') and (it.get('link') or '') not in og]
+    with ThreadPoolExecutor(6) as ex:
+        for res in ex.map(page_pic, need):
+            if res:
+                og[res[0]] = res[1]
+
+    want_big = stamp()
+
+    # Fetch and print what's missing, the newest first.
+    jobs, seen = [], set()
+    for it in chosen:
+        u = it.get('pic') or og.get(it.get('link') or '') or ''
+        if not u:
+            continue
+        k = key(u)
+        if k in seen or now - miss.get(k, 0) < RETRY:
+            continue
+        seen.add(k)
+        big = k in want_big and now - miss.get('big:' + k, 0) >= RETRY
+        if not have(k) or (big and not have(k, True)):
+            jobs.append((u, k, big))
+
+    def fetch(job):
+        u, k, big = job
+        if time.time() > deadline:
+            return (k, None)
+        src = os.path.join(tmp, k)
+        r = subprocess.run(['curl', '-sL', '-m', '9', '--max-filesize', '8000000', '-A', UA, '-o', src, u])
+        if r.returncode != 0 or not os.path.exists(src):
+            return (k, False)
+        try:
+            ok = press(src, k, big, pics, tmp)
+            if ok and big and not have(k, True):
+                miss['big:' + k] = now
+            return (k, ok)
+        except Exception:
+            return (k, False)
+        finally:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+
+    with ThreadPoolExecutor(5) as ex:
+        for k, ok in ex.map(fetch, jobs):
+            if ok is False:
+                miss[k] = now
+            elif ok:
+                miss.pop(k, None)
+
+    stamp()
+    if render() != first:
+        write(render())
+
+    # Forget what no story has any more.
+    links = {it.get('link') for it in items}
+    og = {l: u for l, u in og.items() if l in links}
+    keep = {key(it.get('pic') or og.get(it.get('link') or '') or '') for it in items}
+    miss = {k: t for k, t in miss.items() if k.split(':')[-1] in keep and now - t < RETRY}
+    for name in os.listdir(pics):
+        p = os.path.join(pics, name)
+        if name.endswith('.webp') and name.split('-')[0] not in keep and now - os.path.getmtime(p) > 86400:
+            os.remove(p)
+    save(os.path.join(pics, 'og.json'), og)
+    save(os.path.join(pics, 'miss.json'), miss)
+    subprocess.run(['rm', '-rf', tmp])
+
+
+def press(src, k, big, pics, tmp):
+    # A picture as passes of ink. False when it's no picture, or too small to be one of the story.
+    from PIL import Image, ImageOps
+    im = Image.open(src)
+    im.draft('RGB', (1600, 900))
+    if im.mode in ('RGBA', 'LA', 'P'):
+        im = im.convert('RGBA')
+        flat = Image.new('RGBA', im.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(flat, im)
+    im = im.convert('RGB')
+    if im.width < 240 or im.height < 140:
+        return False
+
+    def tones(size):
+        g = ImageOps.grayscale(ImageOps.fit(im, size, Image.LANCZOS, centering=(0.5, 0.38)))
+        return ImageOps.autocontrast(g, cutoff=(1, 1))
+
+    def keep(mask, name):
+        ink = Image.merge('RGBA', (Image.new('L', mask.size, 0),) * 3 + (mask,))
+        t = os.path.join(tmp, k + name)
+        ink.save(t, 'WEBP', quality=30, alpha_quality=82, method=4)
+        os.replace(t, os.path.join(pics, k + name))
+
+    g = tones(SMALL)
+    keep(g.point(lambda v: max(0, min(255, (238 - v) * 255 // 238))), '-s.webp')
+    # The large print only from a picture with enough in it to print large.
+    if big and im.width >= 400:
+        g = tones(BIG)
+        keep(g.point(lambda v: max(0, min(255, (150 - v) * 255 // 150))), '-a.webp')
+        keep(g.point(lambda v: max(0, min(255, (228 - v) * 255 // 170)) * 85 // 100), '-b.webp')
+    return True
+
+
+def load(p):
+    try:
+        with open(p, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(p, d):
+    fd, t = tempfile.mkstemp(dir=os.path.dirname(p), prefix='.j')
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(t, p)
+
+
+if __name__ == '__main__':
+    main()
+"""
+  source pxSetup = cmd(pxReady ? null : "d=~/.local/share/riso; [ \"$(cat $d/pics 2>/dev/null | sha256sum | cut -c1-16)\" = d7c414840a7d83c5 ] || { mkdir -p $d && printf '%s\n' ${sh(pxCode)} > $d/.pics.new && mv -f $d/.pics.new $d/pics; }") every 6h optional
+  source nwSetup = cmd(nwReady ? null : "d=~/.local/share/riso; [ \"$(cat $d/news 2>/dev/null | sha256sum | cut -c1-16)\" = 8e1b4d54b012608f ] || { mkdir -p $d && printf '%s\n' ${sh(nwCode)} > $d/.news.new && mv -f $d/.news.new $d/news; }") every 6h optional
 
   // ── what it reads ──────────────────────────────────────────────────────────────────────────────────────────────
   source bat = android.battery
@@ -579,13 +841,13 @@ fi
     bcReady = true
     run("bash ~/.local/share/riso/basecamp json >/dev/null; bash ~/.local/share/riso/basecamp mine >/dev/null; bash ~/.local/share/riso/basecamp mentions >/dev/null; bash ~/.local/share/riso/basecamp today >/dev/null")
   }
+  on pxSetup first { pxReady = true }
   on nwSetup first {
     nwReady = true
     run("bash ~/.local/share/riso/news")
   }
-  // Basecamp refreshes only once it is connected; until then nothing runs in the background.
-  every 5m { if bcOn { run("bash ~/.local/share/riso/basecamp json >/dev/null; bash ~/.local/share/riso/basecamp mine >/dev/null; bash ~/.local/share/riso/basecamp mentions >/dev/null") } }
-  every 15m { if bcOn { run("bash ~/.local/share/riso/basecamp today >/dev/null") } }
+  every 5m { run("bash ~/.local/share/riso/basecamp json >/dev/null; bash ~/.local/share/riso/basecamp mine >/dev/null; bash ~/.local/share/riso/basecamp mentions >/dev/null") }
+  every 15m { run("bash ~/.local/share/riso/basecamp today >/dev/null") }
   every 20m { run("bash ~/.local/share/riso/news") }
   on mine { dkBusy = false }
   on hey { dkBusy = false }
@@ -834,17 +1096,28 @@ fi
   let nwAll = (feed != null && feed.items != null ? feed.items : [])
   let nwShown = (nwCur == "all" ? nwAll : nwCur == "med" ? nwAll.filter(s => s.cat == "med" && (medSub == "" || s.sub == medSub)) : nwAll.filter(s => s.cat == nwCur)).take(80)
   let yday = fmtTime(now - 86400, "yyyy-MM-dd")
-  let stamped = nwShown.map(s => merge(s, {id: s.link + s.title, d: fmtTime(s.t, "yyyy-MM-dd") == today ? "Today" : fmtTime(s.t, "yyyy-MM-dd") == yday ? "Yesterday" : "Earlier"}))
-  let gToday = stamped.filter(s => s.d == "Today").map(s => merge(s, {when: fmtTime(s.t, tf)}))
-  let gYday = stamped.filter(s => s.d == "Yesterday").map(s => merge(s, {when: fmtTime(s.t, tf)}))
-  let gEarlier = stamped.filter(s => s.d == "Earlier").map(s => merge(s, {when: fmtTime(s.t, "MMM d")}))
+  let dated = nwShown.map(s => merge(s, {id: s.link + s.title, d: fmtTime(s.t, "yyyy-MM-dd") == today ? "Today" : fmtTime(s.t, "yyyy-MM-dd") == yday ? "Yesterday" : "Earlier"}))
+  let stamped = dated.map(s => merge(s, {when: fmtTime(s.t, s.d == "Earlier" ? "MMM d" : tf)}))
+  // The page is laid out as a front page. Its lead is the newest story with a large print of its picture among the
+  // first eight, or just the newest. The rest follow by day, five at a time: two side by side (those with a picture
+  // first), then three in rows.
+  let nwLead = len(stamped) == 0 ? null : (stamped.take(8).find(s => s.big == true) ?? stamped[0])
+  let nwRest = nwLead == null ? [] : stamped.filter(s => s.id != nwLead.id)
+  let nwDays = ["Today", "Yesterday", "Earlier"].map(h => {h: h, g: nwRest.filter(s => s.d == h), n: count(stamped, s => s.d == h)})
   let nwRows = flatten([
-    len(gToday) > 0 ? [{id: "hToday", head: "Today", n: len(gToday)}] : [], gToday,
-    len(gYday) > 0 ? [{id: "hYesterday", head: "Yesterday", n: len(gYday)}] : [], gYday,
-    len(gEarlier) > 0 ? [{id: "hEarlier", head: "Earlier", n: len(gEarlier)}] : [], gEarlier
+    nwLead == null ? [] : [{id: "lead" + nwLead.id, kind: "lead", s: nwLead}],
+    flatten(nwDays.map(D => len(D.g) == 0 ? [] : flatten([
+      [{id: "h" + D.h, kind: "head", head: D.h, n: D.n}],
+      flatten(chunk(D.g, 5).map(c => sortBy(c, s => (s.img == null ? 1 : 0) * 10000000000 - s.t)).map(p => len(p) < 2 ? p.map(s => {id: s.id, kind: "row", s: s}) : flatten([[{id: "pair" + p[0].id, kind: "pair", a: p[0], b: p[1]}], p.drop(2).map(s => {id: s.id, kind: "row", s: s})])))
+    ])))
   ])
   let todayCount = len(nwAll.filter(s => fmtTime(s.t, "yyyy-MM-dd") == today))
   let nwUpdated = feed != null && feed.at != null ? fmtAgo(feed.at, now) : ""
+  // The pictures, as the pics script keeps them: ink only, for the page to print in its own colours. The flats and
+  // second passes they're printed over take turns by story.
+  let nwPics = "~/.local/share/riso/news-pics/"
+  let nwInks = [pink, sea, sun]
+  let nwLeadH = floor((W - 61) * 0.56)
   let headlines = nwAll.take(hlN).map(s => merge(s, {tag: s.cat == "med" ? s.sub : s.cat}))
 
   // ══ Desk: Basecamp ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -962,54 +1235,194 @@ fi
     }
   }
 
-  // News: a story; a pink square while it's unread; its topic, where from and when; the title. Tapped, it opens to its
-  // summary and a Read button (one with no summary opens straight in the browser).
-  component Story(s) {
+  // News: the line over a headline: a pink diamond until it's read, its section in that section's ink, then where
+  // it's from and when (short: only when).
+  component Kick(s, short = false) {
+    let tag = s.cat == "med" ? s.sub : s.cat
+    Row {
+      gap: 7
+      align: center
+      if !contains(seen, s.link) { Box { size: 7; rotation: 45; background: pink } }
+      M { s: upper(tagName[tag] ?? ""); sz: 10; col: tagCol[tag] ?? pink }
+      M { s: short ? s.when : "${s.src} · ${s.when}"; sz: 10; col: faint; ls: 0.4; weight: 1 }
+    }
+  }
+
+  // News: a story's picture, one pass of ink over a flat of colour; framed in pink while its story is open.
+  component Print(k, flat, h = 100, hot = false) {
+    Box {
+      fill: width
+      height: h
+      clip: true
+      background: mix(stock, flat, 0.34)
+      border: hot ? 3 : 1.5
+      borderColor: hot ? pink : ink
+      Image { src: "${nwPics}${k}-s.webp"; fill: true; fit: cover; tint: ink }
+    }
+  }
+
+  // News: the button that opens a story where it was published, and marks it read.
+  component ReadIt(s) {
+    Box {
+      Box { width: 118; height: 34; offset: [4, 4]; background: pink }
+      Row {
+        width: 118
+        height: 34
+        justify: center
+        align: center
+        background: ink
+        onTap: { haptic("light"); seen = flatten([[s.link], seen]).take(400); url(s.link) }
+        M { s: "READ IT ›"; col: stock }
+      }
+    }
+  }
+
+  // News: the lead. Its picture printed large in two passes, the second drum a little out of register under the
+  // ink; a sticker on its corner; the headline printed twice as the page's headings are; what it says. A tap
+  // anywhere opens it.
+  component Lead(s) {
+    let ink2 = nwInks[floor(hash(s.link) * 2)]
+    Column {
+      gap: 0
+      Column {
+        gap: 9
+        padding: [10, 6, 10, 14]
+        onTap: { haptic("light"); seen = flatten([[s.link], seen]).take(400); url(s.link) }
+        Box {
+          if s.img != null && s.big == true {
+            Box {
+              fill: width
+              height: nwLeadH
+              clip: true
+              background: mix(stock, sun, 0.26)
+              border: 2
+              borderColor: ink
+              Image { src: "${nwPics}${s.img}-b.webp"; fill: true; fit: cover; tint: ink2; offset: [2, 2] }
+              Image { src: "${nwPics}${s.img}-a.webp"; fill: true; fit: cover; tint: ink; label: s.title }
+            }
+          } else if s.img != null {
+            Print { k: s.img; flat: ink2; h: nwLeadH }
+          } else {
+            Box { fill: width; height: 30 }
+          }
+          Row {
+            offset: [-6, 9]
+            rotation: -4
+            padding: [8, 4]
+            background: now - s.t < 5400 ? pink : sun
+            border: 2
+            borderColor: ink
+            M { s: now - s.t < 5400 ? "JUST IN" : "TOP STORY"; sz: 10; col: now - s.t < 5400 ? stock : ink }
+          }
+        }
+        Kick { s: s }
+        Box {
+          Text { text: s.title; font: brico; fontSize: 25; fontWeight: 800; letterSpacing: -0.7; color: alpha(ink2, 0.9); maxLines: 5; offset: [2, 2] }
+          Text { text: s.title; font: brico; fontSize: 25; fontWeight: 800; letterSpacing: -0.7; color: ink; maxLines: 5 }
+        }
+        if s.sum != "" { S { s: s.sum; sz: 15; col: soft; lines: 5 } }
+        Row { padding: [0, 2, 0, 4]; ReadIt { s: s } }
+      }
+      Box { fill: width; height: 2; background: ink }
+    }
+  }
+
+  // News: one of two stories side by side: its picture over its headline, or without one the headline itself as a
+  // poster on a flat of colour. A tap opens what it says under the two of them.
+  component Cell(s) {
+    let flat = nwInks[floor(hash(s.link) * 3)]
     let read = contains(seen, s.link)
     let open = openLink == s.link
-    let tag = s.cat == "med" ? s.sub : s.cat
+    Column {
+      fill: width
+      gap: 6
+      opacity: read && !open ? 0.58 : 1
+      onTap: {
+        haptic("light")
+        if s.sum == "" { seen = flatten([[s.link], seen]).take(400); url(s.link) } else { openLink = open ? "" : s.link }
+      }
+      if s.img != null {
+        Print { k: s.img; flat: flat; h: 102; hot: open }
+        Kick { s: s; short: true }
+        T { s: s.title; sz: 14.5; w: 650; lines: 5; ls: -0.2 }
+        M { s: upper(s.src); sz: 9; col: faint; ls: 0.6 }
+      } else {
+        Column {
+          fill: width
+          gap: 8
+          padding: [9, 9, 9, 10]
+          background: mix(stock, flat, 0.26)
+          border: open ? 3 : 1.5
+          borderColor: open ? pink : ink
+          Kick { s: s; short: true }
+          I { s: s.title; sz: 17; w: 500; lines: 8 }
+          M { s: upper(s.src); sz: 9; col: soft; ls: 0.6 }
+        }
+      }
+    }
+  }
+
+  // News: two stories side by side, and under them what the one tapped says.
+  component Pair(a, b) {
+    let o = openLink == a.link ? a : openLink == b.link ? b : null
     Column {
       gap: 0
       Row {
-        gap: 10
+        gap: 12
         align: top
-        padding: [8, 10, 10, 10]
+        padding: [10, 11, 10, 11]
+        Cell { s: a; weight: 1 }
+        Cell { s: b; weight: 1 }
+      }
+      if o != null {
+        Column {
+          padding: [10, 0, 10, 12]
+          Column {
+            fill: width
+            gap: 9
+            padding: [11, 10, 11, 12]
+            background: alpha(sun, 0.24)
+            border: 1.5
+            borderColor: ink
+            M { s: upper("${o.src} · ${o.when}"); sz: 9.5; col: soft; ls: 0.6 }
+            S { s: o.sum; sz: 14.5; col: soft; lines: 10 }
+            Row { padding: [0, 2, 0, 4]; ReadIt { s: o } }
+          }
+        }
+      }
+      Box { fill: width; height: 1; background: rule }
+    }
+  }
+
+  // News: a story in a row: its headline, with its picture small beside it; a tap opens what it says.
+  component Story(s) {
+    let read = contains(seen, s.link)
+    let open = openLink == s.link
+    Column {
+      gap: 0
+      Row {
+        gap: 12
+        align: top
+        padding: [10, 10, 10, 11]
         background: open ? alpha(sun, 0.24) : alpha(sun, 0)
         animate background: tween(180ms, "ease")
         onTap: {
           haptic("light")
           if s.sum == "" { seen = flatten([[s.link], seen]).take(400); url(s.link) } else { openLink = open ? "" : s.link }
         }
-        Box { size: 9; offset: [0, 6]; rotation: 45; background: read ? alpha(pink, 0) : pink }
         Column {
           weight: 1
           gap: 4
-          opacity: read && !open ? 0.55 : 1
-          Row {
-            gap: 8
-            align: center
-            M { s: upper(tagName[tag] ?? ""); col: tagCol[tag] ?? pink }
-            M { s: "${s.src} · ${s.when}"; col: faint; ls: 0.4; weight: 1 }
-          }
+          opacity: read && !open ? 0.58 : 1
+          Kick { s: s }
           T { s: s.title; sz: 16; w: 650; lines: open ? 6 : 3; ls: -0.2 }
           if open {
             S { s: s.sum; sz: 14.5; col: soft; lines: 10 }
-            Row {
-              padding: [0, 4, 0, 2]
-              Box {
-                Box { width: 118; height: 34; offset: [4, 4]; background: pink }
-                Row {
-                  width: 118
-                  height: 34
-                  justify: center
-                  align: center
-                  background: ink
-                  onTap: { haptic("light"); seen = flatten([[s.link], seen]).take(400); url(s.link) }
-                  M { s: "READ IT ›"; col: stock }
-                }
-              }
-            }
+            Row { padding: [0, 4, 0, 4]; ReadIt { s: s } }
           }
+        }
+        if s.img != null {
+          Column { width: 96; opacity: read && !open ? 0.58 : 1; Print { k: s.img; flat: nwInks[floor(hash(s.link) * 3)]; h: 70 } }
         }
       }
       Box { fill: width; height: 1; background: rule }
@@ -1610,10 +2023,11 @@ fi
                 offset: [-5, -5]
                 fill: true
                 gap: 0
-                padding: [8, 10, 8, 0]
+                padding: [4, 4, 4, 0]
                 background: paper
                 border: 2
                 borderColor: ink
+                clip: true
                 if feed.at == null {
                   Column { padding: [8, 10]; I { s: "Fetching the news…"; sz: 17 } }
                   Spacer { weight: 1 }
@@ -1633,10 +2047,14 @@ fi
                     onPull: { nwFetching = true; run("bash ~/.local/share/riso/news force") }
                     gap: 0
                     for r in nwRows key r.id {
-                      if r.head != null {
-                        Rule { head: r.head; n: r.n }
+                      if r.kind == "head" {
+                        Column { padding: [0, 10, 0, 0]; Rule { head: r.head; n: r.n } }
+                      } else if r.kind == "lead" {
+                        Lead { s: r.s }
+                      } else if r.kind == "pair" {
+                        Pair { a: r.a; b: r.b }
                       } else {
-                        Story { s: r }
+                        Story { s: r.s }
                       }
                     }
                     M { s: "PULL DOWN FOR MORE"; sz: 9.5; col: faint; al: "center" }

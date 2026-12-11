@@ -16,8 +16,10 @@ is the turn itself, and let go early the page settles back.
   counts, stamped, once it's connected; and six apps.
 - **Think**: a philosophical question a day, from sixty, with who asked it, the idea, the case for and against side
   by side, and something to sit with. ‹ › step back through the days. Nothing is fetched.
-- **News**: AI, technology, biology and health research headlines from public feeds, newest first, by topic. Tap a
-  story for its summary, then **Read it**; pull down to fetch again.
+- **News**: AI, technology, biology and health research from public feeds, by topic, laid out as a front page: the
+  lead story with its picture printed large in two inks, then the rest by day, two side by side and three in rows,
+  each with its picture printed in the zine's inks (a story without one is a coloured card). Tap a story for its
+  summary, then **Read it**; pull down to fetch again.
 - **Desk**: Basecamp. Your to-dos, due today, late and coming up, with a ring to tick one off in place; and your
   inbox, the Hey! menu and your @mentions together, unread first.
 
@@ -35,9 +37,10 @@ Tap the time in the masthead to switch between a 12-hour and a 24-hour clock.
 
 ## Basecamp and the news
 
-Both come through shell scripts in Linux. A store face can only be its page, so the face carries the two scripts as
-plain text (`let bcCode`, `let nwCode`) and writes each to its file unless the file is that text already:
-`~/.local/share/riso/basecamp` and `~/.local/share/riso/news`. Read them there, or in `face.owl`, before you install.
+Both come through scripts in Linux. A store face can only be its page, so the face carries the three scripts as
+plain text (`let bcCode`, `let nwCode`, `let pxCode`) and writes each to its file unless the file is that text
+already: `~/.local/share/riso/basecamp`, `~/.local/share/riso/news` and `~/.local/share/riso/pics`. Read them there,
+or in `face.owl`, before you install.
 
 - **Basecamp** signs in through an integration of your own. Tap **Connect** on the Desk: a terminal opens
   `basecamp login`, which has you register an application at launchpad.37signals.com (redirect URI
@@ -48,7 +51,11 @@ plain text (`let bcCode`, `let nwCode`) and writes each to its file unless the f
 - **The news** is read from public RSS and Atom feeds (TechCrunch, The Verge, Wired, MIT Technology Review, Ars
   Technica, STAT, ScienceDaily, Medical Xpress, Nature Biotechnology, Google News and a few longevity sites), at most
   every 20 minutes while the face shows. The feed list is at the top of the script.
-- The scripts need jq, curl, netcat, flock and perl, which are in `requires`, so the face offers to install them.
+- **The pictures**: for the ten newest stories of each topic, `pics` (Python) downloads the picture the feed names,
+  or, when the feed has none, reads the start of the story's own page for the picture it shares (`og:image`), and
+  prints it as ink in `~/.local/share/riso/news-pics`. Pictures no story uses any more are deleted after a day.
+- The scripts need jq, curl, netcat, flock, perl and Python's Pillow, which are in `requires`, so the face offers
+  to install them. Without Pillow the news comes without pictures.
 
 Without Basecamp, the Cover, Think and News work as they are, and the headlines take the room of Basecamp's counts.
 
