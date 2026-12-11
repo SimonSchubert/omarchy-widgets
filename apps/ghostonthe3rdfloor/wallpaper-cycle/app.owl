@@ -4,8 +4,12 @@ app "wallpaper cycle" {
   // Android's wallpaper for home and lock screen, the same change updates both through OmarchyWallpaperService.
   // Android won't let an app set the system wallpaper silently; the live-wallpaper route is the supported way.
   // The detached Linux loop keeps cycling after you leave the app; the JSON config keeps each theme's own settings.
+  // Every wallpaper change also writes the applied theme's accent color - the only content of
+  // /sdcard/Documents/wallpaper-accent.txt - event-driven: write_accent below is called by the
+  // loop as it cycles, by the file() source the instant a change lands while this app is open
+  // (no polling), and by keepalive to catch external changes on its heartbeat.
 
-  meta { description: "Auto-cycle theme wallpapers: hours-based interval, per-theme order, thumbnails, add or exclude images"; version: "2.3"; license: "MIT"; category: "system"; owl: 16 }
+  meta { description: "Auto-cycle theme wallpapers with per-theme time, order and resume position; marks the wallpaper on screen; add or exclude images, and save the theme's accent color to Documents"; version: "2.10"; license: "MIT"; category: "system"; owl: 16 }
   title: str.appTitle
   icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
     <rect width="256" height="256" rx="56" fill="#1A1B26"/>
@@ -15,12 +19,12 @@ app "wallpaper cycle" {
     <path d="M178 62a52 52 0 1 1-20-12" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round"/>
     <path d="M158 40l20 10-6 20" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>"""
-  requires { pacman: ["bash", "coreutils", "findutils", "gawk", "grep", "sed", "jq", "util-linux"] }
+  requires { pacman: ["bash", "coreutils", "findutils", "gawk", "sed", "jq", "util-linux"] }
 
   strings {
     en {
       appTitle: "wallpaper cycle"
-      intro: "Cycles the applied theme's backgrounds. Time and order are saved per theme."
+      intro: "Cycles the applied theme's backgrounds. Time, order and position are saved per theme."
       on: "ON"
       offButton: "OFF"
       offStatus: "off"
@@ -28,34 +32,47 @@ app "wallpaper cycle" {
       noWallpapers: "no wallpapers included"
       position: (name, pos, total) => "${name}  ${pos}/${total}"
       every: t => "every ${t}"
+      accentNote: c => "${c} → Documents/wallpaper-accent.txt"
+      accentPending: "Documents note on the first change"
       cycleTime: "cycle time"
       hoursHelp: "Hours, fractions allowed. Minimum one minute."
       hoursUnit: "h"
-      minutesUnit: "min"
       hoursValue: n => "${n} h"
       minutesValue: n => "${n} min"
       equals: t => "= ${t}"
       wallpapers: "wallpapers"
       included: (n, total) => "${n} of ${total} included"
-      orderHelp: "tap to include · ‹ › to change order"
+      orderHelp: "tap to include · ‹ › to change order · ring = on screen"
       showNames: "[ show names ]"
       hideNames: "[ hide names ]"
-      addedHelp: "Added images go into this theme's backgrounds folder."
+      addedHelp: "Added images go in this theme's folder."
       addImages: "[ add images ]"
+      onScreen: "on screen"
       up: "‹ up"
       down: "down ›"
       androidSetup: "Android home + lock screen"
       setupHelp: "One-time setup: open Style › Background, tap [ use live wallpaper ], and choose Home + Lock screen. After that, every change here updates Android too."
       openStyle: "[ open style ]"
-      footer: "The switch is global; time, order and excludes are per theme. Cycling runs in the background while on. Added images go into this theme's backgrounds folder."
+      footer: "The switch is global; time, order, excludes and position are per theme. Cycling runs in the background while on. The ring marks the wallpaper on screen. Added images go into this theme's backgrounds folder."
     }
   }
 
   // The script writes six status lines (name, count, position, enabled, interval seconds, theme) and a JSON list
-  // of every candidate with its path, included/excluded state and order. file() sources update as soon as the files change.
+  // of every candidate with its path, included/excluded state and order. Durable settings live in ~/.local/state.
   source status = file("~/.cache/omalauncher/wallpaper-cycle.status")
   source wallpapers = file("~/.cache/omalauncher/wallpaper-cycle.list") json
   source curTheme = cmd("sed -n 's/^theme[[:space:]]*=[[:space:]]\"\\(.*\\)\"/\\1/p' \"$HOME/.config/omalauncher/style/style.toml\" 2>/dev/null | tail -n 1") every 10s
+  // The applied wallpaper, polled every 5s: style.toml's file() event can lag behind the launcher's own repaint,
+  // and a tap's run() refreshes sources when it finishes, so the mark moves within a second of a tap.
+  source curBg = cmd("sed -n 's/^background[[:space:]]*=[[:space:]]\"\\(.*\\)\"/\\1/p' \"$HOME/.config/omalauncher/style/style.toml\" 2>/dev/null | tail -n 1") every 5s
+  // Push sources: style.toml notices a wallpaper change the moment it lands while the app is open,
+  // and the Documents file shows what was last written. Off screen the loop and keepalive cover it.
+  source styleFile = file("~/.config/omalauncher/style/style.toml")
+  source accentFile = file("/sdcard/Documents/wallpaper-accent.txt")
+  let bgStyleLine = (lines(styleFile) ?? []).find(l => trim(lower(l)).startsWith("background")) ?? ""
+  let bgNow = (split(bgStyleLine, '"'))[1] ?? ""
+  // The Documents file holds nothing but the accent color code.
+  let accentOut = (lines(accentFile ?? ""))[0] ?? ""
   let sl = lines(status)
   let shown = sl[0] ?? ""
   let total = int(sl[1] ?? "0") ?? 0
@@ -66,8 +83,8 @@ app "wallpaper cycle" {
   let intervalText = interval >= 3600 ? str.hoursValue(fixed(interval / 3600, 2)) : str.minutesValue(round(interval / 60, 0))
 
   // A local order lets a button press swap two thumbnails before the saved list catches up.
-  let shownNames = orderPreview == null ? (wallpapers ?? []).map(w => w.name) : orderPreview
-  let shownItems = shownNames.map(nm => find(wallpapers ?? [], w => w.name == nm) ?? {name: nm, src: "", included: false})
+  let wallpapersByName = groupBy(wallpapers ?? [], w => w.name)
+  let shownItems = orderPreview == null ? (wallpapers ?? []) : orderPreview.map(nm => first(get(wallpapersByName, nm, [])) ?? {name: nm, src: "", included: false})
 
   state installed = 0
   state nextCheck = 0 persist
@@ -77,9 +94,29 @@ app "wallpaper cycle" {
   state pending = {}
   state orderPreview = null
   state lastTheme = ""
+  state accentLast = "" persist
+  // Optimistic overlays (pending dots, the switch, an order preview) revert when no file
+  // confirmation arrives shortly after a tap: every widget's run() queues on one shared
+  // command shell and a command can be dropped when it dies, so a tap that never landed
+  // must not keep showing a state the saved config doesn't have.
+  state ticks = 0
+  state lastTap = 0
+  // Which wallpaper is on screen. style.toml answers (curBg, polled every 5s), except for the
+  // moment right after this app taps "next": mark the wallpaper the app just applied until the
+  // file confirms it, or for 30 seconds if the command was dropped.
+  state liveOpt = ""
+  state liveOptTick = 0
+  let liveName = liveOpt != "" ? liveOpt : ((curBg ?? "") != "" ? curBg : ((bgNow ?? "") != "" ? bgNow : shown ?? ""))
+  when liveOpt != "" && ((curBg ?? "") == liveOpt) { liveOpt = "" }
+  when liveOpt != "" && ((bgNow ?? "") == liveOpt) { liveOpt = "" }
+  // Wallpaper changed while this app is open: note its accent in Documents.
+  when bgNow != "" && bgNow != accentLast {
+    accentLast = bgNow
+    run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh accent')
+  }
   // Also refresh on the first value: after a theme change while the app was closed, this is the
   // first fetch and a plain `on` would skip it, leaving the old theme's thumbnails on screen.
-  on wallpapers {
+  on wallpapers first {
     pending = {}
     if orderPreview != null {
       let names = (wallpapers ?? []).map(w => w.name)
@@ -90,29 +127,61 @@ app "wallpaper cycle" {
   state uiOn = null
   let shownOn = uiOn == null ? enabled : uiOn
   on status { uiOn = null }
+  every 1s {
+    ticks = ticks + 1
+    if ticks - lastTap >= 6 && (len(keys(pending)) > 0 || uiOn != null || orderPreview != null) {
+      pending = {}
+      uiOn = null
+      orderPreview = null
+    }
+    // The file never confirmed the tap (e.g. its command was dropped): stop claiming it applied.
+    if liveOpt != "" && ticks - liveOptTick > 30 { liveOpt = "" }
+  }
   on curTheme first {
-    if curTheme != lastTheme {
+    if (curTheme ?? "") != "" && curTheme != lastTheme {
       lastTheme = curTheme
       run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh status')
     }
   }
 
-  // Writes the helper when the app starts; it owns ~/.cache/omalauncher/wallpaper-cycle.json and .list.
+  // Writes the helper when the app starts; it owns durable settings plus transient status/list files.
   let install = """
 mkdir -p "$HOME/.cache/omalauncher"
+state_dir="$HOME/.local/state/omalauncher"
+mkdir -p "$state_dir"
+version_file="$HOME/.cache/omalauncher/wallpaper-cycle.version"
+if [ "$(cat "$version_file" 2>/dev/null)" != "2.10" ]; then
+  pid_file="$HOME/.cache/omalauncher/wallpaper-cycle.pid"
+  if [ -f "$pid_file" ]; then
+    p=$(cat "$pid_file" 2>/dev/null)
+    case "$p" in
+      ''|*[!0-9]*) ;;
+      *) kill -TERM -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null || true ;;
+    esac
+    rm -f "$pid_file"
+  fi
+  active_file="$state_dir/wallpaper-cycle.active-theme"
+  [ -s "$active_file" ] && cat "$active_file" > "$state_dir/wallpaper-cycle.restore-pending"
+fi
 cat > "$HOME/.cache/omalauncher/wallpaper-cycle.sh" <<'EOS'
 #!/bin/bash
 # wallpaper cycle - per-theme wallpaper cycling for Omalauncher.
-# Config: ~/.cache/omalauncher/wallpaper-cycle.json
-#   { enabled, themes: { theme: { interval, order, exclude } } }
+# Config: ~/.local/state/omalauncher/wallpaper-cycle.json
+#   { enabled, themes: { theme: { interval, order, exclude, current } } }
 # List:  ~/.cache/omalauncher/wallpaper-cycle.list  (JSON for the UI)
 dir="$HOME/.cache/omalauncher"
-cfg="$dir/wallpaper-cycle.json"
+state_dir="$HOME/.local/state/omalauncher"
+cfg="$state_dir/wallpaper-cycle.json"
+legacy_cfg="$dir/wallpaper-cycle.json"
+active_theme="$state_dir/wallpaper-cycle.active-theme"
+restore_pending="$state_dir/wallpaper-cycle.restore-pending"
 pid="$dir/wallpaper-cycle.pid"
 status="$dir/wallpaper-cycle.status"
 list="$dir/wallpaper-cycle.list"
 st="$HOME/.config/omalauncher/style/style.toml"
 self="$dir/wallpaper-cycle.sh"
+accent_state="$dir/wallpaper-accent.last"
+docs="/sdcard/Documents/wallpaper-accent.txt"
 
 CFG_ENABLED=0
 CFG_INTERVAL=300
@@ -143,17 +212,50 @@ walls() {
 
 current() { sed -n 's/^background[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$st" 2>/dev/null | tail -n 1; }
 
-json_array() {
-  awk 'BEGIN { printf "[" }
-    length($0) { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s\"%s\"", sep, $0; sep="," }
-    END { print "]" }'
+# The applied theme's accent color, and the wallpaper-change note for Documents.
+accent_hex() {
+  sed -n 's/^accent[[:space:]]*=[[:space:]]*"\(#[0-9a-fA-F]\{6\}\)".*/\1/p' \
+    "$HOME/.local/state/omarchy/current/theme/colors.toml" 2>/dev/null | tail -n 1
 }
 
-json_quote() { awk 'BEGIN { ORS="" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); print }' <<< "$1"; }
+# Rewrite the Documents file only when the applied wallpaper differs from the last
+# written one, so the loop, keepalive and the app's file() trigger can all call it.
+write_accent() {
+  cur=$(current)
+  [ -n "$cur" ] || return 0
+  [ "$cur" = "$(cat "$accent_state" 2>/dev/null)" ] && return 0
+  hex=$(accent_hex)
+  [ -n "$hex" ] || return 0
+  printf '%s\n' "$hex" > "$docs" 2>/dev/null || return 0
+  printf '%s\n' "$cur" > "$accent_state"
+}
+
+json_array() {
+  local sep="[" l
+  while IFS= read -r l || [ -n "$l" ]; do
+    [ -n "$l" ] || continue
+    l=${l//\\/\\\\}; l=${l//\"/\\\"}
+    printf '%s"%s"' "$sep" "$l"; sep=","
+  done
+  printf ']\n'
+}
+
+# Pure-bash escaping: no per-item forks, so the list write stays light on the
+# launcher's shared command shell that every widget's run() queues on.
+json_quote() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}; JSON_QUOTED=$s; }
 
 in_array() { local needle=$1; shift; for x in "$@"; do [ "$x" = "$needle" ] && return 0; done; return 1; }
 
-ensure_cfg() { [ -s "$cfg" ] || printf '{"enabled":false,"themes":{}}\n' > "$cfg"; }
+ensure_cfg() {
+  mkdir -p "$dir" "$state_dir"
+  if [ ! -s "$cfg" ]; then
+    if [ -s "$legacy_cfg" ]; then
+      cp "$legacy_cfg" "$cfg.tmp.$$" && mv "$cfg.tmp.$$" "$cfg"
+    else
+      printf '{"enabled":false,"themes":{}}\n' > "$cfg"
+    fi
+  fi
+}
 
 # The single config update. jq merges new wallpapers into the saved order,
 # applies any override, and returns both the new config and the values we need.
@@ -186,7 +288,8 @@ cfg_jq() {
              )
              end
            ),
-           exclude: $exclude
+            exclude: $exclude,
+            current: ($cur.current // "")
          }
        | (. as $c | ($c | tojson) + "\t" +
            ([($enabled | tostring), ($interval | tostring)] +
@@ -221,8 +324,38 @@ sync() {
   }
   cfg_json=${out%%$'\t'*}
   summary=${out#*$'\t'}
-  printf '%s\n' "$cfg_json" > "$dir/.wc-cfg.tmp.$$" && mv "$dir/.wc-cfg.tmp.$$" "$cfg"
+  if [ "$(cat "$cfg" 2>/dev/null)" != "$cfg_json" ]; then
+    printf '%s\n' "$cfg_json" > "$dir/.wc-cfg.tmp.$$" && mv "$dir/.wc-cfg.tmp.$$" "$cfg"
+  fi
   parse_summary "$summary"
+
+  # On a theme switch, restore its last included wallpaper. If it has no usable
+  # saved position, leave the wallpaper Omarchy applied for that theme untouched.
+  previous=$(cat "$active_theme" 2>/dev/null || true)
+  cur=$(current)
+  if [ -z "$previous" ]; then
+    printf '%s\n' "$TNAME" > "$active_theme.tmp.$$" && mv "$active_theme.tmp.$$" "$active_theme"
+    if in_array "$cur" "${CFG_ORDER[@]}"; then save_current "$cur"; fi
+  elif [ "$previous" != "$TNAME" ]; then
+    saved=$(jq -r --arg t "$TNAME" '.themes[$t].current // ""' "$cfg" 2>/dev/null)
+    if in_array "$saved" "${CFG_ORDER[@]}"; then
+      set_bg "$saved"
+    elif in_array "$cur" "${CFG_ORDER[@]}"; then
+      save_current "$cur"
+    fi
+    printf '%s\n' "$TNAME" > "$active_theme.tmp.$$" && mv "$active_theme.tmp.$$" "$active_theme"
+    printf '%s\n' "$TNAME" > "$restore_pending.tmp.$$" && mv "$restore_pending.tmp.$$" "$restore_pending"
+  elif in_array "$cur" "${CFG_ORDER[@]}"; then
+    save_current "$cur"
+  fi
+}
+
+save_current() {
+  local bg=${1:-}
+  [ -n "$TNAME" ] && [ -n "$bg" ] || return 0
+  [ "$(jq -r --arg t "$TNAME" '.themes[$t].current // ""' "$cfg" 2>/dev/null)" = "$bg" ] && return 0
+  jq --arg t "$TNAME" --arg bg "$bg" '.themes[$t].current = $bg' "$cfg" > "$cfg.tmp.$$" &&
+    mv "$cfg.tmp.$$" "$cfg"
 }
 
 # Read-only sync for the running loop: one jq call, no file writes.
@@ -240,7 +373,7 @@ read_light() {
 # Excluded files come after it; their position in this list is not a cycle position.
 write_list() {
   {
-    local sep="" t=${TNAME:-$(theme_name)} f d src on
+    local sep="" t=${TNAME:-$(theme_name)} f d src on qname qsrc
     emit() {
       [ -n "$1" ] || return 0
       f=$1
@@ -250,7 +383,9 @@ write_list() {
       done
       [ -n "$src" ] || return 0
       if in_array "$f" "${CFG_EXCLUDE[@]}"; then on=false; else on=true; fi
-      printf '%s{"name":"%s","src":"%s","included":%s}' "$sep" "$(json_quote "$f")" "$(json_quote "$src")" "$on"
+      json_quote "$f"; qname=$JSON_QUOTED
+      json_quote "$src"; qsrc=$JSON_QUOTED
+      printf '%s{"name":"%s","src":"%s","included":%s}' "$sep" "$qname" "$qsrc" "$on"
       sep=","
     }
     printf '['
@@ -283,33 +418,25 @@ set_bg() {
     { print }
     END { if (!done) print "background = \"" name "\"" }
   ' "$st" > "$dir/.style.tmp.$$" && cat "$dir/.style.tmp.$$" > "$st"
+  rm -f "$dir/.style.tmp.$$"
 }
 
-step() {
-  [ "${#CFG_ORDER[@]}" -gt 0 ] || return 0
+# Swap the background to the next wallpaper in order, no file bookkeeping. Returns nonzero
+# when there is nothing to cycle or the style write fails.
+advance_bg() {
+  [ "${#CFG_ORDER[@]}" -gt 0 ] || return 1
   cur=$(current)
   idx=-1
   for k in "${!CFG_ORDER[@]}"; do [ "${CFG_ORDER[$k]}" = "$cur" ] && { idx=$k; break; }; done
   next=${CFG_ORDER[$(((idx + 1) % ${#CFG_ORDER[@]}))]}
   set_bg "$next"
-  write_status
 }
 
-move_item() {
-  n=${#CFG_ORDER[@]}
-  [ "$n" -gt 1 ] || { write_status; return 0; }
-  cur=$(current)
-  idx=-1
-  for k in "${!CFG_ORDER[@]}"; do [ "${CFG_ORDER[$k]}" = "$cur" ] && { idx=$k; break; }; done
-  [ "$idx" -ge 0 ] || idx=0
-  local d=$1 ni=$((idx + $1)) swap
-  [ "$ni" -lt 0 ] && ni=0
-  [ "$ni" -ge "$n" ] && ni=$((n - 1))
-  [ "$ni" -eq "$idx" ] && { write_status; return 0; }
-  swap=${CFG_ORDER[$ni]}; CFG_ORDER[$ni]=${CFG_ORDER[$idx]}; CFG_ORDER[$idx]=$swap
-  arr=$(printf '%s\n' "${CFG_ORDER[@]}" | json_array)
-  jq --arg t "$TNAME" --argjson arr "$arr" '.themes[$t].order = $arr' "$cfg" > "$dir/.wc-cfg.tmp.$$" && mv "$dir/.wc-cfg.tmp.$$" "$cfg"
+step() {
+  advance_bg || return 0
+  save_current "$(current)"
   write_status
+  write_accent
 }
 
 # Move any item to any position, for the order buttons in the app.
@@ -355,6 +482,7 @@ daemon_live() {
 keepalive() {
   sync
   write_status
+  write_accent
   if [ "$CFG_ENABLED" = 1 ]; then
     daemon_live || start_daemon
   else
@@ -390,10 +518,6 @@ case "${1:-status}" in
       ;;
     esac
     ;;
-  move)
-    sync
-    case "${2:-}" in ''|*[!0-9-]*) write_status;; *) move_item "$2";; esac
-    ;;
   reorder)
     sync
     case "${2:-}" in
@@ -402,18 +526,27 @@ case "${1:-status}" in
     esac
     ;;
   next)
-    sync
-    step
+    # Swap the wallpaper on the shortest possible path (one jq, one awk), then detach the
+    # bookkeeping refresh: run() commands from every widget share one serialized shell, so
+    # this must hold it only milliseconds and leave the moment the background line lands.
+    read_light
+    [ "${#CFG_ORDER[@]}" -gt 0 ] || sync
+    advance_bg
+    ( sync; write_status; write_accent ) >/dev/null 2>&1 &
     ;;
   pick)
-    t=${TNAME:-$(theme_name)}
-    if [ -n "$t" ]; then
-      d="$HOME/.config/omarchy/backgrounds/$t"
-      mkdir -p "$d"
-      omalauncher pick "$d" >/dev/null 2>&1 || true
-    fi
-    sync
-    write_status
+    # omalauncher pick waits for the file picker, which would hold the launcher's shared
+    # command shell up to its 30 s limit; do it detached and hand the shell back at once.
+    (
+      t=${TNAME:-$(theme_name)}
+      if [ -n "$t" ]; then
+        d="$HOME/.config/omarchy/backgrounds/$t"
+        mkdir -p "$d"
+        omalauncher pick "$d" >/dev/null 2>&1 || true
+      fi
+      sync
+      write_status
+    ) >/dev/null 2>&1 &
     ;;
   exclude)
     name=${2:-}
@@ -430,6 +563,7 @@ case "${1:-status}" in
     sync
     write_status
     ;;
+  accent) sync; write_accent ;;
   keepalive) keepalive ;;
   loop)
     [ -f "$pid" ] && p=$(cat "$pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && exit 0
@@ -437,11 +571,17 @@ case "${1:-status}" in
     trap '[ "$(cat "$pid" 2>/dev/null)" = "$$" ] && rm -f "$pid"; exit 0' TERM INT EXIT
     while true; do
       sync
-      read_light
       [ "$CFG_ENABLED" = 1 ] || break
       t=${TNAME:-$(theme_name)}
       [ -n "$t" ] || { sleep 30; continue; }
-      step
+      pending=$(cat "$restore_pending" 2>/dev/null || true)
+      if [ "$pending" = "$t" ]; then
+        rm -f "$restore_pending"
+        write_status
+        write_accent
+      else
+        step
+      fi
       # Sleep for the full interval but check enabled/theme every ~30s
       wait_total=$CFG_INTERVAL
       [ "$wait_total" -lt 10 ] && wait_total=10
@@ -462,7 +602,7 @@ case "${1:-status}" in
 esac
 
 EOS
-bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
+printf '2.10\n' > "$version_file"
 """
 
   // The helper resumes from its own saved config. Checking `enabled` here would read an unloaded
@@ -506,7 +646,7 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
           radius: 8 * corners
           background: shownOn ? accent : background
           align: center
-          onTap: { haptic(); if shownOn { uiOn = false; run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh stop') } else { uiOn = true; run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh start') } }
+          onTap: { haptic(); if shownOn { uiOn = false; lastTap = ticks; run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh stop') } else { uiOn = true; lastTap = ticks; run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh start') } }
           Text { text: shownOn ? str.on : str.offButton; color: shownOn ? background : foreground; weight: 1 }
         }
         Box {
@@ -515,12 +655,21 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
           radius: 8 * corners
           background: background
           align: center
-          onTap: { haptic(); run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh next') }
+          onTap: {
+            haptic()
+            // The script moves to the wallpaper after `shown` among the included ones; claim it
+            // right away so the mark moves even while the launcher's watcher still lags.
+            let inc = (wallpapers ?? []).filter(w => w.included).map(w => w.name)
+            let n = len(inc)
+            let at = (shown == "" || position < 1 || position > n) ? 0 : position - 1
+            if n > 0 { liveOpt = inc[at + 1 >= n ? 0 : at + 1]; liveOptTick = ticks }
+            run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh next')
+          }
           Text { text: str.next; color: accent }
         }
       }
       Text {
-        text: total > 0 ? str.position(shown, position, total) : str.noWallpapers
+        text: total > 0 ? str.position(liveName, position, total) : str.noWallpapers
         style: label
         color: foreground
         weight: 1
@@ -532,6 +681,12 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
         gap: 8
         Text { text: theme; style: small; color: muted; weight: 1; maxLines: 1 }
         Text { text: !shownOn ? str.offStatus : str.every(intervalText); style: small; color: shownOn ? green : muted; weight: 1; maxLines: 1 }
+      }
+      Row {
+        gap: 8
+        align: center
+        Box { width: 12; height: 12; radius: 3 * corners; background: accentOut != "" ? accentOut : border }
+        Text { text: accentOut != "" ? str.accentNote(accentOut) : str.accentPending; style: small; color: muted; weight: 1; maxLines: 1 }
       }
     }
 
@@ -592,7 +747,7 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
         fill: width
         align: center
         gap: 8
-        Text { text: str.addedHelp; style: small; color: muted; weight: 1; maxLines: 1 }
+        Text { text: str.addedHelp; style: small; color: muted; weight: 1; maxLines: 2 }
         Text { text: str.addImages; style: small; color: accent; onTap: { haptic(); run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh pick') } }
       }
       Grid {
@@ -601,14 +756,15 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
         gap: 6
         for w, wi in shownItems key w.name {
           let sel = get(pending, w.name, w.included)
+          let isLive = liveName != "" && w.name == liveName
           Column {
             height: showNames ? 131 : 112
             gap: 3
             padding: 3
             radius: 8 * corners
             background: sel ? background : alpha(surface, 0.5)
-            border: 1
-            borderColor: sel ? alpha(accent, 0.5) : muted
+            border: isLive ? 2 : 1
+            borderColor: isLive ? accent : sel ? alpha(accent, 0.5) : muted
             opacity: sel ? 1 : 0.6
             Box {
               fill: width
@@ -618,6 +774,7 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
               onTap: {
                 haptic()
                 pending = set(pending, w.name, !sel)
+                lastTap = ticks
                 if sel { run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh exclude ' + sh(w.name)) }
                 else { run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh include ' + sh(w.name)) }
               }
@@ -632,6 +789,27 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
                   borderColor: alpha(#000000, 0.4)
                   align: topStart
                   offset: [5, 5]
+                }
+              }
+              if isLive {
+                Box {
+                  fill: true
+                  align: bottomStart
+                  onTap: {
+                    haptic()
+                    pending = set(pending, w.name, !sel)
+                    lastTap = ticks
+                    if sel { run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh exclude ' + sh(w.name)) }
+                    else { run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh include ' + sh(w.name)) }
+                  }
+                  Box {
+                    height: 17
+                    radius: 4 * corners
+                    padding: [6, 0]
+                    background: accent
+                    offset: [4, -4]
+                    Text { text: str.onScreen; fontSize: 10; color: background }
+                  }
                 }
               }
             }
@@ -654,6 +832,7 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
                     let names = orderPreview ?? (wallpapers ?? []).map(x => x.name)
                     let j = wi - 1
                     orderPreview = set(set(names, wi, names[j]), j, names[wi])
+                    lastTap = ticks
                     run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh reorder ' + sh(wi) + ' ' + sh(j))
                   }
                 }
@@ -671,6 +850,7 @@ bash "$HOME/.cache/omalauncher/wallpaper-cycle.sh" keepalive
                     let names = orderPreview ?? (wallpapers ?? []).map(x => x.name)
                     let j = wi + 1
                     orderPreview = set(set(names, wi, names[j]), j, names[wi])
+                    lastTap = ticks
                     run('bash $HOME/.cache/omalauncher/wallpaper-cycle.sh reorder ' + sh(wi) + ' ' + sh(j))
                   }
                 }
