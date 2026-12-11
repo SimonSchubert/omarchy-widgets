@@ -1,0 +1,433 @@
+widget "moon phase" {
+  meta {
+    description: "The moon's phase, how much of it is lit, and when it rises and sets, with the next quarters behind a tap."
+    version: "1.0"
+    license: "MIT"
+    category: "time"
+    owl: 18
+  }
+  size: 3x3
+  minSize: 3x3
+
+  // Every 10 minutes: the moon's phase, how much of it is lit, and when it
+  // rises, sets and turns, from its real position and the phone's location.
+  requires { pacman: ["python", "python-astral"] }
+
+  source sys = android.system every 5m
+  // Only for the "allow location" button: the moon's own command reads the
+  // location through omalauncher. Without it, the widget still shows the phase.
+  source here = android.location
+
+  source moon = cmd("""
+    python3 - <<'PY'
+    # Moon data for the moon phase widget: phase, illumination, rise and set
+    # times for the phone's own location, and the next four quarters.
+    # Prints one line of JSON.
+    import json, math, os, subprocess, datetime
+
+    from astral import Observer
+    from astral.julian import julianday, julianday_2000
+    from astral.sidereal import lmst
+    from astral.moon import moon_position, azimuth as astral_azimuth
+    import astral.sun as sunmod
+
+    DAY = 86400.0
+    SYNODIC = 29.530588853
+    RAD = math.pi / 180.0
+    H0 = 0.125            # geocentric altitude of the moon's centre at rise and set
+    UTC = datetime.timezone.utc
+
+
+    def dt_of(t):
+        return datetime.datetime.fromtimestamp(t, UTC)
+
+
+    def jd_of(t):
+        return julianday(dt_of(t))
+
+
+    def moon_ecl(t):
+        '''Geocentric ecliptic longitude of the moon (deg) and its distance (km).'''
+        jd = jd_of(t)
+        p = moon_position(julianday_2000(dt_of(t)))
+        ra, dec = p.right_ascension, p.declination
+        eps = (23.4392911 - 0.0130042 * ((jd - 2451545.0) / 36525)) * RAD
+        lam = math.atan2(math.sin(ra) * math.cos(eps) + math.tan(dec) * math.sin(eps), math.cos(ra))
+        return math.degrees(lam) % 360.0, p.distance * 6378.14
+
+
+    def sun_ecl(t):
+        '''Apparent geocentric ecliptic longitude of the sun (deg).'''
+        jc = (jd_of(t) - 2451545.0) / 36525.0
+        l0 = 280.46646 + 36000.76983 * jc + 0.0003032 * jc * jc
+        m = (357.52911 + 35999.05029 * jc - 0.0001537 * jc * jc) * RAD
+        c = ((1.914602 - 0.004817 * jc - 0.000014 * jc * jc) * math.sin(m)
+             + (0.019993 - 0.000101 * jc) * math.sin(2 * m) + 0.000289 * math.sin(3 * m))
+        om = (125.04 - 1934.136 * jc) * RAD
+        return (l0 + c - 0.00569 - 0.00478 * math.sin(om)) % 360.0
+
+
+    def elong(t):
+        '''The moon's elongation from the sun: 0 new, 90 first quarter, 180 full, 270 last.'''
+        return (moon_ecl(t)[0] - sun_ecl(t)) % 360.0
+
+
+    def crossing(target, t0):
+        '''The first time after t0 that the elongation passes target degrees.'''
+        t = t0 + ((target - elong(t0)) % 360.0) / 360.0 * SYNODIC * DAY
+        lo, hi = t - 1.6 * DAY, t + 1.6 * DAY
+        for _ in range(50):
+            mid = (lo + hi) / 2
+            f = ((elong(mid) - target + 180.0) % 360.0) - 180.0
+            if f < 0:
+                lo = mid
+            else:
+                hi = mid
+        return int(round((lo + hi) / 2))
+
+
+    def illum(t):
+        '''The fraction of the moon's disc lit and the distance in km, from the phase angle.'''
+        jd = jd_of(t)
+        jc = (jd - 2451545.0) / 36525.0
+        p = moon_position(julianday_2000(dt_of(t)))
+        ra, dec, dist = p.right_ascension, p.declination, p.distance * 6378.14
+        sra = sunmod.sun_rt_ascension(jc) * RAD
+        sdec = sunmod.sun_declination(jc) * RAD
+        au = 149597870.7
+        mx, my, mz = (dist * math.cos(dec) * math.cos(ra),
+                      dist * math.cos(dec) * math.sin(ra),
+                      dist * math.sin(dec))
+        sx, sy, sz = (au * math.cos(sdec) * math.cos(sra),
+                      au * math.cos(sdec) * math.sin(sra),
+                      au * math.sin(sdec))
+        rx, ry, rz = sx - mx, sy - my, sz - mz
+        mn = math.sqrt(mx * mx + my * my + mz * mz)
+        rn = math.sqrt(rx * rx + ry * ry + rz * rz)
+        cos_i = -(mx * rx + my * ry + mz * rz) / (mn * rn)
+        return (1.0 + max(-1.0, min(1.0, cos_i))) / 2.0, dist
+
+
+    def phase_name(f):
+        if f < 0.02 or f >= 0.98: return "New Moon"
+        if f < 0.23: return "Waxing Crescent"
+        if f < 0.27: return "First Quarter"
+        if f < 0.48: return "Waxing Gibbous"
+        if f < 0.52: return "Full Moon"
+        if f < 0.73: return "Waning Gibbous"
+        if f < 0.77: return "Last Quarter"
+        return "Waning Crescent"
+
+
+    def compass(az):
+        return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((az % 360) / 45.0 + 0.5) % 8]
+
+
+    def zone():
+        name = os.environ.get("TZ")
+        if name:
+            try:
+                from zoneinfo import ZoneInfo
+                return ZoneInfo(name)
+            except Exception:
+                pass
+        return datetime.datetime.now().astimezone().tzinfo
+
+
+    def observer():
+        try:
+            out = subprocess.run(["omalauncher", "location"], capture_output=True,
+                                 text=True, timeout=10).stdout
+            loc = json.loads(out)
+            return Observer(latitude=float(loc["lat"]), longitude=float(loc["lon"]))
+        except Exception:
+            return None
+
+
+    def epoch(d, zone_):
+        return int(round(d.astimezone(UTC).timestamp()))
+
+
+    def topocentric(obs, t):
+        '''Where the moon is now: altitude, azimuth, horizontal parallax and distance.'''
+        p = moon_position(julianday_2000(dt_of(t)))
+        jd = jd_of(t)
+        lst = lmst(dt_of(t), obs.longitude) * RAD
+        ha = lst - p.right_ascension
+        dec = p.declination
+        lat = obs.latitude * RAD
+        alt = math.asin(math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec) * math.cos(ha))
+        az = astral_azimuth(obs, dt_of(t)) % 360.0
+        hp = math.degrees(math.asin(6378.14 / (p.distance * 6378.14)))
+        alt = math.degrees(alt)
+        return alt - hp * math.cos(alt * RAD), az, hp
+
+
+    def alt_of(obs, t):
+        p = moon_position(julianday_2000(dt_of(t)))
+        lst = lmst(dt_of(t), obs.longitude) * RAD
+        ha = lst - p.right_ascension
+        dec = p.declination
+        lat = obs.latitude * RAD
+        z = (math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec) * math.cos(ha))
+        return math.degrees(math.asin(max(-1.0, min(1.0, z))))
+
+
+    def rise_set(obs, start, hours):
+        '''Rise and set times, geocentric altitude H0, in the hours after start.'''
+        out = []
+        step = 600
+        prev_t = start
+        prev = alt_of(obs, prev_t) - H0
+        t = start + step
+        while t <= start + hours * 3600:
+            cur = alt_of(obs, t) - H0
+            if (prev < 0) != (cur < 0):
+                lo, hi = prev_t, t
+                for _ in range(40):
+                    mid = (lo + hi) / 2
+                    if (alt_of(obs, mid) - H0 < 0) == (prev < 0):
+                        lo = mid
+                    else:
+                        hi = mid
+                out.append((int(round((lo + hi) / 2)), cur > prev))
+            prev, prev_t = cur, t
+            t += step
+        return out
+
+
+    def main():
+        now = int(datetime.datetime.now().timestamp())
+        tzinfo = zone()
+        obs = observer()
+
+        f = elong(now) / 360.0
+        k, dist = illum(now)
+
+        # the most recent new moon, for the moon's age
+        t = crossing(0, now - 40 * DAY)
+        while True:
+            nxt = crossing(0, t + 1)
+            if nxt > now:
+                break
+            t = nxt
+        age = (now - t) / DAY
+
+        d = {
+            "t": now,
+            "phase": round(f, 5),
+            "waxing": f < 0.5,
+            "illum": int(round(k * 100)),
+            "age": round(age, 1),
+            "name": phase_name(f),
+            "dist": int(round(dist)),
+            "base": t,
+            "new": crossing(0, now),
+            "q1": crossing(90, now),
+            "full": crossing(180, now),
+            "q3": crossing(270, now),
+            "series": [int(round(illum(now + i * DAY)[0] * 100)) for i in range(30)],
+            "rise": None, "set": None, "nrise": None, "nset": None,
+            "alt": None, "az": None, "dir": None, "transit": None, "talt": None,
+        }
+
+        if obs is not None:
+            today = datetime.datetime.now(tz=tzinfo).date()
+            midnight = datetime.datetime.combine(today, datetime.time(0, 0), tzinfo=tzinfo)
+            start = epoch(midnight, tzinfo)
+            for when, up in rise_set(obs, start, 24):
+                if up and d["rise"] is None:
+                    d["rise"] = when
+                elif not up and d["set"] is None:
+                    d["set"] = when
+            for when, up in rise_set(obs, now, 72):
+                if up and d["nrise"] is None:
+                    d["nrise"] = when
+                elif not up and d["nset"] is None:
+                    d["nset"] = when
+
+            alt, az, hp = topocentric(obs, now)
+            d["alt"] = int(round(alt))
+            d["az"] = int(round(az))
+            d["dir"] = compass(az)
+
+            # transit: the highest the moon gets today
+            best = None
+            at = start
+            while at <= start + DAY:
+                h = alt_of(obs, at)
+                if best is None or h > best[0]:
+                    best = (h, at)
+                at += 600
+            lo, hi = best[1] - 900, best[1] + 900
+            for _ in range(40):
+                a = (lo * 2 + hi) / 3.0
+                b = (lo + hi * 2) / 3.0
+                if alt_of(obs, a) < alt_of(obs, b):
+                    lo = a
+                else:
+                    hi = b
+            top = (lo + hi) / 2
+            d["transit"] = int(round(top))
+            d["talt"] = int(round(alt_of(obs, top) - hp * math.cos(alt_of(obs, top) * RAD)))
+
+        print(json.dumps(d, separators=(",", ":")))
+
+
+    if __name__ == "__main__":
+        main()
+    PY
+  """) every 10m json timeout 30s
+
+  let name = moon == null ? "…" : moon.name
+  let wax = moon == null ? true : moon.waxing
+  let lit = (moon.illum ?? 0) / 100
+  let fullIn = moon == null ? null : ceil((moon.full - moon.t) / 86400)
+
+  // 12 or 24 hour times: the phone's country's habit until the user picks one.
+  state h24 = null persist
+  let ampmCountry = ["US", "CA", "AU", "NZ", "PH", "IN", "MX", "EG", "SA", "CO", "VE", "BD", "PK", "MY", "DO", "GT", "HN", "SV", "NI", "CR", "PA", "PR"]
+  let is24 = h24 ?? !any(ampmCountry, c => endsWith(sys.locale ?? "", c))
+  let hhmm = is24 ? "HH:mm" : "h:mm a"
+
+  // Granting the location after the fact: the moon's command ran without it.
+  on here.granted { if (value) { refresh() } }
+
+  onTap: screen()
+
+  // The moon as it is now: the lit limb on the side it faces, and the
+  // terminator an ellipse whose width is what the sun lights.
+  component Moon(sz, wax, lit) {
+    Canvas {
+      size: sz
+      let r = sz / 2 - max(1.5, sz * 0.014)
+      let c = sz / 2
+      let t = 1 - 2 * lit
+      let s = wax ? 1 : -1
+      let ys = range(49).map(i => -r + 2 * r * i / 48)
+      circle(c, c, r, fill: surface)
+      path(
+        ys.map(y => [c + s * sqrt(max(r * r - y * y, 0)), c + y]) +
+        reverse(ys).map(y => [c + s * sqrt(max(r * r - y * y, 0)) * t, c + y]),
+        closed: true,
+        fill: foreground
+      )
+      circle(c, c, r, stroke: border, width: max(1, sz * 0.007))
+    }
+  }
+
+  component Fact(label, value, note = "") {
+    Row {
+      gap: 8
+      Text { text: label; fontSize: 12; color: muted; width: 84; maxLines: 1 }
+      Text { text: value; fontSize: 13; weight: 1; maxLines: 1 }
+      Text { text: note; fontSize: 12; color: muted; maxLines: 1 }
+    }
+  }
+
+  component Coming(label, at, t) {
+    Row {
+      gap: 8
+      Text { text: label; fontSize: 13; weight: 1; maxLines: 1 }
+      Text { text: at == null ? "…" : fmtTime(at, "EEE d MMM"); fontSize: 13; color: muted; width: 92; align: end; maxLines: 1 }
+      Text { text: at == null ? "" : "in ${ceil((at - t) / 86400)}d"; fontSize: 12; color: muted; width: 52; align: end; maxLines: 1 }
+    }
+  }
+
+  Column {
+    align: center
+    gap: 2
+    fill: width
+
+    Text { text: "MOON PHASE"; fontSize: 10; letterSpacing: 1.2; color: muted; align: center }
+    Spacer { weight: 1 }
+
+    Moon { sz: 92; wax: wax; lit: lit }
+
+    Spacer { weight: 1 }
+    Text { text: name; fontSize: 17; align: center; maxLines: 1 }
+    Text { text: moon == null ? "…" : "${moon.illum}% · ${moon.age} days old"; fontSize: 11; color: muted; align: center; maxLines: 1 }
+
+    Spacer { weight: 1 }
+    Text { text: moon == null ? "…" : "full ${fmtTime(moon.full, "d MMM")} · in ${fullIn}d"; fontSize: 10; color: muted; align: center; maxLines: 1 }
+  }
+
+  screen {
+    title: "moon"
+
+    Column {
+      scroll: true
+      padding: [20, 14]
+      gap: 11
+
+      Text { text: "MOON"; fontSize: 10; letterSpacing: 1.5; color: muted }
+
+      Box {
+        fill: width
+        align: center
+        Moon { sz: 216; wax: wax; lit: lit }
+      }
+
+      Column {
+        align: center
+        gap: 2
+        Text { text: name; fontSize: 30; align: center; maxLines: 1 }
+        Text { text: moon == null ? "…" : "${moon.illum}% illuminated · ${moon.age} days old"; fontSize: 13; color: muted; align: center; maxLines: 1 }
+      }
+
+      if moon != null && moon.alt == null {
+        Column {
+          gap: 8
+          Text { text: "The rise and set times need the phone's location, which this launcher doesn't have yet."; fontSize: 12; color: muted }
+          if !here.granted {
+            Button { text: "allow location"; onTap: location("request") }
+          }
+        }
+      } else {
+      Column {
+        gap: 9
+        Fact {
+          label: "moonrise"
+          value: moon == null || moon.nrise == null ? "—" : fmtTime(moon.nrise, hhmm)
+          note: moon == null || moon.nrise == null ? "" : "in ${fmtDuration(moon.nrise - moon.t)}"
+        }
+        Fact {
+          label: "moonset"
+          value: moon == null || moon.nset == null ? "—" : fmtTime(moon.nset, hhmm)
+          note: moon == null || moon.nset == null ? "" : "in ${fmtDuration(moon.nset - moon.t)}"
+        }
+        Fact {
+          label: "highest"
+          value: moon == null || moon.transit == null ? "—" : "${fmtTime(moon.transit, hhmm)} · ${moon.talt}°"
+          note: ""
+        }
+        Fact {
+          label: "now"
+          value: moon == null ? "…" : moon.alt == null ? "—" : moon.alt > 0 ? "${moon.alt}° up, ${moon.dir}" : "${abs(moon.alt)}° below the horizon"
+          note: moon == null || moon.dist == null ? "" : "${fmtNum(moon.dist)} km"
+        }
+      }
+      }
+
+      Text { text: "NEXT PHASES"; fontSize: 10; letterSpacing: 1.5; color: muted; padding: [0, 6, 0, 0] }
+      Column {
+        gap: 9
+        Coming { label: "new moon"; at: moon == null ? null : moon.new; t: moon == null ? 0 : moon.t }
+        Coming { label: "first quarter"; at: moon == null ? null : moon.q1; t: moon == null ? 0 : moon.t }
+        Coming { label: "full moon"; at: moon == null ? null : moon.full; t: moon == null ? 0 : moon.t }
+        Coming { label: "last quarter"; at: moon == null ? null : moon.q3; t: moon == null ? 0 : moon.t }
+      }
+
+      Text { text: "SETTINGS"; fontSize: 10; letterSpacing: 1.5; color: muted }
+      Row {
+        gap: 6
+        Text { text: "clock"; fontSize: 12; color: muted; width: 84 }
+        Button { text: "24-hour"; color: is24 ? accent : muted; onTap: h24 = true }
+        Button { text: "12-hour"; color: is24 ? muted : accent; onTap: h24 = false }
+      }
+
+      Text { text: "LIT, THE NEXT 30 DAYS"; fontSize: 10; letterSpacing: 1.5; color: muted }
+      Sparkline { values: moon == null ? [] : moon.series; min: 0; max: 100; area: true; fill: width; height: 56; color: foreground }
+    }
+  }
+}
