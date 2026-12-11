@@ -1,8 +1,10 @@
 app "proxy radar" {
-  // Working proxies: MTProto for Telegram and socks5/http for browsers. The tgproxy helper walks
-  // about twenty sites with proxy lists and probes every proxy for real: for Telegram by talking to
-  // Telegram's servers through the proxy, for browsers with an HTTPS request through it.
-  meta { owl: 21; description: "Working proxies: MTProto for Telegram and socks5/http for browsers, each one probed for real, with locks, a count of its own for every kind and a breakdown per source"; version: "2.1"; license: "MIT"; category: "system" }
+  // Working proxies: MTProto for Telegram and socks5/http for browsers. It walks about twenty sites
+  // with proxy lists and probes every proxy for real: for Telegram by talking to Telegram's servers
+  // through the proxy, for browsers with an HTTPS request through it.
+  // The finder itself is the Python below: the source writes it into the app's cache folder and runs
+  // it from there, so the app is one file with nothing to install but the packages underneath.
+  meta { owl: 21; description: "Working proxies: MTProto for Telegram and socks5/http for browsers, each one probed for real, with locks, a count of its own for every kind and a breakdown per source; no helper to install"; version: "3.0"; license: "MIT"; category: "system" }
 
   title: view == "src" ? str.sourcesTitle : str.appTitle
   back: view == "src"
@@ -152,9 +154,1127 @@ app "proxy radar" {
   state tgN = 10 persist
   state webN = 5 persist
 
-  requires { pacman: ["python", "python-cryptography", "curl"] }
+  requires { pacman: ["python", "python-cryptography", "curl", "coreutils"] }
 
-  source data = cmd("tgproxy show") every 10m json timeout 120s status
+  // The source writes the finder out and then asks it for the list; the taps below use it too.
+  source data = cmd("""d="$HOME/.cache/proxy-radar"; mkdir -p "$d"
+cat > "$d/tgproxy.py" <<'PYRADAR'
+#!/usr/bin/python3
+'''tgproxy - finds WORKING proxies (MTProto for Telegram and for the browser) for the proxy radar app.
+
+    tgproxy show            # the current list, no network
+    tgproxy search [N] [M]  # walk the sites, probe every candidate, keep up to N MTProto ones
+                            # for Telegram and M for browsers; 10 and 5 by default
+    tgproxy check           # probe again everything in the list
+    tgproxy lock <key>      # keep this proxy through the next search
+    tgproxy src on|off|rm|add <name|url>   # the sites it walks
+    tgproxy test h p [secret|http|socks5]  # look at one probe
+
+State: ~/.cache/tgproxy/state.json, locks: ~/.config/tgproxy/locked.json.
+'''
+import base64
+import concurrent.futures as cf
+import hashlib
+import hmac
+import json
+import os
+import random
+import re
+import selectors
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import unquote, urlparse
+
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(HOME, ".cache", "tgproxy")
+CONF = os.path.join(HOME, ".config", "tgproxy")
+STATE = os.path.join(CACHE, "state.json")
+LOCKED = os.path.join(CONF, "locked.json")
+DEAD = os.path.join(CACHE, "dead.json")
+GEO = os.path.join(CACHE, "geo.json")
+YIELD = os.path.join(CACHE, "yield.json")
+SOURCES_CFG = os.path.join(CONF, "sources.json")
+WEB_KINDS = ("socks5", "socks4", "http")     # что годится для браузера
+# эти сайты сами проверяют прокси и отдают uptime/страну — им больше времени в поиске
+CURATED = {"proxyscrape-http", "proxyscrape-https", "proxyscrape-socks",
+           "spys-http", "spys-socks", "geonode", "monosans-socks"}
+DEAD_TTL = 6 * 3600           # столько помним «не ответил» про MTProto
+WEB_DEAD_TTL = 45 * 60        # браузерные оживают быстрее — помним их короче, иначе
+                              # за несколько поисков хорошие списки вычерпываются на часы
+
+UA = ("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/124.0 Safari/537.36")
+
+# Сайты со свежими прокси. fmt — как читать ответ, kind — что за прокси.
+SOURCES = [
+    # Telegram MTProto
+    {"name": "tgproxypink", "url": "https://raw.githubusercontent.com/tgproxypink/telegram-proxy-list/main/mtproto.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "tgmtproxy", "url": "https://raw.githubusercontent.com/tgmtproxy/telegram-mtproto-proxy-list/main/proxies.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "aviamasters", "url": "https://raw.githubusercontent.com/aviamastersgh/mtproto-free-russia/main/verified_proxies.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "orange", "url": "https://raw.githubusercontent.com/MisterOrangeGreen/proxy-list/main/all_proxies.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "solispirit", "url": "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/verified.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "aliilapro", "url": "https://raw.githubusercontent.com/ALIILAPRO/MTProtoProxy/main/mtproto.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "leshchenko", "url": "https://raw.githubusercontent.com/leshchenko1979/tgproxy/main/docs/proxies.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "johnbernard", "url": "https://raw.githubusercontent.com/thejohnbernard/mtproto-eu-us/main/output/latest.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "iliya", "url": "https://raw.githubusercontent.com/Iliya3ProX/good_proxies/main/proxies.txt", "fmt": "mtg", "kind": "mtg"},
+    {"name": "suryadev", "url": "https://raw.githubusercontent.com/suryadev-sm/free-mtproto-proxy-list/main/proxies.txt", "fmt": "mtg", "kind": "mtg"},
+    # для браузера: HTTP(S) и SOCKS
+    {"name": "proxyscrape-socks", "url": "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=json&limit=1000", "fmt": "proxyscrape", "kind": "socks5"},
+    {"name": "geonode", "url": "https://proxylist.geonode.com/api/proxy-list?limit=200&page=1&sort_by=lastChecked&sort_type=desc&protocols=http,https,socks4,socks5", "fmt": "geonode", "kind": "mixed"},
+    {"name": "speedx-socks", "url": "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt", "fmt": "ipport", "kind": "socks5"},
+    {"name": "monosans-socks", "url": "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt", "fmt": "ipport", "kind": "socks5"},
+    {"name": "spys-socks", "url": "https://spys.me/socks.txt", "fmt": "spys", "kind": "socks5"},
+    {"name": "hookzof-socks", "url": "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt", "fmt": "ipport", "kind": "socks5"},
+    {"name": "proxylist-download", "url": "https://proxy-list.download/api/v1/get?type=socks5", "fmt": "ipport", "kind": "socks5"},
+    # для браузера: HTTP/HTTPS-прокси — годятся те, что пропускают CONNECT (иначе HTTPS через них не идёт)
+    {"name": "proxyscrape-http", "url": "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=json&limit=1000", "fmt": "proxyscrape", "kind": "http"},
+    {"name": "proxyscrape-https", "url": "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=https&proxy_format=ipport&format=json&limit=1000", "fmt": "proxyscrape", "kind": "http"},
+    {"name": "spys-http", "url": "https://spys.me/proxy.txt", "fmt": "spys", "kind": "http"},
+    {"name": "speedx-http", "url": "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt", "fmt": "ipport", "kind": "http"},
+    {"name": "mmpx12-http", "url": "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt", "fmt": "ipport", "kind": "http"},
+]
+
+WANT = {"mtg": 10, "socks5": 5}   # сколько рабочих каждого вида по умолчанию (search <tg> <web>)
+BUDGET_S = 24.0                              # на весь поиск (run() обрывает на 30 с)
+CHECK_BUDGET_S = 18.0
+
+IPPORT_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})")
+MTG_RE = re.compile(r"(?:tg|https?://t\.me)(?::|/){1,3}/?proxy\?([^\"'<>\s]+)")
+
+
+# --------------------------------------------------- свои и выключенные сайты
+def load_cfg():
+    cfg = load_json(SOURCES_CFG, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg.setdefault("off", [])
+    cfg.setdefault("custom", [])
+    return cfg
+
+
+def save_cfg(cfg):
+    ensure_dirs()
+    save_json(SOURCES_CFG, cfg)
+
+
+def load_sources():
+    '''Встроенные сайты минус выключенные, потом свои — в порядке добавления.'''
+    cfg = load_cfg()
+    off = set(cfg["off"])
+    out = [dict(s) for s in SOURCES if s["name"] not in off]
+    for c in cfg["custom"]:
+        if c.get("url"):
+            out.append({"name": c.get("name") or "custom", "url": c["url"],
+                        "fmt": c.get("fmt", "auto"), "kind": c.get("kind", "auto"),
+                        "custom": True})
+    return out
+
+
+def src_name(url):
+    '''Короткое имя из ссылки: репозиторий/файл или хост.'''
+    try:
+        p = urlparse(url)
+    except Exception:
+        return "custom"
+    segs = [s for s in (p.path or "").split("/") if s]
+    name = ""
+    if segs:
+        stem = re.sub(r"\.(txt|json|dat|csv|gz)$", "", segs[-1])
+        head = segs[0] if len(segs) > 1 and 2 <= len(segs[0]) <= 14 else ""
+        name = "%s/%s" % (head, stem[:12]) if head else stem[:20]
+    if len(name) < 4:
+        name = (p.netloc or "").split(":")[0].replace("www.", "").split(".")[0]
+    name = re.sub(r"[^a-zA-Z0-9._/-]+", "", name)
+    return (name or "свой")[:26]
+
+
+def src_add(url, name=""):
+    ensure_dirs()
+    url = (url or "").strip()
+    if not re.match(r"^https?://\S+$", url):
+        return {"ok": False, "err": "an http(s):// link is needed"}
+    cfg = load_cfg()
+    same = next((s["name"] for s in SOURCES if s["url"] == url), None) or \
+        next((c.get("name") for c in cfg["custom"] if c.get("url") == url), None)
+    if same:
+        return {"ok": False, "err": "that site is already there: %s" % same}
+    existing = {s["name"] for s in SOURCES} | {c.get("name") for c in cfg["custom"]}
+    name = (name or "").strip() or src_name(url)
+    base, i = name, 2
+    while name in existing:
+        name, i = "%s-%d" % (base, i), i + 1
+    src = {"name": name, "url": url, "fmt": "auto", "kind": "auto"}
+    _, text, err = fetch(src)
+    items = parse(src, text) if text else []
+    cfg["custom"].append(src)
+    save_cfg(cfg)
+    out = {"ok": True, "name": name, "n": len(items)}
+    if err:
+        out["warn"] = "сайт не ответил: %s" % err[:60]
+    elif not items:
+        out["warn"] = "в списке сейчас нет прокси"
+    return out
+
+
+def src_set(action, name):
+    cfg = load_cfg()
+    builtin = {s["name"]: s for s in SOURCES}
+    if action == "off":
+        if name not in builtin:
+            return {"ok": False, "err": "your own source is deleted, not switched off"}
+        if name not in cfg["off"]:
+            cfg["off"].append(name)
+    elif action == "on":
+        cfg["off"] = [x for x in cfg["off"] if x != name]
+        if name not in builtin and not any(c.get("name") == name for c in cfg["custom"]):
+            return {"ok": False, "err": "no such source"}
+    elif action in ("rm", "del"):
+        before = len(cfg["custom"])
+        cfg["custom"] = [c for c in cfg["custom"] if c.get("name") != name]
+        if len(cfg["custom"]) == before:
+            return {"ok": False, "err": "only your own source can be deleted; a built-in one is switched off"}
+    else:
+        return {"ok": False, "err": "off, on or rm"}
+    save_cfg(cfg)
+    return {"ok": True, "name": name, "n": len(load_sources())}
+
+
+
+# ------------------------------------------------------------------ служебное
+def ensure_dirs():
+    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(CONF, exist_ok=True)
+    try:
+        os.chmod(CONF, 0o700)
+    except OSError:
+        pass
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def load_dead():
+    d = load_json(DEAD, {})
+    now = time.time()
+    out = {}
+    for k, v in d.items():
+        ttl = DEAD_TTL if k.split(":")[2:3] == ["mtg"] else WEB_DEAD_TTL
+        if now - v < ttl:
+            out[k] = v
+    return out
+
+
+def save_dead(dead):
+    items = sorted(dead.items(), key=lambda kv: -kv[1])[:20000]
+    save_json(DEAD, dict(items))
+
+
+def key_of(host, port, kind, secret=""):
+    return "%s:%s:%s:%s" % (host, int(port), kind, (secret or "")[:12])
+
+
+def tg_link(host, port, secret):
+    return "tg://proxy?server=%s&port=%d&secret=%s" % (host, int(port), secret)
+
+
+# ------------------------------------------------------------- поиск: сайты
+def fetch(src):
+    try:
+        p = subprocess.run(["curl", "-sL", "-m", "12", "-A", UA, src["url"]],
+                           capture_output=True, text=True, timeout=20)
+        return src, (p.stdout or ""), ""
+    except Exception as e:
+        return src, "", str(e)
+
+
+def _mtg_items(text, src):
+    out = []
+    for q in MTG_RE.findall(text):
+        d = {}
+        for part in unquote(q).replace("&amp;", "&").split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                d.setdefault(k, v)
+        srv = (d.get("server") or "").strip()
+        prt = (d.get("port") or "").strip()
+        sec = (d.get("secret") or "").strip()
+        if srv and prt.isdigit() and len(sec) >= 16:
+            out.append({"host": srv, "port": int(prt), "kind": "mtg", "secret": sec,
+                        "cc": "", "src": src["name"]})
+    return out
+
+
+def _ipport_items(text, src, kind="socks5"):
+    out = []
+    for line in text.splitlines():
+        m = IPPORT_RE.search(line)
+        if m:
+            out.append({"host": m.group(1), "port": int(m.group(2)), "kind": kind,
+                        "secret": "", "cc": "", "src": src["name"]})
+    return out
+
+
+def parse(src, text):
+    out = []
+    fmt, kind = src["fmt"], src["kind"]
+    if fmt == "auto":
+        # свой источник: ссылки tg://proxy или строки ip:port — что найдётся, то и берём
+        got = _mtg_items(text, src)
+        if got:
+            return got
+        path = urlparse(src.get("url") or "").path.lower()   # http.txt / socks4.txt подскажут вид
+        k = "socks4" if "socks4" in path else ("http" if "http" in path and "socks5" not in path else "socks5")
+        return _ipport_items(text, src, k)
+    if fmt == "mtg":
+        out.extend(_mtg_items(text, src))
+    elif fmt == "ipport":
+        out.extend(_ipport_items(text, src, kind))
+    elif fmt == "spys":
+        for line in text.splitlines():
+            m = re.match(r"\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\s+([A-Z]{2})", line)
+            if m:
+                out.append({"host": m.group(1), "port": int(m.group(2)), "kind": kind,
+                            "secret": "", "cc": m.group(3), "src": src["name"]})
+    elif fmt == "proxyscrape":
+        try:
+            for r in (json.loads(text).get("proxies") or []):
+                if not r.get("alive", True):
+                    continue
+                if (r.get("uptime") or 0) < 30:          # живёт меньше трети времени — не берём
+                    continue
+                if (r.get("average_timeout") or 99999) > 8000:
+                    continue
+                ip, _, port = (r.get("proxy") or "").partition(":")
+                if ip and port.isdigit():
+                    p = r.get("protocol") or ""
+                    k = "socks5" if "socks5" in p else ("socks4" if "socks4" in p else "http")
+                    out.append({"host": ip, "port": int(port), "kind": k, "secret": "",
+                                "cc": (r.get("ip_data") or {}).get("countryCode", ""),
+                                "src": src["name"]})
+        except Exception:
+            pass
+    elif fmt == "geonode":
+        try:
+            for r in (json.loads(text).get("data") or []):
+                if (r.get("upTime") or 0) < 50:
+                    continue
+                prot = r.get("protocols") or []
+                k = "socks5" if "socks5" in prot else ("socks4" if "socks4" in prot else "http")
+                port = str(r.get("port") or "")
+                if r.get("ip") and port.isdigit():
+                    out.append({"host": r["ip"], "port": int(port), "kind": k, "secret": "",
+                                "cc": r.get("country", ""), "src": src["name"]})
+        except Exception:
+            pass
+    return out
+
+
+def fetch_all():
+    cands, sources = [], []
+    live = load_sources()
+    if not live:
+        return [], []
+    with cf.ThreadPoolExecutor(max_workers=len(live)) as ex:
+        futs = [ex.submit(fetch, s) for s in live]
+        for f in cf.as_completed(futs):
+            src, text, err = f.result()
+            items = parse(src, text) if text else []
+            sources.append({"name": src["name"], "kind": src["kind"], "n": len(items), "err": err})
+            cands.extend(items)
+    order = [s["name"] for s in live]
+    sources.sort(key=lambda s: order.index(s["name"]))
+    seen, uniq = set(), []
+    for it in cands:
+        k = key_of(it["host"], it["port"], it["kind"], it["secret"])
+        if k in seen:
+            continue
+        seen.add(k)
+        it["key"] = k
+        uniq.append(it)
+    return uniq, sources
+
+
+# ------------------------------------------------ проверка: MTProto (Telegram)
+def _aes():
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return Cipher, algorithms, modes
+    except Exception:
+        return None
+
+
+def ctr_stream(key, iv, data):
+    aes = _aes()
+    if aes is None:
+        return None
+    Cipher, algorithms, modes = aes
+    c = Cipher(algorithms.AES(key), modes.CTR(iv)).encryptor()
+    return c.update(data) + c.finalize()
+
+
+def parse_secret(secret):
+    s = (secret or "").strip()
+    if not s:
+        return None, None, None
+    b = None
+    if len(s) >= 32 and len(s) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", s):
+        b = bytes.fromhex(s)
+    else:
+        t = s.replace("-", "+").replace("_", "/")
+        t += "=" * (-len(t) % 4)
+        try:
+            b = base64.b64decode(t)
+        except Exception:
+            return None, None, None
+    if not b or len(b) < 16:
+        return None, None, None
+    if len(b) == 16:
+        return "hex", b, None
+    prefix, key = b[0], b[1:17]
+    domain = None
+    if prefix == 0xee and len(b) > 17:
+        rest = b[17:]
+        if len(rest) >= 4 and all(32 <= c < 127 for c in rest):
+            domain = rest.decode("ascii", "ignore")
+    if prefix == 0xee:
+        return "ee", key, domain
+    if prefix == 0xdd:
+        return "dd", key, None
+    return "hex", b[:16], None
+
+
+def _handshake(secret_key, nonce):
+    rnd = bytearray(os.urandom(64))
+    rnd[56:60] = struct.pack("<I", 0xDDDDDDDD)          # padded intermediate
+    rnd[60:62] = struct.pack("<h", 2)                    # dc 2
+    enc_key = hashlib.sha256(bytes(rnd[8:40]) + secret_key).digest()
+    enc_iv = bytes(rnd[40:56])
+    rev = bytes(rnd[8:56])[::-1]
+    dec_key = hashlib.sha256(rev[0:32] + secret_key).digest()
+    dec_iv = rev[32:48]
+    body = struct.pack("<I", 0xBE7E8EF1) + nonce         # req_pq_multi
+    msg = b"\0" * 8 + struct.pack("<Q", int(time.time() * 2 ** 32) & ~3) \
+        + struct.pack("<I", len(body)) + body
+    pad = os.urandom(2)
+    frame = struct.pack("<I", len(msg) + len(pad)) + msg + pad
+    stream = ctr_stream(enc_key, enc_iv, bytes(rnd) + frame)
+    if stream is None:
+        return None
+    return bytes(rnd[:56]) + stream[56:], dec_key, dec_iv
+
+
+def ping_secure(host, port, secret_key, timeout=3.5):
+    nonce = os.urandom(16)
+    built = _handshake(secret_key, nonce)
+    if built is None:
+        return None, 0, "нет python-cryptography"
+    packet, dec_key, dec_iv = built
+    t0 = time.time()
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+    except OSError as e:
+        return "dead", int((time.time() - t0) * 1000), str(e)
+    try:
+        s.settimeout(timeout)
+        s.sendall(packet)
+        Cipher, algorithms, modes = _aes()
+        dec = Cipher(algorithms.AES(dec_key), modes.CTR(dec_iv)).decryptor()
+        buf = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline and len(buf) < 4:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += dec.update(chunk)
+        ms = int((time.time() - t0) * 1000)
+        if nonce in buf:
+            return "ok", ms, ""
+        return ("open" if buf else "silent"), ms, ""
+    except OSError:
+        return "open", int((time.time() - t0) * 1000), ""
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _capture_hello(domain):
+    try:
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        obj = ctx.wrap_bio(incoming, outgoing, server_hostname=domain)
+        try:
+            obj.do_handshake()
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            pass
+        return outgoing.read()
+    except Exception:
+        return b""
+
+
+def _client_hello(secret_key, domain):
+    hello = _capture_hello(domain)
+    if len(hello) < 512:
+        return b""
+    digest = hmac.new(secret_key, hello[:11] + b"\0" * 32 + hello[43:], hashlib.sha256).digest()
+    ts = struct.pack("<I", int(time.time()))
+    digest = digest[:28] + bytes(digest[28 + i] ^ ts[i] for i in range(4))
+    return hello[:11] + digest + hello[43:]
+
+
+def ping_tls(host, port, secret_key, domain, timeout=5.0):
+    nonce = os.urandom(16)
+    built = _handshake(secret_key, nonce)
+    if built is None:
+        return None, 0, "нет python-cryptography"
+    packet, dec_key, dec_iv = built
+    hello = _client_hello(secret_key, domain)
+    if not hello:
+        return "open", 0, "не собрал ClientHello"
+    t0 = time.time()
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+    except OSError as e:
+        return "dead", int((time.time() - t0) * 1000), str(e)
+    try:
+        s.settimeout(timeout)
+        s.sendall(hello)
+        head = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline and len(head) < 5:
+            chunk = s.recv(4096)
+            if not chunk:
+                return "open", int((time.time() - t0) * 1000), "закрыл после hello"
+            head += chunk
+        if not head.startswith(b"\x16"):
+            return "open", int((time.time() - t0) * 1000), "не TLS-ответ"
+        try:
+            while True:                       # дочитываем ServerHello и фейковый HTTP
+                s.settimeout(0.2)
+                if not s.recv(8192):
+                    break
+        except OSError:
+            pass
+        s.settimeout(timeout)
+        s.sendall(b"\x17\x03\x03" + struct.pack(">H", len(packet)) + packet)
+        Cipher, algorithms, modes = _aes()
+        dec = Cipher(algorithms.AES(dec_key), modes.CTR(dec_iv)).decryptor()
+        buf = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline and len(buf) < 4:
+            data = s.recv(8192)
+            if not data:
+                break
+            i = 0
+            while i + 5 <= len(data):
+                ln = struct.unpack(">H", data[i + 3:i + 5])[0]
+                if data[i] == 0x17 and i + 5 + ln <= len(data):
+                    buf += dec.update(data[i + 5:i + 5 + ln])
+                i += 5 + ln
+        ms = int((time.time() - t0) * 1000)
+        if nonce in buf:
+            return "ok", ms, ""
+        return ("silent" if not buf else "open"), ms, ""
+    except OSError as e:
+        return "open", int((time.time() - t0) * 1000), str(e)
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def ping_mtg(host, port, secret, timeout=4.5):
+    kind, key, domain = parse_secret(secret)
+    if key is None:
+        return {"st": "dead", "ms": 0, "note": "плохой секрет", "ip": ""}
+    if kind == "ee" and domain:
+        st, ms, note = ping_tls(host, port, key, domain, timeout)
+        if st == "ok":
+            return {"st": st, "ms": ms, "note": note, "ip": ""}
+        st2, ms2, note2 = ping_secure(host, port, key, min(timeout, 3.0))
+        if st2 == "ok":
+            return {"st": "ok", "ms": ms2, "note": note2, "ip": ""}
+        return {"st": st, "ms": ms, "note": note, "ip": ""}
+    st, ms, note = ping_secure(host, port, key, min(timeout, 3.5))
+    return {"st": st, "ms": ms, "note": note, "ip": ""}
+
+
+# ------------------------------------------- проверка: HTTP / SOCKS (браузер)
+BROWSER_TARGET = "https://api.ipify.org?format=json"
+
+
+def check_browser(host, port, kind, timeout=5):
+    t0 = time.time()
+    if kind == "socks4":
+        proxy = ["--socks4", "%s:%d" % (host, port)]
+    elif kind == "socks5":
+        proxy = ["--socks5-hostname", "%s:%d" % (host, port)]
+    else:
+        proxy = ["-x", "http://%s:%d" % (host, port)]
+    args = ["curl", "-sS", "-m", str(timeout), "-w", "\n%{http_code}"] + proxy + [BROWSER_TARGET]
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 3)
+    except subprocess.TimeoutExpired:
+        return {"st": "open", "ms": int((time.time() - t0) * 1000), "note": "таймаут", "ip": ""}
+    out = (p.stdout or "").strip()
+    code = out.rsplit("\n", 1)[-1] if "\n" in out else ""
+    body = out.rsplit("\n", 1)[0] if "\n" in out else out
+    ip = ""
+    try:
+        ip = json.loads(body).get("ip", "")
+    except Exception:
+        pass
+    ms = int((time.time() - t0) * 1000)
+    if code.startswith("2") and ip:
+        return {"st": "ok", "ms": ms, "note": "", "ip": ip}
+    note = "нет CONNECT" if "CONNECT" in (p.stderr or "") else ""
+    return {"st": "open" if code else "dead", "ms": ms, "note": note, "ip": ""}
+
+
+def check_one(item):
+    if item["kind"] == "mtg":
+        r = ping_mtg(item["host"], item["port"], item["secret"])
+        if r["st"] == "ok":              # у MTProto exit-IP не отдаёт никто: берём адрес прокси
+            ip, cc = geo_of(item["host"])
+            if ip:
+                r["ip"] = ip
+            if cc and not item.get("cc"):
+                r["cc"] = cc
+    else:
+        r = check_browser(item["host"], item["port"], item["kind"])
+        if r["st"] == "ok" and not item.get("cc") and r.get("ip"):
+            _, cc = geo_of(r["ip"])
+            if cc:
+                r["cc"] = cc
+    r["at"] = int(time.time())
+    return r
+
+
+_GEOLOCK = threading.Lock()
+_GEOCACHE = None
+
+
+def _geo_load():
+    global _GEOCACHE
+    if _GEOCACHE is None:
+        _GEOCACHE = load_json(GEO, {})
+    return _GEOCACHE
+
+
+def save_geo():
+    '''Кэш адресов и стран: у одного и того же прокси он не меняется неделями.'''
+    with _GEOLOCK:
+        save_json(GEO, _geo_load())
+
+
+def geo_of(host, ip=""):
+    '''Адрес хоста и его страна (ipinfo.io/country), с кэшем на неделю.'''
+    g = _geo_load()
+    rec = g.get(host)
+    if rec and time.time() - rec.get("t", 0) < 7 * 86400:
+        return rec.get("ip", ""), rec.get("cc", "")
+    if not ip:
+        ip = host if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host) else ""
+    if not ip:
+        try:
+            ip = socket.gethostbyname(host)
+        except OSError:
+            ip = ""
+    cc = ""
+    if ip:
+        try:
+            p = subprocess.run(["curl", "-s", "-m", "4", "https://ipinfo.io/%s/country" % ip],
+                               capture_output=True, text=True, timeout=7)
+            cc = (p.stdout or "").strip().upper()
+            if len(cc) != 2 or not cc.isalpha():
+                cc = ""
+        except Exception:
+            cc = ""
+    rec = {"ip": ip, "cc": cc, "t": int(time.time())}
+    with _GEOLOCK:
+        g[host] = rec
+    return ip, cc
+
+
+def probe_many(items, timeout=2.5, target=("1.1.1.1", 443)):
+    '''Дешёвое рукопожатие с прокси (SOCKS5/SOCKS4/CONNECT) одним epoll-циклом.
+
+    Бесплатные списки на 90-95% мёртвые, и запускать curl на каждого — минуты.
+    Здесь за пару секунд отвечает «жив/нет» на сотни прокси; настоящий HTTPS через
+    прокси проверяет только выживших. Возвращает набор key живых.
+    '''
+    sel = selectors.DefaultSelector()
+    state = {}
+    t_end = time.time() + timeout
+    for it in items:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setblocking(False)
+        try:
+            s.connect_ex((it["host"], int(it["port"])))
+        except OSError:
+            s.close()
+            continue
+        state[s] = {"it": it, "phase": "connect", "buf": b""}
+        sel.register(s, selectors.EVENT_WRITE, state[s])
+    alive = set()
+    while state and time.time() < t_end:
+        for key, _ in sel.select(max(0.02, t_end - time.time())):
+            s, st = key.fileobj, key.data
+            if st["phase"] == "connect":
+                if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    sel.unregister(s); s.close(); state.pop(s, None); continue
+                k = st["it"]["kind"]
+                if k == "socks5":
+                    req = b"\x05\x01\x00"
+                elif k == "socks4":
+                    req = (b"\x04\x01" + struct.pack(">H", target[1])
+                           + socket.inet_aton(target[0]) + b"\x00")
+                else:
+                    req = ("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n"
+                           "User-Agent: curl/8\r\n\r\n" % (target[0], target[1],
+                                                           target[0], target[1])).encode()
+                try:
+                    s.send(req)
+                except OSError:
+                    sel.unregister(s); s.close(); state.pop(s, None); continue
+                st["phase"] = "read"
+                sel.modify(s, selectors.EVENT_READ, st)
+            else:
+                try:
+                    chunk = s.recv(4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    sel.unregister(s); s.close(); state.pop(s, None); continue
+                st["buf"] += chunk
+                b, k = st["buf"], st["it"]["kind"]
+                good = None
+                if k == "socks5":
+                    if len(b) >= 2:
+                        good = b[0] == 5 and b[1] == 0     # без авторизации
+                elif k == "socks4":
+                    if len(b) >= 2:
+                        good = b[0] == 0 and b[1] == 0x5A
+                elif b"\r\n" in b:
+                    line = b.split(b"\r\n", 1)[0]
+                    good = b"HTTP/1." in line and b" 200" in line
+                if good is True:
+                    alive.add(st["it"]["key"])
+                    sel.unregister(s); s.close(); state.pop(s, None)
+                elif good is False or len(b) > 8192:
+                    sel.unregister(s); s.close(); state.pop(s, None)
+    for s in list(state):
+        try:
+            sel.unregister(s); s.close()
+        except Exception:
+            pass
+    sel.close()
+    return alive
+
+
+def probe_chunked(items, chunk=220, timeout=2.2):
+    '''То же порциями: 600 сокетов в одном цикле не успевают за таймаут и зонд
+    возвращает почти ноль живых — 220 за круг даёт в разы больше попаданий.'''
+    alive = set()
+    for i in range(0, len(items), chunk):
+        alive |= probe_many(items[i:i + chunk], timeout=timeout)
+    return alive
+
+
+def rr_by_source(items):
+    '''По кругу из каждого сайта: иначе один список на тысячи строк съедает весь поиск.'''
+    groups = {}
+    for it in items:
+        groups.setdefault(it["src"], []).append(it)
+    out, keys = [], list(groups)
+    while keys:
+        for k in list(keys):
+            g = groups[k]
+            if not g:
+                keys.remove(k)
+                continue
+            out.append(g.pop(0))
+    return out
+
+
+# ------------------------------------------------------------------- поиск
+def do_search(n_tg=10, n_web=5):
+    ensure_dirs()
+    t0 = time.time()
+    n_tg = max(0, min(30, int(n_tg)))
+    n_web = max(0, min(30, int(n_web)))
+    if not n_tg and not n_web:
+        out = render(load_json(STATE, {}))
+        out["err"] = "both counts are 0 — nothing to find"
+        return out
+    locked = load_json(LOCKED, {})
+    cands, sources = fetch_all()
+    dead = load_dead()
+    pool = [c for c in cands if c["key"] not in locked and c["key"] not in dead]
+    fresh_src = {"proxyscrape-http", "proxyscrape-socks", "geonode", "spys-http", "spys-socks"}
+    random.shuffle(pool)
+    pool.sort(key=lambda c: 0 if c["src"] in fresh_src else 1)   # свежие списки первыми
+    # по кругу из каждого сайта: иначе 6351 строка hookzof съедает весь поиск
+    mtg_q = rr_by_source([c for c in pool if c["kind"] == "mtg"])
+    # браузерные — по измеренной отдаче сайта: где на проверку приходится больше рабочих,
+    # туда и уходит время; сайт, давший ноль за сотни проверок, получает десятую часть
+    yld = load_json(YIELD, {})
+
+    def srank(name):
+        st = yld.get(name) or {}
+        rate = ((st.get("ok") or 0) + 0.5) / ((st.get("tried") or 0) + 100)   # сглаженно
+        if rate >= 0.004:
+            return 0
+        if (st.get("tried") or 0) >= 200 and rate < 0.0015:
+            return 2
+        return 1
+
+    wq = {0: [], 1: [], 2: []}
+    for c in pool:
+        if c["kind"] in WEB_KINDS:
+            wq[srank(c["src"])].append(c)
+    # в каждом ранге — по кругу из всех сайтов: список на 6000 строк не должен занимать весь поиск
+    wq = {r: rr_by_source(v) for r, v in wq.items()}
+    w_weight = {0: 6, 1: 3, 2: 1}      # рабочему сайту больше времени, пустому — только десятая часть
+    ROUND = 440
+
+    found = {"mtg": [], "web": []}
+    tested = 0
+    deadline = t0 + BUDGET_S
+    # 0 в числе значит «этот вид не искать»: старые прокси этого вида остаются как были
+    prev = load_json(STATE, {}).get("fresh", [])
+    if not n_tg:
+        found["mtg"] = [it for it in prev
+                        if it.get("kind") == "mtg" and it.get("key") not in locked]
+    if not n_web:
+        found["web"] = [it for it in prev
+                        if it.get("kind") != "mtg" and it.get("key") not in locked]
+
+    def snapshot():
+        '''Сохранить найденное сейчас: run() обрывает команду на 30 с, и без этого
+        поиск, не успевший дойти до конца, не давал вообще ничего.'''
+        fresh = list(found["mtg"]) + list(found["web"])
+        fresh.sort(key=lambda x: (x["kind"] != "mtg", x["ms"] or 9999))
+        pending = (wq[0] + wq[1] + wq[2])[:1500]
+        for it in pending:
+            it.pop("ms", None); it.pop("st", None); it.pop("ip", None)
+        state = {
+            "at": int(time.time()),
+            "fresh": fresh,
+            "sources": sources,
+            "pool": len(pool),
+            "locked": list(locked.keys()),
+            "tested": tested,
+            "pending": pending,
+            "took": round(time.time() - t0, 1),
+            "checked": int(time.time()),
+        }
+        save_json(STATE, state)
+        save_dead(dead)
+        save_geo()
+        save_json(YIELD, yld)
+        return state
+
+    # --- Telegram запускаем первым и не ждём: проверка идёт по сети, а
+    #     браузерные в это время дешёво зондируются — так оба вида успевают
+    tg_futs, tg_ex = {}, None
+    if n_tg and mtg_q:
+        batch, mtg_q = mtg_q[:n_tg * 3], mtg_q[n_tg * 3:]
+        tg_ex = cf.ThreadPoolExecutor(max_workers=min(32, len(batch)))
+        tg_futs = {tg_ex.submit(check_one, c): c for c in batch}
+
+    def harvest_tg(wait=0.0):
+        '''Забрать готовые MTProto-проверки (не блокируясь), чтобы сохранять по ходу.'''
+        nonlocal tested
+        if not tg_futs:
+            return
+        if wait > 0:
+            cf.wait(list(tg_futs), timeout=wait)
+        for f in [f for f in tg_futs if f.done()]:
+            c = tg_futs.pop(f)
+            tested += 1
+            try:
+                r = f.result()
+            except Exception as e:
+                r = {"st": "dead", "ms": 0, "note": str(e), "ip": "", "at": int(time.time())}
+            if r["st"] == "ok" and len(found["mtg"]) < n_tg:
+                c.update(r)
+                found["mtg"].append(c)
+            elif r["st"] != "ok":
+                dead[c["key"]] = time.time()
+        found["mtg"].sort(key=lambda x: x["ms"] or 9999)
+
+    # --- Браузер: сначала дешёвое рукопожатие (сотни прокси за пару секунд),
+    #     потом настоящий HTTPS через выживших: в бесплатных списках живых доли процента
+    if n_web:
+        while any(wq.values()) and len(found["web"]) < n_web and time.time() < deadline - 6:
+            live = [r for r in (0, 1, 2) if wq[r]]
+            tot_w = sum(w_weight[r] for r in live)
+            batch = []
+            for r in live:
+                cap = max(20, int(ROUND * w_weight[r] / tot_w))
+                take = wq[r][:cap]
+                wq[r] = wq[r][cap:]
+                batch += take
+            # добор: если у хороших сайтов кандидатов мало, добираем из остальных
+            for r in live:
+                need = ROUND - len(batch)
+                if need <= 0:
+                    break
+                take = wq[r][:need]
+                wq[r] = wq[r][need:]
+                batch += take
+            if not batch:
+                break
+            alive = probe_chunked(batch)
+            tested += len(batch)
+            now = time.time()
+            # не ответивших зонду в dead не пишем: зонд дешёвый, а бесплатные списки
+            # так вычерпываются за несколько поисков — пустеет пул; считаем только отдачу
+            for it in batch:
+                st = yld.setdefault(it["src"], {"tried": 0, "ok": 0, "t": 0})
+                st["tried"] = (st.get("tried") or 0) + 1
+                st["t"] = int(now)
+            surv = [it for it in batch if it["key"] in alive][:50]
+            if surv:
+                with cf.ThreadPoolExecutor(max_workers=min(60, len(surv))) as ex:
+                    futs = {ex.submit(check_browser, it["host"], it["port"], it["kind"], 4): it
+                            for it in surv}
+                    done, waiting = cf.wait(futs, timeout=max(1.0, deadline - 4 - time.time()))
+                    for f in waiting:
+                        f.cancel()
+                    for f in done:
+                        it = futs[f]
+                        try:
+                            r = f.result()
+                        except Exception as e:
+                            r = {"st": "dead", "ms": 0, "note": str(e), "ip": ""}
+                        r["at"] = int(time.time())
+                        if r["st"] == "ok" and len(found["web"]) < n_web:
+                            it.update(r)
+                            found["web"].append(it)
+                            st = yld.setdefault(it["src"], {"tried": 0, "ok": 0, "t": 0})
+                            st["ok"] = (st.get("ok") or 0) + 1
+                        else:
+                            dead[it["key"]] = now
+                found["web"].sort(key=lambda x: x["ms"] or 9999)
+            harvest_tg()
+            state = snapshot()
+
+    harvest_tg(min(3.0, max(1.0, deadline - time.time())))
+    if tg_ex:
+        tg_ex.shutdown(wait=False)
+    state = snapshot()
+    return render(state)
+
+
+def do_check():
+    ensure_dirs()
+    state = load_json(STATE, {})
+    locked = load_json(LOCKED, {})
+    items = list(locked.values()) + state.get("fresh", [])
+    if not items:
+        out = render(state)
+        out["err"] = "the list is empty — search first"
+        return out
+    t0 = time.time()
+    deadline = t0 + CHECK_BUDGET_S
+    checks = {}
+
+    def run_batch(batch):
+        out = {}
+        with cf.ThreadPoolExecutor(max_workers=64) as ex:
+            futs = {ex.submit(check_one, it): it for it in batch}
+            left = max(1.0, deadline - time.time())
+            done, pending_f = cf.wait(futs, timeout=left)
+            for f in pending_f:
+                f.cancel()
+            for f in done:
+                it = futs[f]
+                try:
+                    out[it["key"]] = f.result()
+                except Exception as e:
+                    out[it["key"]] = {"st": "dead", "ms": 0, "note": str(e), "ip": "",
+                                      "at": int(time.time())}
+        return out
+
+    checks.update(run_batch(items))
+
+    # только перепроверка: новых прокси здесь не появляется, список не растёт
+    state["checks"] = checks
+    # замок помнит свой последний результат: иначе после каждого поиска он «не проверен»
+    for k, rec in locked.items():
+        c = checks.get(k)
+        if c:
+            rec["st"] = c.get("st", rec.get("st", ""))
+            rec["ms"] = c.get("ms", rec.get("ms", 0))
+            if c.get("ip"):
+                rec["ip"] = c["ip"]
+            if c.get("cc"):
+                rec["cc"] = c["cc"]
+    save_json(LOCKED, locked)
+    save_geo()
+    state["at"] = int(time.time())
+    state["checked"] = int(time.time())
+    save_json(STATE, state)
+    return render(state)
+
+
+def sources_view():
+    '''Все сайты для экрана источников: включённые, выключенные, свои — со счётчиками.'''
+    st = load_json(STATE, {})
+    stats = {s.get("name"): s for s in st.get("sources", [])}
+    rows = []
+    for s in load_sources():
+        r = stats.get(s["name"]) or {}
+        rows.append({"name": s["name"], "kind": s.get("kind", ""),
+                     "custom": bool(s.get("custom")), "on": True,
+                     "n": r.get("n", 0), "err": r.get("err", "")})
+    for nm in load_cfg()["off"]:
+        base = next((s for s in SOURCES if s["name"] == nm), None)
+        if not base:
+            continue
+        r = stats.get(nm) or {}
+        rows.append({"name": nm, "kind": base.get("kind", ""), "custom": False,
+                     "on": False, "n": r.get("n", 0), "err": r.get("err", "")})
+    return rows
+
+
+def render(state=None):
+    state = state or load_json(STATE, {})
+    locked = load_json(LOCKED, {})
+    checks = state.get("checks", {})
+    rows, seen = [], set()
+    for it in list(locked.values()) + state.get("fresh", []):
+        k = it.get("key") or key_of(it["host"], it["port"], it["kind"], it.get("secret", ""))
+        if k in seen:
+            continue
+        seen.add(k)
+        c = checks.get(k) or {}
+        st = c.get("st") or it.get("st") or ""
+        ms = c.get("ms") or it.get("ms") or 0
+        rows.append({
+            "key": k,
+            "host": it["host"],
+            "port": int(it["port"]),
+            "kind": it.get("kind", ""),
+            "secret": it.get("secret", ""),
+            "src": it.get("src", ""),
+            "cc": c.get("cc") or it.get("cc", ""),
+            "locked": k in locked,
+            "st": st,
+            "ms": ms,
+            "ip": c.get("ip") or it.get("ip") or "",
+            "note": c.get("note", ""),
+            "link": tg_link(it["host"], it["port"], it["secret"]) if it.get("kind") == "mtg"
+                    else "%s:%d" % (it["host"], it["port"]),
+        })
+    rows.sort(key=lambda r: (not r["locked"], r["st"] != "ok", r["ms"] or 99999))
+    return {
+        "at": state.get("at", 0),
+        "checked": state.get("checked", 0),
+        "took": state.get("took", 0),
+        "tested": state.get("tested", 0),
+        "list": rows,
+        "sources": state.get("sources", []),
+        "srcs": sources_view(),
+        "sites": len([s for s in state.get("sources", []) if s.get("n")]),
+        "pool": state.get("pool", 0),
+        "locked": len(locked),
+        "ok": len([r for r in rows if r["st"] == "ok"]),
+        "tg": len([r for r in rows if r["kind"] == "mtg" and r["st"] == "ok"]),
+        "web": len([r for r in rows if r["kind"] != "mtg" and r["st"] == "ok"]),
+        "err": state.get("err", ""),
+    }
+
+
+def cmd_lock(key):
+    ensure_dirs()
+    locked = load_json(LOCKED, {})
+    state = load_json(STATE, {})
+    if key in locked:
+        locked.pop(key, None)
+    else:
+        rec = None
+        for it in state.get("fresh", []):
+            if it.get("key") == key:
+                rec = it
+                break
+        if rec is None:
+            return render(state)
+        locked[key] = {"key": key, "host": rec["host"], "port": int(rec["port"]),
+                       "kind": rec.get("kind", ""), "secret": rec.get("secret", ""),
+                       "src": rec.get("src", ""), "cc": rec.get("cc", ""),
+                       "ip": rec.get("ip", ""), "st": rec.get("st", ""),
+                       "ms": rec.get("ms", 0)}
+    save_json(LOCKED, locked)
+    state["at"] = int(time.time())
+    save_json(STATE, state)
+    return render(state)
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "show"
+    if cmd == "search":
+        tg_n = int(argv[2]) if len(argv) > 2 else WANT["mtg"]
+        web_n = int(argv[3]) if len(argv) > 3 else WANT["socks5"]
+        out = do_search(tg_n, web_n)
+    elif cmd == "check":
+        out = do_check()
+    elif cmd in ("src", "source"):
+        sub = argv[2] if len(argv) > 2 else "list"
+        if sub == "add" and len(argv) > 3:
+            out = src_add(argv[3], argv[4] if len(argv) > 4 else "")
+        elif sub in ("off", "on", "rm", "del") and len(argv) > 3:
+            out = src_set("rm" if sub == "del" else sub, argv[3])
+        else:
+            out = {"ok": True, "srcs": sources_view()}
+    elif cmd == "lock":
+        out = cmd_lock(argv[2]) if len(argv) > 2 else render()
+    elif cmd == "test":
+        host, port = argv[2], int(argv[3])
+        arg = argv[4] if len(argv) > 4 else "http"
+        if len(arg) >= 16:
+            out = ping_mtg(host, port, arg, timeout=8.0)
+        else:
+            out = check_browser(host, port, arg)
+    elif cmd == "show":
+        st = load_json(STATE, {})
+        out = render(st) if st else do_search()
+    elif cmd == "reset":
+        save_json(STATE, {})
+        out = render({})
+    else:
+        out = {"err": "unknown command"}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+PYRADAR
+python3 "$d/tgproxy.py" show""") every 10m json timeout 120s status
   let d = data == null ? null : data.out
   let all = d == null ? [] : (d.list ?? [])
   let rows = all.filter(r => (onlyOk ? r.st == "ok" : true) && (kindFilter == "" ? true : (kindFilter == "mtg" ? r.kind == "mtg" : r.kind != "mtg")))
@@ -233,13 +1353,13 @@ app "proxy radar" {
             }
             // your own source can be deleted for good, a built-in one only switched off; ↺ turns it back on
             if !s.on {
-              Text { text: "↺"; color: accent; fontSize: 14; width: 28; align: center; onTap: run("tgproxy src on ${sh(s.name)}") }
+              Text { text: "↺"; color: accent; fontSize: 14; width: 28; align: center; onTap: run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" src on ${sh(s.name)}") }
             }
             if s.on && s.custom {
-              Text { text: "✕"; color: muted; fontSize: 13; width: 28; align: center; onTap: run("tgproxy src rm ${sh(s.name)}") }
+              Text { text: "✕"; color: muted; fontSize: 13; width: 28; align: center; onTap: run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" src rm ${sh(s.name)}") }
             }
             if s.on && !s.custom {
-              Text { text: "✕"; color: muted; fontSize: 13; width: 28; align: center; onTap: run("tgproxy src off ${sh(s.name)}") }
+              Text { text: "✕"; color: muted; fontSize: 13; width: 28; align: center; onTap: run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" src off ${sh(s.name)}") }
             }
           }
         }
@@ -253,7 +1373,7 @@ app "proxy radar" {
           onChange: urlField = value
           onSubmit: {
             srHint = ""
-            sr = run("tgproxy src add ${sh(value)}")
+            sr = run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" src add ${sh(value)}")
             urlField = ""
           }
           placeholder: str.sourcePlaceholder
@@ -273,7 +1393,7 @@ app "proxy radar" {
               srHint = str.pasteHint
             } else {
               srHint = ""
-              sr = run("tgproxy src add ${sh(urlField)}")
+              sr = run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" src add ${sh(urlField)}")
               urlField = ""
             }
           }
@@ -312,7 +1432,7 @@ app "proxy radar" {
                 noteBad = false
                 noteLeft = 0
                 seen = d == null ? 0 : (d.at ?? 0)
-                run("tgproxy search ${int(tgN)} ${int(webN)}")
+                run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" search ${int(tgN)} ${int(webN)}")
               }
             }
           }
@@ -335,7 +1455,7 @@ app "proxy radar" {
               noteBad = false
               noteLeft = 0
               seen = d == null ? 0 : (d.at ?? 0)
-              run("tgproxy check")
+              run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" check")
             }
           }
         }
@@ -461,7 +1581,7 @@ app "proxy radar" {
               Box {
                 width: 30
                 align: center
-                onTap: run("tgproxy lock ${sh(r.key)}")
+                onTap: run("d=\"$HOME/.cache/proxy-radar\"; python3 \"$d/tgproxy.py\" lock ${sh(r.key)}")
                 Canvas {
                   width: 20
                   height: 20
