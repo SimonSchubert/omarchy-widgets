@@ -17,6 +17,9 @@ through and its hues in the paper, the hills and the cards, and it follows when 
   Slide a finger over it to mold the clay: thumbprints where you press, deeper where you stop, a side
   flattened near the edge, and drawn out after your finger past it; hold still for one deep thumbprint. It
   softens back to round over a few hours.
+  Hold the time to choose how it looks: six typefaces, or nine faces drawn in dots and light (a dot matrix,
+  single dots, halftone, the hours over the minutes, a ring of the hour's minutes, a dotted dial, segments,
+  strips of light and neon).
   The speaker by the battery chooses the voice, or silence. From any other page, the orb sits in the corner:
   tap it there to talk.
 - **Today**: the weather, what's next on your calendar, messages, mail, the rest of your notifications, the
@@ -34,7 +37,8 @@ through and its hues in the paper, the hills and the cards, and it follows when 
   its packages, kernel and last upgrade. It reads them from `~/.claude` and `~/.codex` on the phone, only
   while the sheet is the Workbench, and opens on what it showed last while it looks again.
 
-Along the top, the battery shows its percentage inside it, with a clay bolt beside it while it charges.
+Along the top, the signal, Wi-Fi and the battery sit evenly spaced, the battery with its percentage inside it
+and a clay bolt beside it while it charges.
 
 Turned on its side, the sheet lies open like a book, folded softly down the middle: on the left page each
 page's name, the orb and the bar, within reach of your thumb; on the right its cards, from top to foot. The AI
@@ -44,7 +48,8 @@ right; Focus the dial on the right and what's playing on the left; Switches its 
 It keeps clear of a camera cutout or a navigation bar at the side.
 
 4.0 is the seven pages of 3.0 as one face: they no longer sit side by side on home, but turn into each other.
-4.1 adds vellum and clay you can mold; 4.2, the book on its side.
+4.1 adds vellum and clay you can mold; 4.2, the book on its side; 4.3, faces for the clock, a tidier top, and
+quicker turns: a page starts to build as your finger lands on its mark.
 
 ## The AI
 
@@ -74,4 +79,6 @@ face then runs `bash ~/.local/share/atelier/ai ...`. Read it there before you in
   them and °C elsewhere; `bash ~/.local/share/atelier/ai units metric` (or `us`, or `auto`) settles it.
 
 MIT. Icons are Lucide (ISC); the paper is a scan from ambientCG (CC0); the fonts are Newsreader and Hanken Grotesk (OFL),
-loaded from Google Fonts' repository.
+loaded from Google Fonts' repository. The clock's other typefaces, Exo 2, Unbounded, Michroma, Lexend Zetta and
+Monoton (OFL), load from there too, only while the clock's picker is open or once you choose one. The halftone
+clock's dots are sampled from Outfit's digits (OFL).
