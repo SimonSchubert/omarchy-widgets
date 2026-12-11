@@ -1,0 +1,1129 @@
+// canvas.owl — a home page that pans and zooms like a map, with cards on it.
+// Long-press empty canvas (or tap +) to put a card, an app icon or a folder where you pressed.
+face "canvas" {
+  meta {
+    owl: 23
+    description: "A home page you pan and zoom like a map, with cards, app icons and folders you place by hand."
+    version: "1.0"
+    license: "MIT"
+    category: "home"
+  }
+
+  // It runs on under the status bar and the navigation bar, so the grid reaches the edges.
+  edge: true
+  padding: 0
+
+  source now = clock every 1s
+  source bat = android.battery
+  source sys = android.system every 10s
+  source m = android.media
+  source al = android.alarm
+  // The phone's apps, for the icons and folders on the canvas.
+  source apps = android.apps
+  // The phone folders the user let Linux reach: a note can be saved into one of them.
+  source fol = cmd("omalauncher folders") every 3m json
+
+  // The world is in dp; the camera is the world point at the screen's top left, and zoom scales it.
+  state camX = 0 persist
+  state camY = 0 persist
+  state zoom = 1 persist
+  state items = [] persist
+  state nextId = 1 persist
+  state zTop = 1 persist
+  state focus = "" persist
+  // The add menu, and where in the world it was opened.
+  state addOpen = false
+  state addX = 0
+  state addY = 0
+  // Fingers and the pinch's last distance, kept from onTouch.
+  state fingers = []
+  state pinch = 0
+  // The phone folder a note is saved into, as one the user let Linux reach.
+  state vault = "" persist
+  // Icons and folders: the picker that puts them on the canvas, and the folder that is open.
+  state editing = false
+  state pickKind = ""
+  state pickQ = ""
+  state picked = []
+  state folderOpen = ""
+
+  let sw = tileWidth ?? screenWidth ?? 360
+  let sh = tileHeight ?? screenHeight ?? 800
+  let top = screenTop ?? 0
+  let inset = screenInset ?? 0
+  let clockHM = fmtTime(now, "HH:mm")
+  let clockDate = fmtTime(now, "eeee, d MMMM")
+  let alarmHM = al.set == true ? fmtTime(al.time, "HH:mm") : null
+  let memTotal = sys == null ? null : sys.memory.total
+  let memUsed = sys == null ? null : sys.memory.used
+  let memPct = memTotal ? memUsed / memTotal * 100 : null
+  let storTotal = sys == null ? null : sys.storage.total
+  let storUsed = sys == null ? null : sys.storage.used
+  let storPct = storTotal ? storUsed / storTotal * 100 : null
+  let vaults = fol ?? []
+  let hasVault = any(vaults, f => f.name == vault)
+  let appsList = apps ?? []
+  // The picker's list: what the search matches, or the apps most used when it is empty.
+  let found = trim(pickQ) == "" ? appsList.sortBy(a => -(a.score ?? 0)).take(30) : rank(appsList, trim(pickQ)).take(30)
+  let openFolder = items.find(o => o.id == folderOpen)
+  // Drawn back to front: the tile tapped last sits on top.
+  let ordered = items.sortBy(i => i.z)
+  // The minimap's world: the cards and the viewport together.
+  let wx0 = min(reduce(items, (a, o) => min(a, o.x), camX), camX)
+  let wy0 = min(reduce(items, (a, o) => min(a, o.y), camY), camY)
+  let wx1 = max(reduce(items, (a, o) => max(a, o.x + o.w), camX + sw / zoom), camX + sw / zoom)
+  let wy1 = max(reduce(items, (a, o) => max(a, o.y + o.h), camY + sh / zoom), camY + sh / zoom)
+  let maxItems = 48
+  let full = len(items) >= maxItems
+
+  // A media control, drawn rather than lettered: previous, play/pause, next.
+  component MediaKey(kind, big = false) {
+    Box {
+      width: (big ? 36 : 30) * zoom
+      height: (big ? 36 : 30) * zoom
+      align: center
+      radius: (big ? 18 : 15) * zoom
+      background: big ? foreground : transparent
+      onTap: media(kind)
+      Canvas {
+        let cx = width / 2
+        let cy = height / 2
+        let d = min(width, height)
+        let ink = big ? background : foreground
+        if kind == "toggle" {
+          if m.playing == true {
+            rect(cx - d * 0.17, cy - d * 0.2, d * 0.11, d * 0.4, radius: d * 0.04, fill: ink)
+            rect(cx + d * 0.06, cy - d * 0.2, d * 0.11, d * 0.4, radius: d * 0.04, fill: ink)
+          } else {
+            path([[cx - d * 0.12, cy - d * 0.21], [cx + d * 0.21, cy], [cx - d * 0.12, cy + d * 0.21]], closed: true, fill: ink)
+          }
+        } else {
+          let dir = kind == "next" ? 1 : -1
+          path([[cx - d * 0.2 * dir, cy - d * 0.2], [cx + d * 0.1 * dir, cy], [cx - d * 0.2 * dir, cy + d * 0.2]], closed: true, fill: ink)
+          rect(dir > 0 ? cx + d * 0.1 : cx - d * 0.18, cy - d * 0.2, d * 0.08, d * 0.4, radius: d * 0.03, fill: ink)
+        }
+      }
+    }
+  }
+
+  component ClockBody(card) {
+    Column {
+      fill: true
+      padding: [16 * zoom, 0, 16 * zoom, 12 * zoom]
+      justify: center
+      gap: 2 * zoom
+      Text { text: clockHM; fontSize: 46 * zoom; color: foreground; maxLines: 1 }
+      Text { text: clockDate; fontSize: 11 * zoom; color: muted; maxLines: 1 }
+      if alarmHM != null {
+        Row {
+          gap: 4 * zoom
+          Text { text: "alarm"; fontSize: 10 * zoom; color: accent; maxLines: 1 }
+          Text { text: alarmHM; fontSize: 10 * zoom; color: accent; maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  component BatteryBody(card) {
+    Column {
+      fill: true
+      padding: [14 * zoom, 2 * zoom, 14 * zoom, 12 * zoom]
+      gap: 6 * zoom
+      Row {
+        gap: 12 * zoom
+        align: center
+        Box {
+          width: 58 * zoom
+          height: 58 * zoom
+          align: center
+          Ring { value: bat.level; max: 100; width: 58 * zoom; height: 58 * zoom; thickness: 5 * zoom; color: bat.level < 20 ? red : green; track: alpha(muted, 0.22) }
+          Text { text: "${bat.level}"; fontSize: 15 * zoom; color: bat.level < 20 ? red : green; align: center; maxLines: 1 }
+        }
+        Column {
+          weight: 1
+          gap: 1 * zoom
+          Text { text: bat.charging ? "charging" : "on battery"; fontSize: 11 * zoom; color: foreground; maxLines: 1 }
+          Text { text: bat.temp != null ? "${round(bat.temp)}°" : ""; fontSize: 9 * zoom; color: muted; maxLines: 1 }
+        }
+      }
+      Text { text: "memory · ${fmtBytes(memUsed)} of ${fmtBytes(memTotal)}"; fontSize: 9 * zoom; color: muted; maxLines: 1 }
+      Progress { value: memPct; height: 6 * zoom; fill: width; color: accent; track: alpha(muted, 0.25) }
+      Text { text: "disk · ${fmtBytes(storUsed)} of ${fmtBytes(storTotal)}"; fontSize: 9 * zoom; color: muted; maxLines: 1 }
+      Progress { value: storPct; height: 6 * zoom; fill: width; color: accent; track: alpha(muted, 0.25) }
+    }
+  }
+
+  component MediaBody(card) {
+    Column {
+      fill: true
+      padding: [14 * zoom, 2 * zoom, 14 * zoom, 12 * zoom]
+      gap: 7 * zoom
+      let dur = num(m.duration, 0)
+      let pos = clamp(num(m.position, 0), 0, dur)
+      if m.available == false {
+        Text { text: "no access to the player"; fontSize: 12 * zoom; color: foreground; maxLines: 1 }
+        Text { text: "to see what plays, turn on notification access"; fontSize: 9 * zoom; color: muted; maxLines: 3 }
+        Text { text: "settings"; fontSize: 10 * zoom; color: accent; onTap: launcher("settings") }
+      } else if m.title == null {
+        Text { text: "silence"; fontSize: 14 * zoom; color: muted; maxLines: 1 }
+        Text { text: "play something on the phone"; fontSize: 9 * zoom; color: muted; maxLines: 2 }
+      } else {
+        Row {
+          gap: 10 * zoom
+          align: center
+          if m.art != null {
+            Image { src: m.art; width: 48 * zoom; height: 48 * zoom; fit: cover; radius: 10 * zoom }
+          } else {
+            Box {
+              width: 48 * zoom
+              height: 48 * zoom
+              radius: 10 * zoom
+              background: alpha(accent, 0.15)
+              align: center
+              Canvas {
+                let cx = width / 2
+                let cy = height / 2
+                circle(cx, cy, min(width, height) * 0.22, stroke: alpha(accent, 0.8), width: 1.5)
+                circle(cx, cy, min(width, height) * 0.05, fill: alpha(accent, 0.8))
+              }
+            }
+          }
+          Column {
+            weight: 1
+            gap: 2 * zoom
+            Text { text: m.title; fontSize: 12 * zoom; color: foreground; maxLines: 1 }
+            Text { text: m.artist ?? ""; fontSize: 9 * zoom; color: muted; maxLines: 1 }
+          }
+        }
+        if dur > 0 {
+          if m.canSeek == true {
+            Slider { value: pos; max: dur; color: accent; track: alpha(muted, 0.25); height: 18 * zoom; fill: width; onChange: media("seek", value) }
+          } else {
+            Progress { value: pos; max: dur; height: 5 * zoom; fill: width; color: accent; track: alpha(muted, 0.25) }
+          }
+        }
+        Spacer { weight: 1 }
+        Row {
+          justify: center
+          align: center
+          gap: 22 * zoom
+          MediaKey { kind: "previous" }
+          MediaKey { kind: "toggle"; big: true }
+          MediaKey { kind: "next" }
+        }
+      }
+    }
+  }
+
+  component NoteBody(card) {
+    Column {
+      fill: true
+      padding: [14 * zoom, 2 * zoom, 14 * zoom, 12 * zoom]
+      gap: 6 * zoom
+      Input {
+        text: card.title ?? ""
+        placeholder: "title"
+        underline: false
+        fontSize: 13 * zoom
+        color: foreground
+        onChange: items = items.map(o => o.id == card.id ? merge(o, {title: value}) : o)
+      }
+      Input {
+        text: card.body ?? ""
+        placeholder: "write here…"
+        lines: 6
+        weight: 1
+        underline: false
+        fontSize: 11 * zoom
+        color: foreground
+        onChange: items = items.map(o => o.id == card.id ? merge(o, {body: value}) : o)
+      }
+      Row {
+        gap: 10 * zoom
+        align: center
+        Text {
+          text: (card.status ?? "") != "" ? card.status : (hasVault ? "→ ${vault}" : "→ Documents")
+          fontSize: 8 * zoom
+          color: muted
+          weight: 1
+          maxLines: 1
+          onTap: {
+            if len(vaults) == 0 {
+              launcher("settings")
+            } else {
+              let opts = [""] + map(vaults, f => f.name)
+              let i = indexOf(opts, vault)
+              vault = opts[(i + 1) % len(opts)]
+            }
+          }
+        }
+        Text {
+          text: "save"
+          fontSize: 10 * zoom
+          color: accent
+          onTap: {
+            let title = trim(card.title ?? "")
+            let name = title == "" ? "note" : title
+            let slug = replace(replace(replace(replace(name, "/", "-"), "\\", "-"), ":", "-"), " ", "-")
+            let file = slug + "-" + fmtTime(now, "yyyyMMdd-HHmm") + ".md"
+            let md = "# " + name + "\n\n" + (card.body ?? "") + "\n"
+            if hasVault {
+              run("printf '%s' ${sh(md)} > ${sh("/tmp/" + file)} && omalauncher put ${sh("/tmp/" + file)} ${sh(vault)} >/dev/null")
+              items = items.map(o => o.id == card.id ? merge(o, {status: "saved to ${vault}"}) : o)
+            } else {
+              run("mkdir -p /sdcard/Documents/Notes && printf '%s' ${sh(md)} > ${sh("/sdcard/Documents/Notes/" + file)}")
+              items = items.map(o => o.id == card.id ? merge(o, {status: "saved to Documents"}) : o)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // An app's icon, or a letter on a badge while it's gone or has none.
+  component AppIcon(k, n, s) {
+    let a = appsList.find(x => x.key == k)
+    Box {
+      width: s
+      height: s
+      align: center
+      if a != null {
+        Image { src: a.icon; size: s }
+      } else {
+        Box {
+          width: s
+          height: s
+          radius: s * 0.28
+          background: alpha(accent, 0.16)
+          align: center
+          Text { text: upper(take(n ?? "?", 1)); fontSize: s * 0.42; color: accent; maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  // An app on the canvas: a tap opens it, a drag moves it onto a folder, the pencil removes it.
+  component AppTile(card) {
+    let a = appsList.find(x => x.key == card.key)
+    Box {
+      width: card.w * zoom
+      height: card.h * zoom
+      offset: [(card.x - camX) * zoom, (card.y - camY) * zoom]
+      radius: 16 * zoom
+      border: 1
+      borderColor: editing ? alpha(muted, 0.4) : transparent
+      onPress: {
+        let z = zTop + 1
+        zTop = z
+        focus = card.id
+        items = items.map(o => o.id == card.id ? merge(o, {z: z}) : o)
+      }
+      onTap: {
+        if !editing && card.key != "" {
+          open(card.key)
+        }
+      }
+      onDrag: items = items.map(o => o.id == card.id ? merge(o, {x: o.x + dx / zoom, y: o.y + dy / zoom}) : o)
+      onDragEnd: {
+        let me = items.find(o => o.id == card.id)
+        if me != null {
+          let tgt = items.find(o => o.kind == "folder" && o.id != card.id && me.x + me.w / 2 > o.x && me.x + me.w / 2 < o.x + o.w && me.y + me.h / 2 > o.y && me.y + me.h / 2 < o.y + o.h)
+          if tgt != null && len(tgt.apps) < 12 && !any(tgt.apps, p => p.key == card.key) {
+            let into = {key: card.key, name: card.name}
+            items = items.filter(o => o.id != card.id).map(o => o.id == tgt.id ? merge(o, {apps: o.apps + [into]}) : o)
+            haptic()
+          }
+        }
+      }
+      Column {
+        fill: true
+        align: center
+        justify: center
+        gap: 6 * zoom
+        AppIcon { k: card.key; n: card.name; s: 56 * zoom }
+        Text { text: a != null ? a.name : card.name; fontSize: 9 * zoom; color: alpha(foreground, 0.92); maxLines: 1; align: center; visible: zoom >= 0.65 }
+      }
+      if editing {
+        Box {
+          width: 24 * zoom
+          height: 24 * zoom
+          offset: [card.w * zoom - 20 * zoom, -2 * zoom]
+          radius: 12 * zoom
+          background: alpha(background, 0.92)
+          border: 1
+          borderColor: alpha(border, 0.7)
+          align: center
+          onTap: items = items.filter(o => o.id != card.id)
+          Canvas {
+            let cx = width / 2
+            let cy = height / 2
+            let d = min(width, height) * 0.18
+            line(cx - d, cy - d, cx + d, cy + d, stroke: foreground, width: 1.4, cap: round)
+            line(cx + d, cy - d, cx - d, cy + d, stroke: foreground, width: 1.4, cap: round)
+          }
+        }
+      }
+    }
+  }
+
+  // A folder: the first four apps' icons, a tap opens its grid; dragging an app onto it puts it in.
+  component FolderTile(card) {
+    let hover = any(items, o => o.kind == "app" && o.id != card.id && o.x + o.w / 2 > card.x && o.x + o.w / 2 < card.x + card.w && o.y + o.h / 2 > card.y && o.y + o.h / 2 < card.y + card.h)
+    Box {
+      width: card.w * zoom
+      height: card.h * zoom
+      offset: [(card.x - camX) * zoom, (card.y - camY) * zoom]
+      radius: 16 * zoom
+      border: 1
+      borderColor: hover ? accent : editing ? alpha(muted, 0.4) : transparent
+      onPress: {
+        let z = zTop + 1
+        zTop = z
+        focus = card.id
+        items = items.map(o => o.id == card.id ? merge(o, {z: z}) : o)
+      }
+      onTap: folderOpen = card.id
+      onDrag: items = items.map(o => o.id == card.id ? merge(o, {x: o.x + dx / zoom, y: o.y + dy / zoom}) : o)
+      Column {
+        fill: true
+        align: center
+        justify: center
+        gap: 6 * zoom
+        Box {
+          width: 60 * zoom
+          height: 60 * zoom
+          radius: 17 * zoom
+          background: hover ? alpha(accent, 0.2) : alpha(surface, 0.75)
+          frost: tileFrost
+          border: 1
+          borderColor: hover ? accent : alpha(border, 0.55)
+          align: center
+          Column {
+            gap: 4 * zoom
+            for r in range(2) {
+              Row {
+                gap: 4 * zoom
+                for c in range(2) {
+                  let i = r * 2 + c
+                  if i < len(card.apps) {
+                    AppIcon { k: card.apps[i].key; n: card.apps[i].name; s: 22 * zoom }
+                  } else {
+                    Box {
+                      width: 22 * zoom
+                      height: 22 * zoom
+                      radius: 6 * zoom
+                      background: alpha(muted, 0.1)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        Text { text: card.name; fontSize: 9 * zoom; color: alpha(foreground, 0.92); maxLines: 1; align: center; visible: zoom >= 0.65 }
+      }
+      if editing {
+        Box {
+          width: 24 * zoom
+          height: 24 * zoom
+          offset: [card.w * zoom - 20 * zoom, -2 * zoom]
+          radius: 12 * zoom
+          background: alpha(background, 0.92)
+          border: 1
+          borderColor: alpha(border, 0.7)
+          align: center
+          onTap: items = items.filter(o => o.id != card.id)
+          Canvas {
+            let cx = width / 2
+            let cy = height / 2
+            let d = min(width, height) * 0.18
+            line(cx - d, cy - d, cx + d, cy + d, stroke: foreground, width: 1.4, cap: round)
+            line(cx + d, cy - d, cx - d, cy + d, stroke: foreground, width: 1.4, cap: round)
+          }
+        }
+      }
+    }
+  }
+
+  // One row of the add menu.
+  component AddRow(kind, label, hint) {
+    let dim = kind == "clock" ? [270, 148] : kind == "battery" ? [310, 162] : kind == "media" ? [310, 188] : [310, 276]
+    Row {
+      height: 48
+      gap: 12
+      align: center
+      onTap: {
+        if !full {
+          if kind == "app" {
+            pickKind = "app"
+            pickQ = ""
+            picked = []
+            addOpen = false
+          } else if kind == "folder" {
+            pickKind = "folder"
+            pickQ = ""
+            picked = []
+            addOpen = false
+          } else {
+            let id = "c" + nextId
+            let z = zTop + 1
+            nextId = nextId + 1
+            zTop = z
+            focus = id
+            items = items + [{id: id, kind: kind, name: label, x: addX - dim[0] / 2, y: addY - dim[1] / 2, w: dim[0], h: dim[1], z: z, title: "", body: "", status: ""}]
+            addOpen = false
+          }
+        }
+      }
+      Box {
+        width: 36
+        height: 36
+        background: alpha(accent, 0.12)
+        radius: 11 * corners
+        Canvas {
+          let cx = width / 2
+          let cy = height / 2
+          if kind == "clock" {
+            circle(cx, cy, 10, stroke: accent, width: 1.6)
+            line(cx, cy, cx, cy - 6, stroke: accent, width: 1.6, cap: round)
+            line(cx, cy, cx + 4.5, cy + 2, stroke: accent, width: 1.6, cap: round)
+          } else if kind == "battery" {
+            rect(cx - 10, cy - 5.5, 17, 11, radius: 3, stroke: accent, width: 1.6)
+            rect(cx + 8, cy - 2, 2.5, 4, radius: 1, fill: accent)
+            rect(cx - 7, cy - 2.5, 6, 5, radius: 1, fill: accent)
+          } else if kind == "media" {
+            circle(cx, cy, 10, stroke: accent, width: 1.6)
+            path([[cx - 3.5, cy - 5], [cx + 5, cy], [cx - 3.5, cy + 5]], closed: true, fill: accent)
+          } else if kind == "app" {
+            for i in range(2) {
+              for j in range(2) {
+                rect(cx - 9 + i * 10, cy - 9 + j * 10, 7, 7, radius: 2, fill: accent)
+              }
+            }
+          } else if kind == "folder" {
+            rect(cx - 10, cy - 5, 20, 13, radius: 3, stroke: accent, width: 1.6)
+            rect(cx - 10, cy - 7.5, 9, 4, radius: 1.5, fill: accent)
+          } else {
+            line(cx - 8, cy - 6, cx + 8, cy - 6, stroke: accent, width: 1.8, cap: round)
+            line(cx - 8, cy, cx + 3, cy, stroke: accent, width: 1.8, cap: round)
+            line(cx - 8, cy + 6, cx + 8, cy + 6, stroke: accent, width: 1.8, cap: round)
+          }
+        }
+      }
+      Column {
+        weight: 1
+        gap: 1
+        Text { text: label; fontSize: 13; color: foreground; maxLines: 1 }
+        Text { text: hint; fontSize: 10; color: muted; maxLines: 1 }
+      }
+    }
+  }
+
+  // One app in the picker: a tap puts it on the canvas, or marks it for the new folder.
+  component PickRow(a) {
+    let on = any(picked, p => p.key == a.key)
+    Row {
+      height: 46
+      gap: 11
+      align: center
+      padding: [10, 0]
+      radius: 10
+      onTap: {
+        if pickKind == "folder" {
+          picked = on ? picked.filter(p => p.key != a.key) : picked + [{key: a.key, name: a.name}]
+        } else {
+          let id = "c" + nextId
+          let z = zTop + 1
+          nextId = nextId + 1
+          zTop = z
+          items = items + [{id: id, kind: "app", name: a.name, key: a.key, x: addX - 44 + (z % 3) * 10, y: addY - 50 + (z % 3) * 10, w: 88, h: 108, z: z, title: "", body: "", status: "", apps: []}]
+          pickKind = ""
+          pickQ = ""
+        }
+      }
+      AppIcon { k: a.key; n: a.name; s: 34 }
+      Text { text: a.name; fontSize: 12; color: foreground; weight: 1; maxLines: 1 }
+      if pickKind == "folder" {
+        Box {
+          width: 20
+          height: 20
+          radius: 10
+          background: on ? accent : transparent
+          border: 1
+          borderColor: on ? transparent : alpha(muted, 0.5)
+          align: center
+          if on {
+            Canvas {
+              let cx = width / 2
+              let cy = height / 2
+              line(cx - 4, cy, cx - 1, cy + 3.5, stroke: background, width: 1.8, cap: round)
+              line(cx - 1, cy + 3.5, cx + 4.5, cy - 3.5, stroke: background, width: 1.8, cap: round)
+            }
+          }
+        }
+      } else {
+        Text { text: "+"; fontSize: 17; color: accent; maxLines: 1 }
+      }
+    }
+  }
+
+  // A round key of the bar along the bottom.
+  component HudKey(kind) {
+    Box {
+      width: 34
+      height: 34
+      align: center
+      radius: 17
+      onTap: {
+        if kind == "edit" {
+          editing = !editing
+        } else if kind == "apps" {
+          launcher("drawer")
+        } else if kind == "zoomIn" {
+          let z = clamp(zoom * 1.25, 0.5, 2)
+          let mx = sw / 2
+          let my = sh / 2
+          let wx = camX + mx / zoom
+          let wy = camY + my / zoom
+          zoom = z
+          camX = wx - mx / z
+          camY = wy - my / z
+        } else if kind == "zoomOut" {
+          let z = clamp(zoom / 1.25, 0.5, 2)
+          let mx = sw / 2
+          let my = sh / 2
+          let wx = camX + mx / zoom
+          let wy = camY + my / zoom
+          zoom = z
+          camX = wx - mx / z
+          camY = wy - my / z
+        } else {
+          let x0 = reduce(items, (a, o) => min(a, o.x), 0)
+          let y0 = reduce(items, (a, o) => min(a, o.y), 0)
+          let x1 = reduce(items, (a, o) => max(a, o.x + o.w), sw)
+          let y1 = reduce(items, (a, o) => max(a, o.y + o.h), sh)
+          let z = clamp(min((sw - 48) / max(1, x1 - x0), (sh - top - inset - 150) / max(1, y1 - y0)), 0.5, 1.3)
+          zoom = z
+          camX = x0 - (sw / z - (x1 - x0)) / 2
+          camY = y0 - (sh / z - (y1 - y0)) / 2
+        }
+      }
+      Canvas {
+        let cx = width / 2
+        let cy = height / 2
+        if kind == "zoomIn" {
+          circle(cx, cy, 7, stroke: foreground, width: 1.6)
+          line(cx - 3.5, cy, cx + 3.5, cy, stroke: foreground, width: 1.6, cap: round)
+          line(cx, cy - 3.5, cx, cy + 3.5, stroke: foreground, width: 1.6, cap: round)
+        } else if kind == "zoomOut" {
+          circle(cx, cy, 7, stroke: foreground, width: 1.6)
+          line(cx - 3.5, cy, cx + 3.5, cy, stroke: foreground, width: 1.6, cap: round)
+        } else if kind == "edit" {
+          let ink = editing ? accent : foreground
+          line(cx - 5.5, cy + 5.5, cx + 4, cy - 4, stroke: ink, width: 2, cap: round)
+          path([[cx - 7, cy + 7], [cx - 4.6, cy + 5.6], [cx - 6.2, cy + 4]], closed: true, fill: ink)
+        } else if kind == "apps" {
+          for i in range(3) {
+            for j in range(3) {
+              circle(cx - 6 + i * 6, cy - 6 + j * 6, 1.8, color: foreground)
+            }
+          }
+        } else {
+          let r = 7
+          line(cx - r, cy - r + 4, cx - r, cy - r, stroke: foreground, width: 1.6, cap: round)
+          line(cx - r, cy - r, cx - r + 4, cy - r, stroke: foreground, width: 1.6, cap: round)
+          line(cx + r - 4, cy - r, cx + r, cy - r, stroke: foreground, width: 1.6, cap: round)
+          line(cx + r, cy - r, cx + r, cy - r + 4, stroke: foreground, width: 1.6, cap: round)
+          line(cx + r, cy + r - 4, cx + r, cy + r, stroke: foreground, width: 1.6, cap: round)
+          line(cx + r, cy + r, cx + r - 4, cy + r, stroke: foreground, width: 1.6, cap: round)
+          line(cx - r + 4, cy + r, cx - r, cy + r, stroke: foreground, width: 1.6, cap: round)
+          line(cx - r, cy + r, cx - r, cy + r - 4, stroke: foreground, width: 1.6, cap: round)
+        }
+      }
+    }
+  }
+
+  // A card: a frame with a title bar, a close button and a grip at the corner to resize it.
+  component Card(card) {
+    Box {
+      width: card.w * zoom
+      height: card.h * zoom
+      offset: [(card.x - camX) * zoom, (card.y - camY) * zoom]
+      clip: true
+      radius: 18 * corners
+      background: alpha(surface, 0.95)
+      frost: tileFrost
+      border: 1
+      borderColor: focus == card.id ? accent : alpha(border, 0.55)
+      onTap: {
+        let z = zTop + 1
+        zTop = z
+        focus = card.id
+        items = items.map(o => o.id == card.id ? merge(o, {z: z}) : o)
+      }
+      onDrag: items = items.map(o => o.id == card.id ? merge(o, {x: o.x + dx / zoom, y: o.y + dy / zoom}) : o)
+      Column {
+        fill: true
+        Row {
+          height: 28 * zoom
+          padding: [12 * zoom, 0, 4 * zoom, 0]
+          align: center
+          gap: 6 * zoom
+          Canvas {
+            width: 6 * zoom
+            height: 10 * zoom
+            circle(6 * zoom, 1.5 * zoom, 0.9 * zoom, color: alpha(muted, 0.75))
+            circle(6 * zoom, 5 * zoom, 0.9 * zoom, color: alpha(muted, 0.75))
+            circle(6 * zoom, 8.5 * zoom, 0.9 * zoom, color: alpha(muted, 0.75))
+          }
+          Text { text: card.name; fontSize: 9 * zoom; color: focus == card.id ? accent : muted; weight: 1; maxLines: 1; letterSpacing: 0.6 * zoom }
+          Box {
+            width: 24 * zoom
+            height: 24 * zoom
+            align: center
+            radius: 12 * zoom
+            onTap: items = items.filter(o => o.id != card.id)
+            Canvas {
+              let cx = width / 2
+              let cy = height / 2
+              let d = min(width, height) * 0.2
+              line(cx - d, cy - d, cx + d, cy + d, stroke: muted, width: 1.4, cap: round)
+              line(cx + d, cy - d, cx - d, cy + d, stroke: muted, width: 1.4, cap: round)
+            }
+          }
+        }
+        if card.kind == "clock" {
+          ClockBody { card: card }
+        } else if card.kind == "battery" {
+          BatteryBody { card: card }
+        } else if card.kind == "media" {
+          MediaBody { card: card }
+        } else {
+          NoteBody { card: card }
+        }
+      }
+      // The grip: drag it to resize the card.
+      Box {
+        width: 28 * zoom
+        height: 28 * zoom
+        offset: [card.w * zoom - 28 * zoom, card.h * zoom - 28 * zoom]
+        onDrag: items = items.map(o => o.id == card.id ? merge(o, {w: max(200, o.w + dx / zoom), h: max(120, o.h + dy / zoom)}) : o)
+        Canvas {
+          let d = 8 * zoom
+          line(width - d, height - 1, width - 1, height - 1, stroke: alpha(muted, 0.8), width: 1.4, cap: round)
+          line(width - 1, height - d, width - 1, height - 1, stroke: alpha(muted, 0.8), width: 1.4, cap: round)
+        }
+      }
+    }
+  }
+
+  // Everything is laid out in one Box, so the layers sit on each other.
+  Box {
+    fill: true
+    padding: 0
+
+    // The world: the background, the dot grid, and the fingers that pan and pinch it.
+    Box {
+      fill: true
+      background: radial(0.3, 0.1, 1.3, [mix(accent, background, 0.9), alpha(background, 1)])
+      onTouch: {
+        let before = fingers
+        fingers = touches
+        if len(touches) == 2 {
+          let d = sqrt(pow(touches[0].x - touches[1].x, 2) + pow(touches[0].y - touches[1].y, 2))
+          if pinch > 0 {
+            let mx = (touches[0].x + touches[1].x) / 2
+            let my = (touches[0].y + touches[1].y) / 2
+            let z = clamp(zoom * d / pinch, 0.5, 2)
+            let fx = camX + mx / zoom
+            let fy = camY + my / zoom
+            zoom = z
+            camX = fx - mx / z
+            camY = fy - my / z
+          }
+          pinch = d
+        } else {
+          if len(before) == 1 && len(touches) == 1 {
+            camX = camX - (touches[0].x - before[0].x) / zoom
+            camY = camY - (touches[0].y - before[0].y) / zoom
+          }
+          pinch = 0
+        }
+      }
+      onLongPress: {
+        addX = camX + x / zoom
+        addY = camY + y / zoom
+        addOpen = true
+      }
+      Canvas {
+        fill: true
+        // A dot every 40 world dp, a bigger one every fourth, drawn only as fine as the zoom allows.
+        let step = 40 * zoom
+        let i0 = floor(camX / 40)
+        let j0 = floor(camY / 40)
+        let nx = ceil(width / step) + 2
+        let ny = ceil(height / step) + 2
+        let fine = step >= 20
+        for i in range(nx) {
+          for j in range(ny) {
+            let gx = (i0 + i) * step - camX * zoom
+            let gy = (j0 + j) * step - camY * zoom
+            let major = (i0 + i) % 4 == 0 && (j0 + j) % 4 == 0
+            if major || fine {
+              circle(gx, gy, major ? 1.5 : 0.9, color: alpha(foreground, major ? 0.2 : 0.09))
+            }
+          }
+        }
+        // The world's origin, so the canvas has a place of its own.
+        let ox = -camX * zoom
+        let oy = -camY * zoom
+        if ox > 16 && ox < width - 16 && oy > 16 && oy < height - 16 {
+          line(ox - 8, oy, ox + 8, oy, stroke: alpha(accent, 0.5), width: 1.2, cap: round)
+          line(ox, oy - 8, ox, oy + 8, stroke: alpha(accent, 0.5), width: 1.2, cap: round)
+        }
+      }
+    }
+
+    // The cards and icons, back to front.
+    for card in ordered key card.id {
+      if card.kind == "app" {
+        AppTile { card: card }
+      } else if card.kind == "folder" {
+        FolderTile { card: card }
+      } else {
+        Card { card: card }
+      }
+    }
+
+    // Nothing on it yet: how to start.
+    if len(items) == 0 {
+      Box {
+        width: 300
+        offset: [(sw - 300) / 2, top + sh * 0.2]
+        Column {
+          width: 300
+          align: center
+          gap: 9
+          Text { text: "canvas"; fontSize: 34; color: alpha(foreground, 0.95); fill: width; align: center; maxLines: 1; letterSpacing: 2 }
+          Text { text: "a place that moves"; fontSize: 12; color: muted; fill: width; align: center; maxLines: 1 }
+          Box {
+            height: 16
+          }
+          Box {
+            width: 214
+            radius: 16 * corners
+            background: accent
+            padding: [20, 11]
+            onTap: {
+              addX = camX + sw / 2 / zoom
+              addY = camY + (sh / 2 - top) / zoom
+              addOpen = true
+            }
+            Text { text: "add to the canvas"; fontSize: 13; color: background; maxLines: 1; fill: width; align: center }
+          }
+          Text { text: "or long-press an empty spot"; fontSize: 10; color: muted; fill: width; align: center; maxLines: 1 }
+        }
+      }
+    }
+
+    // The minimap: where the cards are, and which part of them the screen shows.
+    if len(items) > 1 && zoom > 1.05 {
+      Box {
+        width: 64
+        height: 96
+        offset: [sw - 76, top + 14]
+        padding: 7
+        radius: 11 * corners
+        background: alpha(surface, 0.9)
+        border: 1
+        borderColor: alpha(border, 0.5)
+        onTap: {
+          let z = clamp(min((sw - 48) / max(1, wx1 - wx0), (sh - top - inset - 150) / max(1, wy1 - wy0)), 0.5, 1.3)
+          zoom = z
+          camX = wx0 - (sw / z - (wx1 - wx0)) / 2
+          camY = wy0 - (sh / z - (wy1 - wy0)) / 2
+        }
+        Canvas {
+          fill: true
+          let w = max(1, wx1 - wx0)
+          let h = max(1, wy1 - wy0)
+          let s = min(width / w, height / h)
+          let ox = (width - w * s) / 2
+          let oy = (height - h * s) / 2
+          for it in items {
+            rect(ox + (it.x - wx0) * s, oy + (it.y - wy0) * s, max(2, it.w * s), max(2, it.h * s), radius: 1, fill: alpha(foreground, 0.4))
+          }
+          rect(ox + (camX - wx0) * s, oy + (camY - wy0) * s, max(5, sw / zoom * s), max(5, sh / zoom * s), stroke: accent, width: 1.4, radius: 1)
+        }
+      }
+    }
+
+    // While the pencil is on: the hint above the bar, which the bar itself turns on and off.
+    if editing {
+      Box {
+        width: sw
+        offset: [0, sh - inset - 134]
+        align: center
+        Text {
+          text: "editing · drag an icon onto a folder, the cross removes it"
+          fontSize: 9
+          color: alpha(foreground, 0.85)
+          background: alpha(surface, 0.88)
+          padding: [14, 5]
+          radius: 12 * corners
+          width: 330
+          align: center
+          maxLines: 1
+        }
+      }
+    }
+
+    // The bar along the bottom: add, zoom out, the zoom, zoom in, fit, edit, apps.
+    Box {
+      width: sw
+      height: 96
+      offset: [0, sh - inset - 96]
+      align: bottom
+      padding: [0, 0, 0, 14]
+      Row {
+        gap: 2
+        align: center
+        padding: [5, 5]
+        radius: 24 * corners
+        background: alpha(surface, 0.94)
+        frost: tileFrost
+        border: 1
+        borderColor: alpha(border, 0.6)
+        Row {
+          gap: 7
+          align: center
+          padding: [11, 9]
+          radius: 18 * corners
+          background: accent
+          onTap: {
+            addX = camX + sw / 2 / zoom
+            addY = camY + (sh / 2 - top) / zoom
+            addOpen = true
+          }
+          Text { text: "+"; fontSize: 16; color: background; maxLines: 1 }
+          Text { text: full ? "48 items" : "add"; fontSize: 12; color: background; maxLines: 1 }
+        }
+        HudKey { kind: "zoomOut" }
+        Text {
+          text: "${round(zoom * 100)}%"
+          fontSize: 11
+          color: muted
+          width: 40
+          align: center
+          onTap: {
+            let fx = camX + sw / 2 / zoom
+            let fy = camY + sh / 2 / zoom
+            zoom = 1
+            camX = fx - sw / 2
+            camY = fy - sh / 2
+          }
+        }
+        HudKey { kind: "zoomIn" }
+        HudKey { kind: "fit" }
+        HudKey { kind: "edit" }
+        HudKey { kind: "apps" }
+      }
+    }
+
+    // The add menu: a scrim that closes it, and the list over it.
+    if addOpen {
+      Box {
+        fill: true
+        background: alpha(background, 0.55)
+        onTap: addOpen = false
+      }
+      Box {
+        width: 300
+        offset: [(sw - 300) / 2, max(top + 24, sh - inset - 96 - 376)]
+        radius: 22 * corners
+        padding: [16, 8]
+        background: alpha(surface, 0.98)
+        frost: tileFrost
+        border: 1
+        borderColor: alpha(border, 0.6)
+        Column {
+          gap: 2
+          Text { text: "add to the canvas"; fontSize: 9; color: muted; padding: [0, 4, 0, 6]; letterSpacing: 0.6 }
+          AddRow { kind: "app"; label: "app"; hint: "an icon on the canvas, a tap opens it" }
+          AddRow { kind: "folder"; label: "folder"; hint: "several apps in one icon" }
+          AddRow { kind: "clock"; label: "clock"; hint: "the time, the date and the alarm" }
+          AddRow { kind: "battery"; label: "battery & system"; hint: "charge, memory and disk" }
+          AddRow { kind: "media"; label: "now playing"; hint: "what is playing, with controls" }
+          AddRow { kind: "note"; label: "note"; hint: "markdown into a folder of the phone" }
+          Row {
+            padding: [0, 12, 0, 4]
+            align: center
+            Text { text: full ? "the canvas has 48 items" : "widgets from the store"; fontSize: 9; color: muted; weight: 1; maxLines: 1 }
+            Text { text: "store →"; fontSize: 9; color: accent; maxLines: 1; onTap: launcher("store") }
+          }
+        }
+      }
+    }
+
+    // The app picker: an icon to put on the canvas, or the apps of a new folder.
+    if pickKind != "" {
+      Box {
+        fill: true
+        background: alpha(background, 0.6)
+        onTap: {
+          pickKind = ""
+          pickQ = ""
+        }
+      }
+      Box {
+        width: sw - 20
+        height: max(320, sh - top - inset - 174)
+        offset: [10, top + 54]
+        radius: 22 * corners
+        padding: [14, 10]
+        background: alpha(surface, 0.98)
+        frost: tileFrost
+        border: 1
+        borderColor: alpha(border, 0.6)
+        Column {
+          gap: 8
+          Row {
+            align: center
+            gap: 8
+            Column {
+              weight: 1
+              gap: 2
+              Text { text: pickKind == "app" ? "add an app" : "new folder"; fontSize: 15; color: foreground; maxLines: 1 }
+              Text { text: pickKind == "app" ? "an icon on the canvas, a tap opens it" : "pick apps · ${len(picked)}"; fontSize: 9; color: muted; maxLines: 1 }
+            }
+            Box {
+              width: 30
+              height: 30
+              align: center
+              radius: 15
+              onTap: {
+                pickKind = ""
+                pickQ = ""
+              }
+              Canvas {
+                let cx = width / 2
+                let cy = height / 2
+                let d = min(width, height) * 0.18
+                line(cx - d, cy - d, cx + d, cy + d, stroke: muted, width: 1.5, cap: round)
+                line(cx + d, cy - d, cx - d, cy + d, stroke: muted, width: 1.5, cap: round)
+              }
+            }
+          }
+          Input {
+            text: pickQ
+            placeholder: "search apps"
+            underline: false
+            fontSize: 12
+            color: foreground
+            onChange: pickQ = value
+          }
+          Column {
+            scroll: true
+            weight: 1
+            gap: 2
+            for a in found key a.key {
+              PickRow { a: a }
+            }
+            if len(found) == 0 {
+              Text { text: "nothing found"; fontSize: 11; color: muted; padding: [0, 12]; maxLines: 1 }
+            }
+          }
+          if pickKind == "folder" {
+            Box {
+              height: 42
+              radius: 14 * corners
+              background: len(picked) > 0 ? accent : alpha(muted, 0.14)
+              align: center
+              onTap: {
+                if len(picked) > 0 {
+                  let id = "c" + nextId
+                  let z = zTop + 1
+                  nextId = nextId + 1
+                  zTop = z
+                  items = items + [{id: id, kind: "folder", name: "folder", key: "", x: addX - 50 + (z % 3) * 10, y: addY - 54 + (z % 3) * 10, w: 100, h: 108, z: z, title: "", body: "", status: "", apps: picked}]
+                  picked = []
+                  pickKind = ""
+                  pickQ = ""
+                }
+              }
+              Text { text: len(picked) > 0 ? "create folder · ${len(picked)}" : "pick some apps"; fontSize: 12; color: len(picked) > 0 ? background : muted; maxLines: 1; fill: width; align: center }
+            }
+          }
+        }
+      }
+    }
+
+    // A folder opened: its apps in a grid; a tap opens one, a long press takes it out.
+    if openFolder != null {
+      Box {
+        fill: true
+        background: alpha(background, 0.6)
+        onTap: folderOpen = ""
+      }
+      Box {
+        width: sw - 40
+        offset: [20, top + 120]
+        radius: 22 * corners
+        padding: [16, 12]
+        background: alpha(surface, 0.98)
+        frost: tileFrost
+        border: 1
+        borderColor: alpha(border, 0.6)
+        Column {
+          gap: 12
+          Row {
+            align: center
+            gap: 8
+            Text { text: openFolder.name; fontSize: 13; color: foreground; weight: 1; maxLines: 1 }
+            Box {
+              width: 26
+              height: 26
+              align: center
+              radius: 13
+              onTap: folderOpen = ""
+              Canvas {
+                let cx = width / 2
+                let cy = height / 2
+                let d = min(width, height) * 0.2
+                line(cx - d, cy - d, cx + d, cy + d, stroke: muted, width: 1.5, cap: round)
+                line(cx + d, cy - d, cx - d, cy + d, stroke: muted, width: 1.5, cap: round)
+              }
+            }
+          }
+          if len(openFolder.apps) == 0 {
+            Text { text: "empty: drag an app icon onto the folder"; fontSize: 10; color: muted; maxLines: 2 }
+          } else {
+            Grid {
+              columns: 4
+              gap: 12
+              for p in openFolder.apps key p.key {
+                Column {
+                  gap: 5
+                  align: center
+                  onTap: {
+                    if p.key != "" {
+                      open(p.key)
+                      folderOpen = ""
+                    }
+                  }
+                  onLongPress: {
+                    haptic()
+                    items = items.map(o => o.id == folderOpen ? merge(o, {apps: o.apps.filter(q => q.key != p.key)}) : o)
+                  }
+                  AppIcon { k: p.key; n: p.name; s: 46 }
+                  Text { text: p.name; fontSize: 8; color: alpha(foreground, 0.9); maxLines: 1; align: center }
+                }
+              }
+            }
+          }
+          Text { text: "a long press takes it out"; fontSize: 8; color: muted; maxLines: 1 }
+        }
+      }
+    }
+  }
+}
