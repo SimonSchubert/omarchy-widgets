@@ -1,0 +1,2928 @@
+app "Apple TV" {
+  meta {
+    owl: 29
+    description: "Pixelated Apple TV remote via pyatv: touchpad swipe & click, playback, volume, power, TV keyboard, app launcher, and 4-digit PIN pairing."
+    version: "1.0"
+    license: "MIT"
+    category: "media"
+  }
+
+  requires { pacman: ["python", "uv", "curl", "iproute2"] }
+
+  title: ""
+  edge: true
+  back: view != "remote"
+  onBack: {
+    if pairingActive { run("bash ~/.local/share/omalauncher-atv/ctl.sh pair_cancel") }
+    awaitingPair = false
+    view = "remote"
+  }
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <rect x="20" y="20" width="216" height="216" rx="40" fill="#1F2335"/>
+    <g shape-rendering="crispEdges">
+      <rect x="86" y="42" width="96" height="184" fill="#11121B"/>
+      <rect x="78" y="50" width="112" height="168" fill="#11121B"/>
+      <rect x="80" y="32" width="96" height="192" fill="#414868"/>
+      <rect x="72" y="40" width="112" height="176" fill="#414868"/>
+      <rect x="80" y="32" width="88" height="8" fill="#6873A0"/>
+      <rect x="72" y="40" width="8" height="168" fill="#6873A0"/>
+      <rect x="176" y="40" width="8" height="176" fill="#292E42"/>
+      <rect x="80" y="216" width="96" height="8" fill="#292E42"/>
+      <rect x="156" y="44" width="12" height="12" fill="#F7768E"/>
+      <rect x="104" y="56" width="48" height="80" fill="currentColor"/>
+      <rect x="96" y="64" width="64" height="64" fill="currentColor"/>
+      <rect x="88" y="72" width="80" height="48" fill="currentColor"/>
+      <rect x="104" y="64" width="48" height="64" fill="#16161E"/>
+      <rect x="96" y="72" width="64" height="48" fill="#16161E"/>
+      <rect x="124" y="68" width="8" height="8" fill="#C0CAF5"/>
+      <rect x="124" y="116" width="8" height="8" fill="#C0CAF5"/>
+      <rect x="100" y="92" width="8" height="8" fill="#C0CAF5"/>
+      <rect x="148" y="92" width="8" height="8" fill="#C0CAF5"/>
+      <rect x="116" y="84" width="24" height="24" fill="#292E42"/>
+      <rect x="120" y="88" width="16" height="16" fill="#3B4261"/>
+      <rect x="88" y="148" width="28" height="24" fill="#1A1B26"/>
+      <rect x="96" y="156" width="12" height="8" fill="#C0CAF5"/>
+      <rect x="140" y="148" width="28" height="24" fill="#1A1B26"/>
+      <rect x="146" y="154" width="16" height="12" fill="#C0CAF5"/>
+      <rect x="150" y="158" width="8" height="4" fill="#1A1B26"/>
+      <rect x="88" y="182" width="28" height="24" fill="#1A1B26"/>
+      <rect x="96" y="188" width="6" height="12" fill="currentColor"/>
+      <rect x="102" y="190" width="4" height="8" fill="currentColor"/>
+      <rect x="106" y="192" width="4" height="4" fill="currentColor"/>
+      <rect x="140" y="182" width="28" height="24" fill="#1A1B26"/>
+      <rect x="144" y="192" width="8" height="4" fill="#9AA5CE"/>
+      <rect x="156" y="192" width="8" height="4" fill="#C0CAF5"/>
+      <rect x="158" y="190" width="4" height="8" fill="#C0CAF5"/>
+    </g>
+  </svg>"""
+
+  // Self-contained helper installer & heartbeat: writes ctl.sh and daemon.py on first run (no external script downloads).
+  let bootstrap = "import os, pathlib, subprocess, sys; d=pathlib.Path.home()/'.local/share/omalauncher-atv'; d.mkdir(parents=True, exist_ok=True, mode=0o700); c, p = d/'ctl.sh', d/'daemon.py'; (c.write_text(sys.argv[1]), os.chmod(c, 0o700)) if (not c.exists() or c.read_text() != sys.argv[1]) else None; changed = (not p.exists() or p.read_text() != sys.argv[2]); (p.write_text(sys.argv[2]), os.chmod(p, 0o700)) if changed else None; sock = pathlib.Path('/tmp/omalauncher-atv.sock'); (subprocess.run(['curl','-sf','--max-time','1','--unix-socket',str(sock),'-X','POST','http://localhost/shutdown'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if (changed and sock.exists()) else None); r = subprocess.run(['bash', str(c), 'ping'], capture_output=True, text=True); print(r.stdout.strip() or 'ok')"
+  let ctlSrc = """#!/usr/bin/env bash
+set -eo pipefail
+
+APP_DIR="$HOME/.local/share/omalauncher-atv"
+VENV="$APP_DIR/venv"
+DAEMON="$APP_DIR/daemon.py"
+SOCK="/tmp/omalauncher-atv.sock"
+LOG_DIR="$HOME/.cache/omalauncher-atv"
+LOG_FILE="$LOG_DIR/daemon.log"
+
+ensure_daemon() {
+  if [ -S "$SOCK" ] && curl -sf --max-time 1 --unix-socket "$SOCK" http://localhost/ping >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "$LOG_DIR"
+  if [ ! -x "$VENV/bin/python" ]; then
+    printf '{"ready":false,"status":"scanning","message":"INSTALLING PYATV...","lan_blocked":false,"connected":false,"device":null,"playing":{"state":"idle","title":"","artist":"","app":"","position":0,"total":0},"keyboard_focused":false,"devices":[],"pairing":{"active":false,"busy":false,"device_id":"","device_name":"","protocol":"","error":""},"apps":[],"manual_hosts":[]}' > "$LOG_DIR/state.json.tmp" && mv "$LOG_DIR/state.json.tmp" "$LOG_DIR/state.json"
+    (uv venv --python 3.13 "$VENV" || uv venv "$VENV") >>"$LOG_FILE" 2>&1
+    uv pip install --python "$VENV/bin/python" pyatv "srptools<2" >>"$LOG_FILE" 2>&1
+  fi
+  nohup "$VENV/bin/python" "$DAEMON" </dev/null >>"$LOG_FILE" 2>&1 &
+  for _ in $(seq 1 30); do
+    if [ -S "$SOCK" ] && curl -sf --max-time 1 --unix-socket "$SOCK" http://localhost/ping >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 0
+}
+
+cmd="$1"
+[ -n "$cmd" ] || cmd="ping"
+shift || true
+arg="$1"
+
+ensure_daemon
+
+case "$cmd" in
+  ping)
+    curl -sf --max-time 2 --unix-socket "$SOCK" http://localhost/ping >/dev/null 2>&1 || true
+    echo "ok"
+    ;;
+  key)
+    curl -sf --max-time 3 --unix-socket "$SOCK" -G --data-urlencode "k=$arg" http://localhost/cmd >/dev/null 2>&1 || true
+    ;;
+  scan)
+    curl -sf --max-time 3 --unix-socket "$SOCK" -X POST http://localhost/scan >/dev/null 2>&1 || true
+    ;;
+  add)
+    curl -sf --max-time 10 --unix-socket "$SOCK" -G --data-urlencode "host=$arg" http://localhost/add >/dev/null 2>&1 || true
+    ;;
+  connect)
+    curl -sf --max-time 15 --unix-socket "$SOCK" -G --data-urlencode "id=$arg" http://localhost/connect >/dev/null 2>&1 || true
+    ;;
+  disconnect)
+    curl -sf --max-time 3 --unix-socket "$SOCK" -X POST http://localhost/disconnect >/dev/null 2>&1 || true
+    ;;
+  pair_start)
+    curl -sf --max-time 15 --unix-socket "$SOCK" -G --data-urlencode "id=$arg" http://localhost/pair/start >/dev/null 2>&1 || true
+    ;;
+  pair_pin)
+    curl -sf --max-time 20 --unix-socket "$SOCK" -G --data-urlencode "code=$arg" http://localhost/pair/pin >/dev/null 2>&1 || true
+    ;;
+  pair_cancel)
+    curl -sf --max-time 3 --unix-socket "$SOCK" -X POST http://localhost/pair/cancel >/dev/null 2>&1 || true
+    ;;
+  text_set)
+    curl -sf --max-time 5 --unix-socket "$SOCK" -G --data-urlencode "t=$arg" http://localhost/text/set >/dev/null 2>&1 || true
+    ;;
+  text_clear)
+    curl -sf --max-time 5 --unix-socket "$SOCK" -X POST http://localhost/text/clear >/dev/null 2>&1 || true
+    ;;
+  apps)
+    curl -sf --max-time 5 --unix-socket "$SOCK" -X POST http://localhost/apps >/dev/null 2>&1 || true
+    ;;
+  launch)
+    curl -sf --max-time 5 --unix-socket "$SOCK" -G --data-urlencode "id=$arg" http://localhost/launch >/dev/null 2>&1 || true
+    ;;
+esac
+"""
+  let daemonSrc = """#!/usr/bin/env python3
+# Persistent low-latency Apple TV Remote daemon using pyatv.
+
+import asyncio
+import errno
+import ipaddress
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pyatv
+from pyatv.const import (
+    DeviceState,
+    FeatureName,
+    FeatureState,
+    InputAction,
+    KeyboardFocusState,
+    PairingRequirement,
+    PowerState,
+    Protocol,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stderr,
+)
+LOG = logging.getLogger("omalauncher-atv")
+from pyatv.interface import (
+    AudioListener,
+    DeviceListener,
+    KeyboardListener,
+    PowerListener,
+    PushListener,
+)
+from pyatv.storage.file_storage import FileStorage
+
+SOCK_PATH = Path("/tmp/omalauncher-atv.sock")
+CACHE_DIR = Path.home() / ".cache" / "omalauncher-atv"
+STATE_FILE = CACHE_DIR / "state.json"
+CONF_DIR = Path.home() / ".config" / "omalauncher"
+CONF_FILE = CONF_DIR / "atv-remote.json"
+IDLE_TIMEOUT = 300  # seconds without heartbeat/command before auto-exit
+
+
+def _proto_name(proto: Protocol) -> str:
+    return proto.name.lower()
+
+
+def _power_str(state: PowerState) -> str:
+    if state == PowerState.On:
+        return "on"
+    if state == PowerState.Off:
+        return "off"
+    return "unknown"
+
+
+def _play_str(state: DeviceState) -> str:
+    if state == DeviceState.Playing:
+        return "playing"
+    if state == DeviceState.Paused:
+        return "paused"
+    if state == DeviceState.Loading:
+        return "loading"
+    if state == DeviceState.Seeking:
+        return "seeking"
+    return "idle"
+
+
+class ATVListeners(PushListener, PowerListener, KeyboardListener, AudioListener, DeviceListener):
+    def __init__(self, daemon: "ATVDaemon"):
+        self.daemon = daemon
+
+    def playstatus_update(self, updater, playstatus) -> None:
+        self.daemon.on_playstatus(playstatus)
+
+    def playstatus_error(self, updater, exception: Exception) -> None:
+        pass
+
+    def powerstate_update(self, old_state: PowerState, new_state: PowerState) -> None:
+        self.daemon.power_state = _power_str(new_state)
+        self.daemon.write_state()
+
+    def focusstate_update(
+        self, old_state: KeyboardFocusState, new_state: KeyboardFocusState
+    ) -> None:
+        self.daemon.keyboard_focused = new_state == KeyboardFocusState.Focused
+        self.daemon.write_state()
+
+    def volume_update(self, old_level: float, new_level: float) -> None:
+        self.daemon.volume = round(new_level)
+        self.daemon.write_state()
+
+    def volume_device_update(self, output_device, old_level: float, new_level: float) -> None:
+        pass
+
+    def outputdevices_update(self, old_devices, new_devices) -> None:
+        pass
+
+    def connection_lost(self, exception: Exception) -> None:
+        self.daemon.on_disconnect(f"LOST LINK: {exception}")
+
+    def connection_closed(self) -> None:
+        self.daemon.on_disconnect("DISCONNECTED")
+
+
+class ATVDaemon:
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop
+        self.storage: Optional[FileStorage] = None
+        self.atv = None
+        self.active_config = None
+        self.configs: Dict[str, Any] = {}
+        self.paired_ids: Dict[str, bool] = {}
+        self.pairing_handler = None
+        self.pairing_device_id = ""
+        self.pairing_device_name = ""
+        self.pairing_proto = ""
+        self.pairing_error = ""
+        self.pairing_busy = False
+
+        self.status = "idle"
+        self.message = "SELECT APPLE TV"
+        self.lan_blocked = False
+        self.power_state = "unknown"
+        self.volume: Optional[int] = None
+        self.keyboard_focused = False
+        self.playing: Dict[str, Any] = {
+            "state": "idle",
+            "title": "",
+            "artist": "",
+            "app": "",
+            "position": 0,
+            "total": 0,
+        }
+        self.apps: List[Dict[str, str]] = []
+        self.last_cmd = ""
+        self.last_cmd_at = 0.0
+        self.last_activity = time.monotonic()
+        self.conf = self._load_conf()
+        self.listeners = ATVListeners(self)
+        self._scan_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+
+    def _load_conf(self) -> Dict[str, Any]:
+        try:
+            if CONF_FILE.exists():
+                return json.loads(CONF_FILE.read_text())
+        except Exception:
+            pass
+        return {"last_id": "", "last_address": "", "last_name": "", "manual_hosts": []}
+
+    def _save_conf(self) -> None:
+        try:
+            CONF_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = CONF_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.conf, indent=2))
+            os.replace(tmp, CONF_FILE)
+        except Exception:
+            pass
+
+    def _device_id(self, cfg) -> str:
+        return str(cfg.identifier or cfg.address)
+
+    def _serialize_devices(self) -> List[Dict[str, Any]]:
+        out = []
+        for dev_id, cfg in self.configs.items():
+            protos = [_proto_name(s.protocol) for s in cfg.services]
+            model = ""
+            try:
+                model = str(cfg.device_info.model_str or cfg.device_info.model.name)
+            except Exception:
+                model = "Apple TV"
+            out.append(
+                {
+                    "id": dev_id,
+                    "name": cfg.name or str(cfg.address),
+                    "address": str(cfg.address),
+                    "model": model,
+                    "paired": bool(self.paired_ids.get(dev_id, False)),
+                    "protocols": protos,
+                }
+            )
+        out.sort(key=lambda d: (not d["paired"], d["name"].lower()))
+        return out
+
+    def write_state(self) -> None:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        dev_info = None
+        if self.active_config is not None:
+            dev_id = self._device_id(self.active_config)
+            model = "Apple TV"
+            try:
+                model = str(
+                    self.active_config.device_info.model_str
+                    or self.active_config.device_info.model.name
+                )
+            except Exception:
+                pass
+            dev_info = {
+                "id": dev_id,
+                "name": self.active_config.name or str(self.active_config.address),
+                "address": str(self.active_config.address),
+                "model": model,
+                "power": self.power_state,
+                "volume": self.volume,
+            }
+        elif self.conf.get("last_name"):
+            dev_info = {
+                "id": self.conf.get("last_id", ""),
+                "name": self.conf.get("last_name", "Apple TV"),
+                "address": self.conf.get("last_address", ""),
+                "model": "Apple TV",
+                "power": "unknown",
+                "volume": None,
+            }
+
+        payload = {
+            "ready": True,
+            "status": self.status,
+            "message": self.message,
+            "lan_blocked": self.lan_blocked,
+            "connected": self.atv is not None,
+            "device": dev_info,
+            "playing": self.playing,
+            "keyboard_focused": self.keyboard_focused,
+            "devices": self._serialize_devices(),
+            "pairing": {
+                "active": self.pairing_handler is not None,
+                "busy": self.pairing_busy,
+                "device_id": self.pairing_device_id,
+                "device_name": self.pairing_device_name,
+                "protocol": self.pairing_proto,
+                "error": self.pairing_error,
+            },
+            "apps": self.apps,
+            "manual_hosts": self.conf.get("manual_hosts", []),
+            "last_cmd": self.last_cmd,
+            "last_cmd_at": int(self.last_cmd_at),
+            "updated_at": int(time.time()),
+        }
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")))
+        os.replace(tmp, STATE_FILE)
+
+    def on_playstatus(self, playstatus) -> None:
+        app_name = ""
+        try:
+            if self.atv and self.atv.metadata and self.atv.metadata.app:
+                app_name = self.atv.metadata.app.name or ""
+        except Exception:
+            pass
+        self.playing = {
+            "state": _play_str(playstatus.device_state),
+            "title": playstatus.title or "",
+            "artist": playstatus.artist or "",
+            "app": app_name,
+            "position": int(playstatus.position or 0),
+            "total": int(playstatus.total_time or 0),
+        }
+        self.write_state()
+
+    def on_disconnect(self, reason: str) -> None:
+        self.atv = None
+        self.keyboard_focused = False
+        self.status = "idle"
+        self.message = reason[:40]
+        self.write_state()
+
+    def _is_controllable_tv(self, cfg) -> bool:
+        # Return True for Apple TVs (devices with Companion/MRP/DMAP remote control).
+        for svc in cfg.services:
+            if svc.protocol in (Protocol.MRP, Protocol.DMAP):
+                return True
+            if svc.protocol == Protocol.Companion and svc.pairing != PairingRequirement.Unsupported:
+                return True
+        return False
+
+    async def _check_paired(self, cfg) -> bool:
+        if not self.storage:
+            return False
+        try:
+            settings = await self.storage.get_settings(cfg)
+            for p in (
+                settings.protocols.companion,
+                settings.protocols.mrp,
+                settings.protocols.dmap,
+            ):
+                if getattr(p, "credentials", None):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _check_lan_access(self) -> bool:
+        # Return True if LAN/multicast UDP packets are permitted, False if blocked with EPERM.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.sendto(bytes([0]), ("224.0.0.251", 5353))
+            return True
+        except PermissionError:
+            return False
+        except OSError as exc:
+            if exc.errno == errno.EPERM:
+                return False
+            return True
+        finally:
+            s.close()
+
+    def _local_subnets(self) -> List[ipaddress.IPv4Network]:
+        # Find active non-loopback, non-CGNAT IPv4 LAN subnets (e.g. wlan0 /24).
+        nets: List[ipaddress.IPv4Network] = []
+        try:
+            out = subprocess.check_output(
+                ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                iface = parts[1]
+                cidr = parts[3]
+                if iface.startswith(("tun", "wg", "tailscale", "rmnet", "dummy")):
+                    continue
+                try:
+                    iface_net = ipaddress.IPv4Interface(cidr).network
+                    if iface_net.is_private and iface_net.prefixlen >= 22:
+                        # Cap probe at /24 around our host IP to keep scan fast (<1s)
+                        if iface_net.prefixlen < 24:
+                            host_ip = ipaddress.IPv4Interface(cidr).ip
+                            iface_net = ipaddress.IPv4Network(f"{host_ip}/24", strict=False)
+                        if iface_net not in nets:
+                            nets.append(iface_net)
+                except ValueError:
+                    continue
+        except Exception:
+            pass
+        return nets
+
+    async def _probe_airplay_hosts(self) -> List[str]:
+        # Fast parallel TCP probe for AirPlay port 7000 on local Wi-Fi /24.
+        nets = self._local_subnets()
+        if not nets:
+            return []
+
+        sem = asyncio.Semaphore(64)
+
+        async def probe(ip: str) -> Optional[str]:
+            async with sem:
+                try:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(ip, 7000), timeout=0.45
+                    )
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                    return ip
+                except Exception:
+                    return None
+
+        tasks = [probe(str(ip)) for net in nets for ip in net.hosts()]
+        results = await asyncio.gather(*tasks)
+        return [ip for ip in results if ip]
+
+    async def scan(self, extra_hosts: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        async with self._scan_lock:
+            prev_status = self.status
+            if self.atv is None:
+                self.status = "scanning"
+                self.message = "SCANNING LAN..."
+                self.write_state()
+
+            lan_ok = self._check_lan_access()
+            self.lan_blocked = not lan_ok
+
+            found = []
+            if lan_ok:
+                try:
+                    found = await pyatv.scan(self.loop, timeout=3, storage=self.storage)
+                except Exception:
+                    found = []
+
+            hosts = list(self.conf.get("manual_hosts", []))
+            if extra_hosts:
+                for h in extra_hosts:
+                    h = h.strip()
+                    if h and h not in hosts:
+                        hosts.append(h)
+
+            # Fallback: if mDNS multicast found nothing but LAN is reachable, probe TCP 7000
+            if lan_ok and not found:
+                try:
+                    probed = await self._probe_airplay_hosts()
+                    for h in probed:
+                        if h not in hosts:
+                            hosts.append(h)
+                except Exception:
+                    pass
+
+            if hosts:
+                try:
+                    direct = await pyatv.scan(
+                        self.loop, hosts=hosts, timeout=3, storage=self.storage
+                    )
+                    by_id = {self._device_id(c): c for c in found}
+                    for c in direct:
+                        by_id[self._device_id(c)] = c
+                    found = list(by_id.values())
+                except Exception:
+                    pass
+
+            for cfg in found:
+                if not self._is_controllable_tv(cfg):
+                    continue
+                dev_id = self._device_id(cfg)
+                self.configs[dev_id] = cfg
+                self.paired_ids[dev_id] = await self._check_paired(cfg)
+
+            if self.atv is None:
+                if self.configs:
+                    self.status = "idle"
+                    self.message = f"FOUND {len(self.configs)} DEVICE" + (
+                        "S" if len(self.configs) != 1 else ""
+                    )
+                elif self.lan_blocked:
+                    self.status = "error"
+                    self.message = "LAN BLOCKED BY ANDROID/VPN"
+                else:
+                    self.status = prev_status if prev_status == "error" else "idle"
+                    self.message = "NO APPLE TV FOUND"
+            self.write_state()
+            return self._serialize_devices()
+
+    async def add_host(self, host: str) -> Dict[str, Any]:
+        host = host.strip()
+        if not host:
+            return {"ok": False, "error": "empty host"}
+        hosts = self.conf.get("manual_hosts", [])
+        if host not in hosts:
+            hosts.append(host)
+            self.conf["manual_hosts"] = hosts[-8:]
+            self._save_conf()
+        await self.scan(extra_hosts=[host])
+        for dev_id, cfg in self.configs.items():
+            if str(cfg.address) == host:
+                if self.paired_ids.get(dev_id):
+                    await self.connect(dev_id)
+                return {"ok": True, "id": dev_id, "paired": self.paired_ids.get(dev_id, False)}
+        self.message = f"NO TV AT {host}"
+        self.write_state()
+        return {"ok": False, "error": f"no Apple TV at {host}"}
+
+    async def disconnect(self) -> None:
+        if self.atv is not None:
+            try:
+                self.atv.push_updater.stop()
+            except Exception:
+                pass
+            try:
+                self.atv.close()
+            except Exception:
+                pass
+            self.atv = None
+        self.keyboard_focused = False
+        self.power_state = "unknown"
+        self.playing = {
+            "state": "idle",
+            "title": "",
+            "artist": "",
+            "app": "",
+            "position": 0,
+            "total": 0,
+        }
+        self.status = "idle"
+        self.message = "DISCONNECTED"
+        self.write_state()
+
+    async def connect(self, dev_id: str) -> Dict[str, Any]:
+        async with self._connect_lock:
+            cfg = self.configs.get(dev_id)
+            if cfg is None:
+                # Try matching by address
+                for k, c in self.configs.items():
+                    if str(c.address) == dev_id:
+                        cfg = c
+                        dev_id = k
+                        break
+            if cfg is None:
+                return {"ok": False, "error": "device not found"}
+
+            await self.disconnect()
+            self.status = "connecting"
+            self.active_config = cfg
+            self.message = f"LINKING {cfg.name.upper()[:14]}..."
+            self.write_state()
+
+            try:
+                atv = await pyatv.connect(cfg, self.loop, storage=self.storage)
+
+                # Verify a real remote-control protocol (Companion/MRP/DMAP) actually connected;
+                # AirPlay/RAOP alone succeed without opening a control session.
+                has_remote = any(
+                    atv.features.in_state(
+                        [FeatureState.Available, FeatureState.Unknown], feat
+                    )
+                    for feat in (FeatureName.Select, FeatureName.Menu, FeatureName.Up)
+                )
+                if not has_remote:
+                    try:
+                        atv.close()
+                    except Exception:
+                        pass
+                    self.atv = None
+                    self.paired_ids[dev_id] = False
+                    self.status = "error"
+                    self.message = "NEEDS PAIRING"
+                    self.write_state()
+                    LOG.warning("Connected to %s without remote-control protocol; needs pairing", cfg.name)
+                    return {"ok": False, "error": "needs pairing"}
+
+                self.atv = atv
+                self.active_config = cfg
+                self.conf["last_id"] = dev_id
+                self.conf["last_address"] = str(cfg.address)
+                self.conf["last_name"] = cfg.name or str(cfg.address)
+                self._save_conf()
+                LOG.info("Connected to %s (%s)", cfg.name, cfg.address)
+
+                atv.listener = self.listeners
+                try:
+                    atv.power.listener = self.listeners
+                    self.power_state = _power_str(atv.power.power_state)
+                except Exception:
+                    pass
+                try:
+                    atv.keyboard.listener = self.listeners
+                    self.keyboard_focused = (
+                        atv.keyboard.text_focus_state == KeyboardFocusState.Focused
+                    )
+                except Exception:
+                    pass
+                try:
+                    atv.audio.listener = self.listeners
+                    if atv.audio.volume is not None:
+                        self.volume = round(atv.audio.volume)
+                except Exception:
+                    pass
+                try:
+                    atv.push_updater.listener = self.listeners
+                    atv.push_updater.start()
+                except Exception:
+                    pass
+
+                self.status = "connected"
+                self.message = f"READY · {cfg.name.upper()[:16]}"
+                self.write_state()
+                asyncio.create_task(self._refresh_apps_bg())
+                return {"ok": True}
+            except Exception as exc:
+                LOG.exception("Failed to connect to %s", cfg.name)
+                self.atv = None
+                self.status = "error"
+                msg = str(exc)
+                if "AuthenticationError" in type(exc).__name__ or "auth" in msg.lower():
+                    self.message = "NEEDS PAIRING"
+                else:
+                    self.message = f"ERR: {msg[:24].upper()}"
+                self.write_state()
+                return {"ok": False, "error": msg}
+
+    async def _refresh_apps_bg(self) -> None:
+        if not self.atv:
+            return
+        try:
+            app_list = await self.atv.apps.app_list()
+            self.apps = sorted(
+                [{"id": a.identifier, "name": a.name} for a in app_list if a.name],
+                key=lambda x: x["name"].lower(),
+            )
+            self.write_state()
+        except Exception:
+            pass
+
+    async def pair_start(self, dev_id: str, proto_str: str = "") -> Dict[str, Any]:
+        cfg = self.configs.get(dev_id)
+        if cfg is None:
+            return {"ok": False, "error": "device not found"}
+
+        await self.pair_cancel()
+
+        pairable = [
+            s.protocol
+            for s in cfg.services
+            if s.pairing != PairingRequirement.Unsupported
+        ]
+        proto = None
+        if proto_str:
+            for p in pairable:
+                if _proto_name(p) == proto_str.lower():
+                    proto = p
+                    break
+        if proto is None:
+            for pref in (Protocol.Companion, Protocol.MRP, Protocol.DMAP, Protocol.AirPlay):
+                if pref in pairable:
+                    proto = pref
+                    break
+        if proto is None:
+            self.pairing_error = "DEVICE DOES NOT SUPPORT REMOTE PAIRING"
+            self.status = "error"
+            self.message = "PAIR UNSUPPORTED"
+            self.write_state()
+            return {"ok": False, "error": "no pairable protocol"}
+
+        try:
+            LOG.info("Starting %s pairing with %s (%s)", proto.name, cfg.name, cfg.address)
+            handler = await pyatv.pair(cfg, proto, self.loop, storage=self.storage)
+            await handler.begin()
+            self.pairing_handler = handler
+            self.pairing_busy = False
+            self.pairing_device_id = dev_id
+            self.pairing_device_name = cfg.name or str(cfg.address)
+            self.pairing_proto = _proto_name(proto)
+            self.pairing_error = ""
+            self.status = "pairing"
+            self.message = "ENTER 4-DIGIT TV PIN"
+            self.write_state()
+            return {"ok": True, "protocol": self.pairing_proto}
+        except Exception as exc:
+            LOG.exception("pair_start failed for %s", cfg.name)
+            self.pairing_handler = None
+            self.pairing_busy = False
+            self.pairing_error = str(exc)[:60]
+            self.status = "error"
+            self.message = "PAIR FAILED"
+            self.write_state()
+            return {"ok": False, "error": str(exc)}
+
+    async def pair_pin(self, code: str) -> Dict[str, Any]:
+        if not self.pairing_handler:
+            return {"ok": False, "error": "no active pairing"}
+        code = code.strip()
+        self.pairing_busy = True
+        self.pairing_error = ""
+        self.message = "VERIFYING PIN..."
+        self.write_state()
+        try:
+            self.pairing_handler.pin(code)
+            await self.pairing_handler.finish()
+            has_paired = self.pairing_handler.has_paired
+            await self.pairing_handler.close()
+            self.pairing_handler = None
+            if not has_paired:
+                self.pairing_busy = False
+                self.pairing_error = "WRONG PIN — TAP DEVICE TO RETRY"
+                self.status = "error"
+                self.message = "WRONG PIN"
+                self.write_state()
+                return {"ok": False, "error": "pairing did not complete"}
+            if self.storage:
+                await self.storage.save()
+                LOG.info("Saved pairing credentials for %s", self.pairing_device_name)
+            dev_id = self.pairing_device_id
+            self.paired_ids[dev_id] = True
+            self.pairing_error = ""
+            self.message = "PAIRED! CONNECTING..."
+            self.write_state()
+            res = await self.connect(dev_id)
+            self.pairing_busy = False
+            if not res.get("ok"):
+                self.pairing_error = f"PAIRED, LINK ERR: {res.get('error', '')[:40]}"
+            self.write_state()
+            return res
+        except Exception as exc:
+            LOG.exception("pair_pin failed for %s", self.pairing_device_name)
+            self.pairing_busy = False
+            self.pairing_error = str(exc)[:60]
+            try:
+                if self.pairing_handler:
+                    await self.pairing_handler.close()
+            except Exception:
+                pass
+            self.pairing_handler = None
+            self.status = "error"
+            self.message = "PAIRING ERROR"
+            self.write_state()
+            return {"ok": False, "error": str(exc)}
+
+    async def pair_cancel(self, clear_error: bool = True) -> None:
+        if self.pairing_handler:
+            try:
+                await self.pairing_handler.close()
+            except Exception:
+                pass
+            self.pairing_handler = None
+        self.pairing_busy = False
+        if clear_error:
+            self.pairing_error = ""
+        if self.atv is None and self.status == "pairing":
+            self.status = "idle"
+            self.message = "PAIRING CANCELLED"
+        self.write_state()
+
+    async def _ensure_connected(self) -> bool:
+        if self.atv is not None:
+            return True
+        target = ""
+        if self.active_config is not None:
+            dev_id = self._device_id(self.active_config)
+            if self.paired_ids.get(dev_id):
+                target = dev_id
+        if not target:
+            last_id = self.conf.get("last_id", "")
+            if last_id and last_id in self.configs and self.paired_ids.get(last_id):
+                target = last_id
+        if not target:
+            return False
+        res = await self.connect(target)
+        return bool(res.get("ok"))
+
+    async def _dispatch_key(self, key: str) -> None:
+        rc = self.atv.remote_control
+        if key == "up":
+            await rc.up()
+        elif key == "down":
+            await rc.down()
+        elif key == "left":
+            await rc.left()
+        elif key == "right":
+            await rc.right()
+        elif key == "select":
+            await rc.select()
+        elif key == "select_hold":
+            await rc.select(InputAction.Hold)
+        elif key == "menu":
+            await rc.menu()
+        elif key == "top_menu":
+            try:
+                await rc.top_menu()
+            except Exception:
+                await rc.menu(InputAction.Hold)
+        elif key == "home":
+            await rc.home()
+        elif key in ("home_hold", "control_center"):
+            try:
+                await rc.home_hold()
+            except Exception:
+                await rc.control_center()
+        elif key == "play_pause":
+            await rc.play_pause()
+        elif key == "play":
+            await rc.play()
+        elif key == "pause":
+            await rc.pause()
+        elif key == "skip_backward":
+            try:
+                await rc.skip_backward(10)
+            except Exception:
+                await rc.left()
+        elif key == "skip_forward":
+            try:
+                await rc.skip_forward(10)
+            except Exception:
+                await rc.right()
+        elif key == "previous":
+            await rc.previous()
+        elif key == "next":
+            await rc.next()
+        elif key == "volume_up":
+            try:
+                await self.atv.audio.volume_up()
+            except Exception:
+                await rc.volume_up()
+        elif key == "volume_down":
+            try:
+                await self.atv.audio.volume_down()
+            except Exception:
+                await rc.volume_down()
+        elif key == "channel_up":
+            await rc.channel_up()
+        elif key == "channel_down":
+            await rc.channel_down()
+        elif key == "screensaver":
+            await rc.screensaver()
+        elif key == "guide":
+            await rc.guide()
+        elif key == "power_toggle":
+            if self.power_state == "off":
+                await self.atv.power.turn_on()
+            else:
+                await self.atv.power.turn_off()
+        elif key == "turn_on":
+            await self.atv.power.turn_on()
+        elif key == "turn_off":
+            await self.atv.power.turn_off()
+        else:
+            raise ValueError(f"unknown key {key}")
+
+    async def send_cmd(self, key: str) -> Dict[str, Any]:
+        self.last_cmd = key
+        self.last_cmd_at = time.time()
+        if self.atv is None and not await self._ensure_connected():
+            self.message = "NOT CONNECTED"
+            self.write_state()
+            return {"ok": False, "error": "not connected"}
+
+        try:
+            await self._dispatch_key(key)
+            self.message = f"SENT · {key.upper().replace('_', ' ')}"
+            self.write_state()
+            return {"ok": True}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            LOG.warning("Command %s failed (%s); attempting one reconnect", key, exc)
+            if self.active_config is not None:
+                dev_id = self._device_id(self.active_config)
+                if self.paired_ids.get(dev_id):
+                    reconn = await self.connect(dev_id)
+                    if reconn.get("ok"):
+                        try:
+                            await self._dispatch_key(key)
+                            self.message = f"SENT · {key.upper().replace('_', ' ')}"
+                            self.write_state()
+                            return {"ok": True}
+                        except Exception as exc2:
+                            exc = exc2
+            LOG.error("Command %s failed: %s", key, exc)
+            self.message = f"CMD ERR: {str(exc)[:22].upper()}"
+            self.write_state()
+            return {"ok": False, "error": str(exc)}
+
+    async def text_set(self, text: str) -> Dict[str, Any]:
+        if not self.atv:
+            return {"ok": False, "error": "not connected"}
+        try:
+            await self.atv.keyboard.text_set(text)
+            self.message = "TEXT SENT"
+            self.write_state()
+            return {"ok": True}
+        except Exception as exc:
+            self.message = "TEXT ERR"
+            self.write_state()
+            return {"ok": False, "error": str(exc)}
+
+    async def text_clear(self) -> Dict[str, Any]:
+        if not self.atv:
+            return {"ok": False, "error": "not connected"}
+        try:
+            await self.atv.keyboard.text_clear()
+            self.message = "TEXT CLEARED"
+            self.write_state()
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def launch_app(self, app_id: str) -> Dict[str, Any]:
+        if not self.atv:
+            return {"ok": False, "error": "not connected"}
+        try:
+            await self.atv.apps.launch_app(app_id)
+            self.message = "LAUNCHED APP"
+            self.write_state()
+            return {"ok": True}
+        except Exception as exc:
+            self.message = "LAUNCH ERR"
+            self.write_state()
+            return {"ok": False, "error": str(exc)}
+
+    async def handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.last_activity = time.monotonic()
+        try:
+            raw = await asyncio.wait_for(reader.read(8192), timeout=3)
+            if not raw:
+                return
+            crlf = bytes([13, 10])
+            crlf_str = chr(13) + chr(10)
+            head, _, body = raw.partition(crlf + crlf)
+            lines = head.decode("utf-8", errors="ignore").split(crlf_str)
+            if not lines:
+                return
+            parts = lines[0].split(" ")
+            if len(parts) < 2:
+                return
+            parsed = urllib.parse.urlsplit(parts[1])
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if body:
+                bqs = urllib.parse.parse_qs(body.decode("utf-8", errors="ignore"))
+                for k, v in bqs.items():
+                    qs.setdefault(k, v)
+
+            def q(name: str, default: str = "") -> str:
+                vals = qs.get(name)
+                return vals[0] if vals else default
+
+            resp: Dict[str, Any] = {"ok": True}
+            if path == "/ping":
+                resp = {"ok": True, "connected": self.atv is not None}
+            elif path == "/cmd":
+                resp = await self.send_cmd(q("k"))
+            elif path == "/scan":
+                asyncio.create_task(self.scan())
+                resp = {"ok": True}
+            elif path == "/add":
+                resp = await self.add_host(q("host"))
+            elif path == "/connect":
+                resp = await self.connect(q("id"))
+            elif path == "/disconnect":
+                await self.disconnect()
+            elif path == "/pair/start":
+                resp = await self.pair_start(q("id"), q("proto"))
+            elif path == "/pair/pin":
+                resp = await self.pair_pin(q("code"))
+            elif path == "/pair/cancel":
+                await self.pair_cancel()
+            elif path == "/text/set":
+                resp = await self.text_set(q("t"))
+            elif path == "/text/clear":
+                resp = await self.text_clear()
+            elif path == "/apps":
+                await self._refresh_apps_bg()
+                resp = {"ok": True, "count": len(self.apps)}
+            elif path == "/launch":
+                resp = await self.launch_app(q("id"))
+            elif path == "/shutdown":
+                self._stop_event.set()
+            else:
+                resp = {"ok": False, "error": "not found"}
+
+            data = json.dumps(resp).encode("utf-8")
+            hdr = (
+                "HTTP/1.1 200 OK"
+                + crlf_str
+                + "Content-Type: application/json"
+                + crlf_str
+                + "Connection: close"
+                + crlf_str
+                + f"Content-Length: {len(data)}"
+                + crlf_str
+                + crlf_str
+            ).encode("utf-8")
+            writer.write(hdr + data)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def idle_watchdog(self) -> None:
+        while not self._stop_event.is_set():
+            await asyncio.sleep(15)
+            if time.monotonic() - self.last_activity > IDLE_TIMEOUT:
+                self._stop_event.set()
+
+    async def run(self) -> None:
+        self.storage = FileStorage.default_storage(self.loop)
+        try:
+            await self.storage.load()
+        except Exception:
+            pass
+
+        if SOCK_PATH.exists():
+            try:
+                SOCK_PATH.unlink()
+            except Exception:
+                pass
+
+        server = await asyncio.start_unix_server(self.handle_client, path=str(SOCK_PATH))
+        os.chmod(SOCK_PATH, 0o600)
+        self.write_state()
+
+        watchdog = asyncio.create_task(self.idle_watchdog())
+
+        async def initial_scan_and_autoconnect():
+            await self.scan()
+            last_id = self.conf.get("last_id", "")
+            last_addr = self.conf.get("last_address", "")
+            target = ""
+            if last_id and last_id in self.configs and self.paired_ids.get(last_id):
+                target = last_id
+            elif last_addr:
+                for k, c in self.configs.items():
+                    if str(c.address) == last_addr and self.paired_ids.get(k):
+                        target = k
+                        break
+            if not target:
+                # Auto-connect if exactly one paired Apple TV is on the LAN
+                paired = [k for k, ok in self.paired_ids.items() if ok]
+                if len(paired) == 1:
+                    target = paired[0]
+            if target:
+                await self.connect(target)
+
+        asyncio.create_task(initial_scan_and_autoconnect())
+
+        try:
+            await self._stop_event.wait()
+        finally:
+            watchdog.cancel()
+            await self.pair_cancel(clear_error=False)
+            await self.disconnect()
+            server.close()
+            await server.wait_closed()
+            try:
+                if SOCK_PATH.exists():
+                    SOCK_PATH.unlink()
+            except Exception:
+                pass
+
+
+def main() -> None:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    daemon = ATVDaemon(loop)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, daemon._stop_event.set)
+        except NotImplementedError:
+            pass
+
+    try:
+        loop.run_until_complete(daemon.run())
+    finally:
+        loop.close()
+
+
+if __name__ == "__main__":
+    main()
+"""
+  source hb = cmd("python -c ${sh(bootstrap)} ${sh(ctlSrc)} ${sh(daemonSrc)}") every 30s timeout 120s
+  source atv = file("~/.cache/omalauncher-atv/state.json") json
+  source now = clock every 0.2s
+
+  // Pixel font matching Omalauncher's pixel face.
+  let press = "https://raw.githubusercontent.com/google/fonts/main/ofl/pressstart2p/PressStart2P-Regular.ttf"
+
+  // UI state
+  state view = "remote"          // remote | devices | keyboard | apps
+  state pressed = ""             // active pressed button key for instant tactile feedback
+  state padDragging = false
+  state padAccumX = 0
+  state padAccumY = 0
+  state padCursorX = 0
+  state padCursorY = 0
+  state padFlash = ""            // up | down | left | right | select
+  state padFlashAt = 0
+  state lastAction = ""
+  state lastActionAt = 0
+  state ipInput = ""
+  state pinCode = ""
+  state awaitingPair = false
+  state tvText = ""
+  state appQuery = ""
+
+  // Derived Apple TV state
+  let connected = atv.connected == true
+  let devName = atv.device.name ?? "APPLE TV"
+  let devPower = atv.device.power ?? "unknown"
+  let devVol = atv.device.volume
+  let statusStr = atv.status ?? "idle"
+  let lanBlocked = atv.lan_blocked == true
+  let isScanning = statusStr == "scanning" || statusStr == "connecting"
+  let playing = atv.playing ?? {state: "idle", title: "", artist: "", app: ""}
+  let isPlaying = playing.state == "playing"
+  let isPaused = playing.state == "paused"
+  let kbFocused = atv.keyboard_focused == true
+  let devices = atv.devices ?? []
+  let pairing = atv.pairing ?? {active: false, busy: false, device_id: "", device_name: "", protocol: "", error: ""}
+  let pairingActive = pairing.active == true
+  let pairingBusy = pairing.busy == true
+  let tvApps = atv.apps ?? []
+  let filteredApps = trim(appQuery) == "" ? tvApps : rank(tvApps, trim(appQuery))
+
+  when awaitingPair && connected {
+    awaitingPair = false
+    view = "remote"
+  }
+  when awaitingPair && !pairingActive && !pairingBusy && !connected && (pairing.error != "" || statusStr == "error") {
+    awaitingPair = false
+  }
+
+  // Layout geometry
+  let sw = screenWidth ?? 412
+  let sh = screenHeight ?? 860
+  let insetB = screenInset ?? 0
+  let padW = sw - 32
+  // Keep touchpad tall & iconic like Apple's Control Center Remote, adapting cleanly to phone height.
+  let padH = clamp(sh - 418 - insetB, 210, 440)
+  let flashAlive = padFlash != "" && (now - padFlashAt) < 0.45
+  let actionAlive = lastAction != "" && (now - lastActionAt) < 1.8
+
+  // Theme-derived retro hardware palette
+  let bgDeep = mix(background, color0, 0.72)
+  let chassis = mix(surface, background, 0.35)
+  let padBg = mix(color0, background, 0.58)
+  let btnFace = mix(surface, background, 0.12)
+  let btnFaceDown = mix(color0, surface, 0.55)
+  let btnHi = mix(foreground, surface, 0.28)
+  let btnLo = mix(color0, background, 0.85)
+  let btnEdge = mix(foreground, background, 0.32)
+  let lcdBg = mix(color0, background, 0.84)
+
+  // Pixel sprites (1 char = 1 art pixel, '.' = transparent)
+  let spPower = [
+    "....x....",
+    "..x.x.x..",
+    ".x..x..x.",
+    "x...x...x",
+    "x...x...x",
+    "x.......x",
+    ".x.....x.",
+    "..xxxxx..",
+    "........."
+  ]
+
+  let spKeyboard = [
+    "xxxxxxxxxxx",
+    "x.........x",
+    "x.x.x.x.x.x",
+    "x.........x",
+    "x.x.xxx.x.x",
+    "x.........x",
+    "xxxxxxxxxxx"
+  ]
+
+  let spBack = [
+    ".....xx..",
+    "....xx...",
+    "...xx....",
+    "..xx.....",
+    ".xx......",
+    "..xx.....",
+    "...xx....",
+    "....xx...",
+    ".....xx.."
+  ]
+
+  let spTv = [
+    "xxxxxxxxxxxxx",
+    "x...........x",
+    "x.xxx.x...x.x",
+    "x..x..x...x.x",
+    "x..x...x.x..x",
+    "x..x....x...x",
+    "x...........x",
+    "xxxxxxxxxxxxx",
+    ".....xxx.....",
+    "...xxxxxxx..."
+  ]
+
+  let spPlayPause = [
+    "x........xx.xx",
+    "xx.......xx.xx",
+    "xxx......xx.xx",
+    "xxxx.....xx.xx",
+    "xxxxx....xx.xx",
+    "xxxx.....xx.xx",
+    "xxx......xx.xx",
+    "xx.......xx.xx",
+    "x........xx.xx"
+  ]
+
+  let spSkipBack = [
+    "...x..xxxx...",
+    "..xx.x....x..",
+    ".xxxxxxxx..x.",
+    "..xx.......x.",
+    "...x.......x.",
+    "....x.xxx..x.",
+    ".x..x.x.x..x.",
+    ".x..x.x.x.x..",
+    ".x..x.xxx....",
+    "..xxx........"
+  ]
+
+  let spSkipFwd = [
+    "...xxxx..x...",
+    "..x....x.xx..",
+    ".x..xxxxxxxx.",
+    ".x.......xx..",
+    ".x.......x...",
+    ".x..x.xxx....",
+    ".x..x.x.x..x.",
+    "..x.x.x.x..x.",
+    "....x.xxx..x.",
+    "........xxx.."
+  ]
+
+  let spCc = [
+    "xxxx...xxxx",
+    "x..x...x..x",
+    "x..x...x..x",
+    "xxxx...xxxx",
+    "...........",
+    "xxxx...xxxx",
+    "x..x...x..x",
+    "xxxx...xxxx",
+    "...........",
+    "xxxxxxxxxxx",
+    "x.xxx.....x"
+  ]
+
+  let spApps = [
+    "xx..xx..xx",
+    "xx..xx..xx",
+    "..........",
+    "xx..xx..xx",
+    "xx..xx..xx",
+    "..........",
+    "xx..xx..xx",
+    "xx..xx..xx"
+  ]
+
+  let spUp = [
+    "...x...",
+    "..xxx..",
+    ".xxxxx.",
+    "xxxxxxx"
+  ]
+
+  let spDown = [
+    "xxxxxxx",
+    ".xxxxx.",
+    "..xxx..",
+    "...x..."
+  ]
+
+  let spLeft = [
+    "...x",
+    "..xx",
+    ".xxx",
+    "xxxx",
+    ".xxx",
+    "..xx",
+    "...x"
+  ]
+
+  let spRight = [
+    "x...",
+    "xx..",
+    "xxx.",
+    "xxxx",
+    "xxx.",
+    "xx..",
+    "x..."
+  ]
+
+  let spChevDown = [
+    "xxxxxxx",
+    ".xxxxx.",
+    "..xxx..",
+    "...x..."
+  ]
+
+  let spMinus = [
+    "xxxxxxxxx",
+    "xxxxxxxxx"
+  ]
+
+  let spPlus = [
+    "...xxx...",
+    "...xxx...",
+    "...xxx...",
+    "xxxxxxxxx",
+    "xxxxxxxxx",
+    "xxxxxxxxx",
+    "...xxx...",
+    "...xxx...",
+    "...xxx..."
+  ]
+
+  // Status ticker text for the retro LCD strip
+  let lcdText = actionAlive
+    ? "> ${lastAction}"
+    : pairingActive
+    ? "PAIR PIN: ${upper(pairing.device_name)}"
+    : connected && playing.title != ""
+    ? "${upper(playing.title)}${playing.app != "" ? " · " + upper(playing.app) : ""}"
+    : upper(atv.message ?? "TAP TOP BAR TO CONNECT")
+
+  let ledColor = connected
+    ? (devPower == "off" ? orange : green)
+    : pairingActive
+    ? yellow
+    : isScanning
+    ? (floor(now * 3) % 2 == 0 ? yellow : muted)
+    : muted
+
+  // Reusable pixelated circular button (Apple Control Center silhouette rendered in crisp 8-bit bevel blocks).
+  component PixelRoundBtn(btnSize, glyph, gW, gH, gPx = 3, down = false, lit = false, glyphTint = foreground, ringTint = accent) {
+    Canvas {
+      width: btnSize
+      height: btnSize
+      let p = btnSize >= 68 ? 4 : 3
+      let c1 = p * 2
+      let c2 = p
+      let w = width
+      let h = height
+      let face = down ? btnFaceDown : lit ? mix(ringTint, btnFace, 0.72) : btnFace
+      let outline = down || lit ? ringTint : btnEdge
+      let hi = down ? btnLo : (lit ? mix(ringTint, foreground, 0.35) : btnHi)
+      let lo = down ? btnHi : btnLo
+
+      // Drop shadow under button (disappears when pressed down!)
+      if !down {
+        rect(c1, h - p, w - c1 * 2, p, fill: alpha(color0, 0.85))
+        rect(c2, h - c1, w - c2 * 2, p, fill: alpha(color0, 0.65))
+      }
+
+      // Outer pixel octagon / stepped circle border
+      let dy = down ? p : 0
+      rect(c1, dy, w - c1 * 2, h - p, fill: outline)
+      rect(c2, c2 + dy, w - c2 * 2, h - c2 * 2 - p, fill: outline)
+      rect(0, c1 + dy, w, h - c1 * 2 - p, fill: outline)
+
+      // Inner pixel face
+      rect(c1, p + dy, w - c1 * 2, h - p * 3, fill: face)
+      rect(c2, c2 + p + dy, w - c2 * 2, h - c2 * 2 - p * 3, fill: face)
+      rect(p, c1 + dy, w - p * 2, h - c1 * 2 - p, fill: face)
+
+      // Top-left pixel bevel highlight
+      rect(c1, p + dy, w - c1 * 2, p, fill: hi)
+      rect(c2, c2 + p + dy, p, p, fill: hi)
+      rect(p, c1 + dy, p, h - c1 * 2 - p, fill: hi)
+
+      // Bottom-right pixel bevel shadow
+      rect(c1, h - p * 3 + dy, w - c1 * 2, p, fill: lo)
+      rect(w - p * 2, c1 + dy, p, h - c1 * 2 - p, fill: lo)
+
+      // Centered pixel art glyph
+      let gx = floor((w - gW * gPx) / 2)
+      let gy = floor((h - p - gH * gPx) / 2) + dy
+      sprite(glyph, gx, gy, gPx, palette: {x: down ? ringTint : glyphTint})
+    }
+  }
+
+  // Reusable retro pixel panel frame button for dialogs/overlays.
+  // Uses Row (not Box) so Text wraps to its content width instead of expanding to full screen width.
+  component PixelTag(label, tint = foreground, bg = btnFace, edge = btnEdge) {
+    Row {
+      padding: [12, 10]
+      align: center
+      justify: center
+      background: bg
+      border: 2
+      borderColor: edge
+      radius: 0
+      Text { text: label; font: press; fontSize: 8; color: tint; maxLines: 1; align: center }
+    }
+  }
+
+  // Root full-screen container
+  Box {
+    fill: true
+    background: bgDeep
+
+    // Subtle pixel scanline/grid backdrop for omalauncher vibe
+    Canvas {
+      fill: true
+      let step = 16
+      let colsN = min(floor(width / step), 32)
+      let rowsN = min(floor(height / step), 60)
+      for r in range(rowsN) {
+        rect(0, r * step, width, 1, fill: alpha(foreground, 0.025))
+      }
+      for c in range(colsN) {
+        rect(c * step, 0, 1, height, fill: alpha(foreground, 0.02))
+      }
+    }
+
+    // ==================== MAIN REMOTE VIEW ====================
+    if view == "remote" {
+      Column {
+        fill: true
+        gap: 0
+        padding: [0, 8, 0, insetB + 10]
+
+        // 1. TOP HEADER BAR (Apple Control Center layout: [Power]  [Apple TV ▾]  [Keyboard])
+        Row {
+          fill: width
+          padding: [16, 4, 16, 8]
+          gap: 10
+          align: center
+
+          // Power Button
+          Box {
+            size: 46
+            ripple: false
+            onPress: pressed = "power"
+            onRelease: pressed = ""
+            onTap: {
+              lastAction = devPower == "off" ? "WAKE TV" : "POWER"
+              lastActionAt = now
+              haptic("medium")
+              run("bash ~/.local/share/omalauncher-atv/ctl.sh key power_toggle")
+            }
+            onLongPress: {
+              lastAction = "SLEEP TV"
+              lastActionAt = now
+              haptic("strong")
+              run("bash ~/.local/share/omalauncher-atv/ctl.sh key turn_off")
+            }
+            PixelRoundBtn {
+              btnSize: 46
+              glyph: spPower
+              gW: 9
+              gH: 9
+              gPx: 2
+              down: pressed == "power"
+              lit: connected && devPower == "on"
+              glyphTint: connected ? (devPower == "off" ? green : red) : muted
+              ringTint: red
+            }
+          }
+
+          // Center Device Selector Pill
+          Box {
+            weight: 1
+            height: 44
+            ripple: false
+            background: pressed == "device" ? btnFaceDown : btnFace
+            border: 3
+            borderColor: pressed == "device" || connected ? accent : btnEdge
+            radius: 0
+            onPress: pressed = "device"
+            onRelease: pressed = ""
+            onTap: {
+              haptic("light")
+              view = "devices"
+              run("bash ~/.local/share/omalauncher-atv/ctl.sh scan")
+            }
+            Row {
+              fill: true
+              padding: [12, 0]
+              gap: 8
+              align: center
+              justify: center
+
+              // Pixel status LED
+              Canvas {
+                width: 10
+                height: 10
+                rect(2, 0, 6, 10, fill: ledColor)
+                rect(0, 2, 10, 6, fill: ledColor)
+                rect(2, 2, 2, 2, fill: alpha(foreground, 0.5))
+              }
+              Text {
+                text: upper(devName)
+                font: press
+                fontSize: 9
+                color: connected ? foreground : mix(foreground, muted, 0.35)
+                maxLines: 1
+                weight: 1
+                align: center
+              }
+              Canvas {
+                width: 14
+                height: 8
+                sprite(spChevDown, 0, 0, 2, palette: {x: muted})
+              }
+            }
+          }
+
+          // Keyboard Button
+          Box {
+            size: 46
+            ripple: false
+            onPress: pressed = "kb"
+            onRelease: pressed = ""
+            onTap: {
+              haptic("light")
+              view = "keyboard"
+            }
+            PixelRoundBtn {
+              btnSize: 46
+              glyph: spKeyboard
+              gW: 11
+              gH: 7
+              gPx: 2
+              down: pressed == "kb"
+              lit: kbFocused
+              glyphTint: kbFocused ? accent : foreground
+              ringTint: accent
+            }
+          }
+        }
+
+        // 2. RETRO PIXEL LCD TELEMETRY & NOW-PLAYING STRIP
+        Box {
+          fill: width
+          padding: [16, 0, 16, 10]
+          Row {
+            fill: width
+            height: 34
+            padding: [10, 0]
+            gap: 8
+            align: center
+            background: lcdBg
+            border: 2
+            borderColor: connected ? mix(accent, btnEdge, 0.55) : mix(btnEdge, background, 0.4)
+            radius: 0
+
+            // Animated pixel equalizer when playing, else tiny pixel signal icon
+            Canvas {
+              width: 18
+              height: 14
+              if isPlaying {
+                let b0 = 4 + floor(abs(sin(now * 6)) * 10)
+                let b1 = 4 + floor(abs(sin(now * 7.5 + 1.5)) * 10)
+                let b2 = 4 + floor(abs(sin(now * 5.2 + 3.1)) * 10)
+                rect(0, 14 - b0, 4, b0, fill: accent)
+                rect(6, 14 - b1, 4, b1, fill: green)
+                rect(12, 14 - b2, 4, b2, fill: cyan)
+              } else if connected {
+                rect(0, 9, 4, 5, fill: green)
+                rect(6, 5, 4, 9, fill: green)
+                rect(12, 1, 4, 13, fill: green)
+              } else {
+                rect(0, 9, 4, 5, fill: muted)
+                rect(6, 5, 4, 9, fill: alpha(muted, 0.45))
+                rect(12, 1, 4, 13, fill: alpha(muted, 0.25))
+              }
+            }
+
+            Text {
+              text: lcdText
+              font: press
+              fontSize: 7
+              color: actionAlive ? accent : connected ? foreground : muted
+              maxLines: 1
+              weight: 1
+            }
+
+            if devVol != null {
+              Text {
+                text: "V${devVol}"
+                font: press
+                fontSize: 7
+                color: cyan
+                maxLines: 1
+              }
+            } else if connected {
+              Text {
+                text: isPlaying ? "PLAY" : isPaused ? "PAUS" : "LINK"
+                font: press
+                fontSize: 7
+                color: isPlaying ? green : isPaused ? yellow : accent
+                maxLines: 1
+              }
+            } else {
+              Text {
+                text: "PAIR"
+                font: press
+                fontSize: 7
+                color: yellow
+                maxLines: 1
+                onTap: {
+                  haptic("light")
+                  view = "devices"
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh scan")
+                }
+              }
+            }
+          }
+        }
+
+        // 3. GIANT PIXELATED TOUCHPAD / CLICKPAD (Apple Control Center Signature Centerpiece)
+        Box {
+          fill: width
+          padding: [16, 0, 16, 12]
+          Box {
+            width: padW
+            height: padH
+            ripple: false
+
+            onDrag: {
+              padDragging = true
+              let nx = padAccumX + dx
+              let ny = padAccumY + dy
+              padCursorX = clamp(padCursorX + dx * 0.75, -72, 72)
+              padCursorY = clamp(padCursorY + dy * 0.75, -72, 72)
+              let thresh = 40
+              if abs(nx) >= thresh || abs(ny) >= thresh {
+                if abs(nx) > abs(ny) {
+                  if nx > 0 {
+                    padFlash = "right"; padFlashAt = now; lastAction = "RIGHT"; lastActionAt = now
+                    haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key right")
+                  } else {
+                    padFlash = "left"; padFlashAt = now; lastAction = "LEFT"; lastActionAt = now
+                    haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key left")
+                  }
+                } else {
+                  if ny > 0 {
+                    padFlash = "down"; padFlashAt = now; lastAction = "DOWN"; lastActionAt = now
+                    haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key down")
+                  } else {
+                    padFlash = "up"; padFlashAt = now; lastAction = "UP"; lastActionAt = now
+                    haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key up")
+                  }
+                }
+                padAccumX = 0
+                padAccumY = 0
+              } else {
+                padAccumX = nx
+                padAccumY = ny
+              }
+            }
+
+            onDragEnd: {
+              padDragging = false
+              padAccumX = 0
+              padAccumY = 0
+              padCursorX = 0
+              padCursorY = 0
+            }
+
+            onTap: {
+              let rx = x - padW / 2
+              let ry = y - padH / 2
+              let distC = sqrt(rx * rx + ry * ry)
+              let centerR = min(padW, padH) * 0.27
+              if distC <= centerR {
+                padFlash = "select"; padFlashAt = now; lastAction = "SELECT"; lastActionAt = now
+                haptic("medium"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key select")
+              } else if abs(rx) > abs(ry) {
+                if rx > 0 {
+                  padFlash = "right"; padFlashAt = now; lastAction = "RIGHT"; lastActionAt = now
+                  haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key right")
+                } else {
+                  padFlash = "left"; padFlashAt = now; lastAction = "LEFT"; lastActionAt = now
+                  haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key left")
+                }
+              } else {
+                if ry > 0 {
+                  padFlash = "down"; padFlashAt = now; lastAction = "DOWN"; lastActionAt = now
+                  haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key down")
+                } else {
+                  padFlash = "up"; padFlashAt = now; lastAction = "UP"; lastActionAt = now
+                  haptic("light"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key up")
+                }
+              }
+            }
+
+            onLongPress: {
+              padFlash = "select"; padFlashAt = now; lastAction = "HOLD SELECT"; lastActionAt = now
+              haptic("strong"); run("bash ~/.local/share/omalauncher-atv/ctl.sh key select_hold")
+            }
+
+            Canvas {
+              fill: true
+              let p = 4
+              let c1 = p * 3
+              let c2 = p * 2
+              let c3 = p
+              let w = width
+              let h = height
+              let cx = floor(w / 2 / p) * p
+              let cy = floor(h / 2 / p) * p
+              let frameCol = padDragging || flashAlive ? accent : btnEdge
+
+              // Stepped pixel outer frame (chamfered pixel corners like a retro handheld screen)
+              rect(c1, 0, w - c1 * 2, h, fill: frameCol)
+              rect(c2, c3, w - c2 * 2, h - c3 * 2, fill: frameCol)
+              rect(c3, c2, w - c3 * 2, h - c2 * 2, fill: frameCol)
+              rect(0, c1, w, h - c1 * 2, fill: frameCol)
+
+              // Recessed matte-dark pixel touchpad interior
+              rect(c1, p, w - c1 * 2, h - p * 2, fill: padBg)
+              rect(c2, c2, w - c2 * 2, h - c2 * 2, fill: padBg)
+              rect(p, c1, w - p * 2, h - c1 * 2, fill: padBg)
+
+              // Recessed inner shadow (top & left) and rim highlight (bottom & right)
+              rect(c1, p, w - c1 * 2, p, fill: btnLo)
+              rect(p, c1, p, h - c1 * 2, fill: btnLo)
+              rect(c1, h - p * 2, w - c1 * 2, p, fill: alpha(btnHi, 0.35))
+              rect(w - p * 2, c1, p, h - c1 * 2, fill: alpha(btnHi, 0.35))
+
+              // Tactile pixel dot-matrix grid inside the touchpad
+              let gStep = 24
+              let gxN = min(floor((w - 48) / gStep), 18)
+              let gyN = min(floor((h - 48) / gStep), 18)
+              let ox = floor((w - (gxN - 1) * gStep) / 2)
+              let oy = floor((h - (gyN - 1) * gStep) / 2)
+              for r in range(gyN) {
+                for c in range(gxN) {
+                  rect(ox + c * gStep, oy + r * gStep, 3, 3, fill: alpha(foreground, 0.06))
+                }
+              }
+
+              // Subtle clickpad outer pixel ring (evoking Apple Siri Remote clickpad ring!)
+              let ringR = floor(min(w, h) * 0.34 / p) * p
+              let ringCol = alpha(padDragging ? accent : foreground, padDragging ? 0.32 : 0.1)
+              rect(cx - ringR + c1, cy - ringR, (ringR - c1) * 2, p, fill: ringCol)
+              rect(cx - ringR + c1, cy + ringR - p, (ringR - c1) * 2, p, fill: ringCol)
+              rect(cx - ringR, cy - ringR + c1, p, (ringR - c1) * 2, fill: ringCol)
+              rect(cx + ringR - p, cy - ringR + c1, p, (ringR - c1) * 2, fill: ringCol)
+              // 4 stepped diagonal corner pixels of outer ring
+              rect(cx - ringR + p, cy - ringR + c2, p, p, fill: ringCol)
+              rect(cx - ringR + c2, cy - ringR + p, p, p, fill: ringCol)
+              rect(cx + ringR - c2, cy - ringR + c2, p, p, fill: ringCol)
+              rect(cx + ringR - c1, cy - ringR + p, p, p, fill: ringCol)
+              rect(cx - ringR + p, cy + ringR - c1, p, p, fill: ringCol)
+              rect(cx - ringR + c2, cy + ringR - c2, p, p, fill: ringCol)
+              rect(cx + ringR - c2, cy + ringR - c1, p, p, fill: ringCol)
+              rect(cx + ringR - c1, cy + ringR - c2, p, p, fill: ringCol)
+
+              // Center SELECT pixel reticle / button zone
+              let selLit = flashAlive && padFlash == "select"
+              let selR = floor(min(w, h) * 0.14 / p) * p
+              let selCol = selLit ? accent : alpha(foreground, 0.22)
+              if selLit {
+                rect(cx - selR + p, cy - selR + p, (selR - p) * 2, (selR - p) * 2, fill: alpha(accent, 0.22))
+              }
+              rect(cx - selR + p, cy - selR, (selR - p) * 2, p, fill: selCol)
+              rect(cx - selR + p, cy + selR - p, (selR - p) * 2, p, fill: selCol)
+              rect(cx - selR, cy - selR + p, p, (selR - p) * 2, fill: selCol)
+              rect(cx + selR - p, cy - selR + p, p, (selR - p) * 2, fill: selCol)
+              // Tiny center dot
+              rect(cx - 2, cy - 2, 4, 4, fill: selLit ? accent : alpha(muted, 0.55))
+
+              // 4 Edge Directional Pixel Chevrons (light up bright accent on swipe/tap!)
+              let upLit = flashAlive && padFlash == "up"
+              let dnLit = flashAlive && padFlash == "down"
+              let ltLit = flashAlive && padFlash == "left"
+              let rtLit = flashAlive && padFlash == "right"
+
+              if upLit { rect(cx - 24, 14, 48, 26, fill: alpha(accent, 0.22)) }
+              if dnLit { rect(cx - 24, h - 40, 48, 26, fill: alpha(accent, 0.22)) }
+              if ltLit { rect(14, cy - 24, 26, 48, fill: alpha(accent, 0.22)) }
+              if rtLit { rect(w - 40, cy - 24, 26, 48, fill: alpha(accent, 0.22)) }
+
+              sprite(spUp, cx - 10, 20, 3, palette: {x: upLit ? accent : alpha(foreground, 0.45)})
+              sprite(spDown, cx - 10, h - 32, 3, palette: {x: dnLit ? accent : alpha(foreground, 0.45)})
+              sprite(spLeft, 20, cy - 10, 3, palette: {x: ltLit ? accent : alpha(foreground, 0.45)})
+              sprite(spRight, w - 32, cy - 10, 3, palette: {x: rtLit ? accent : alpha(foreground, 0.45)})
+
+              // Live pixel swipe reticle following finger drag
+              if padDragging {
+                let fx = floor((cx + padCursorX) / p) * p
+                let fy = floor((cy + padCursorY) / p) * p
+                rect(fx - 10, fy - 10, 20, 20, fill: alpha(accent, 0.25))
+                rect(fx - 4, fy - 4, 8, 8, fill: accent)
+              }
+
+              // Subtle retro corner hints
+              text("SWIPE · TAP", w - 16, h - 18, size: 7, font: press, align: end, color: alpha(muted, 0.42))
+            }
+          }
+        }
+
+        // 4. APPLE CONTROL CENTER REMOTE BUTTON CLUSTER
+        Column {
+          fill: width
+          padding: [20, 4, 20, 0]
+          gap: 14
+          align: center
+
+          // ROW 1: Primary Navigation — Big [<] Back & [TV] Home (exact Apple Control Center Remote pair!)
+          Row {
+            fill: width
+            justify: spaceAround
+            align: center
+
+            // BACK / MENU
+            Column {
+              gap: 6
+              align: center
+              Box {
+                size: 74
+                ripple: false
+                onPress: pressed = "menu"
+                onRelease: pressed = ""
+                onTap: {
+                  lastAction = "BACK"
+                  lastActionAt = now
+                  haptic("medium")
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh key menu")
+                }
+                onLongPress: {
+                  lastAction = "TOP MENU"
+                  lastActionAt = now
+                  haptic("strong")
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh key top_menu")
+                }
+                PixelRoundBtn {
+                  btnSize: 74
+                  glyph: spBack
+                  gW: 9
+                  gH: 9
+                  gPx: 3
+                  down: pressed == "menu"
+                  glyphTint: foreground
+                  ringTint: accent
+                }
+              }
+              Text { text: "BACK"; font: press; fontSize: 7; color: muted; maxLines: 1; align: center }
+            }
+
+            // TV / HOME (long-press = Control Center)
+            Column {
+              gap: 6
+              align: center
+              Box {
+                size: 74
+                ripple: false
+                onPress: pressed = "home"
+                onRelease: pressed = ""
+                onTap: {
+                  lastAction = "TV / HOME"
+                  lastActionAt = now
+                  haptic("medium")
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh key home")
+                }
+                onLongPress: {
+                  lastAction = "CONTROL CTR"
+                  lastActionAt = now
+                  haptic("strong")
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh key home_hold")
+                }
+                PixelRoundBtn {
+                  btnSize: 74
+                  glyph: spTv
+                  gW: 13
+                  gH: 10
+                  gPx: 3
+                  down: pressed == "home"
+                  glyphTint: foreground
+                  ringTint: accent
+                }
+              }
+              Text { text: "TV"; font: press; fontSize: 7; color: muted; maxLines: 1; align: center }
+            }
+          }
+
+          // ROW 2: Playback — [↺10]  [⏯]  [↻10]
+          Row {
+            fill: width
+            justify: spaceAround
+            align: center
+
+            // SKIP BACK 10s (long-press = Previous)
+            Box {
+              size: 62
+              ripple: false
+              onPress: pressed = "skip_back"
+              onRelease: pressed = ""
+              onTap: {
+                lastAction = "BACK 10S"
+                lastActionAt = now
+                haptic("light")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key skip_backward")
+              }
+              onLongPress: {
+                lastAction = "PREVIOUS"
+                lastActionAt = now
+                haptic("medium")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key previous")
+              }
+              PixelRoundBtn {
+                btnSize: 62
+                glyph: spSkipBack
+                gW: 13
+                gH: 10
+                gPx: 2
+                down: pressed == "skip_back"
+                glyphTint: foreground
+                ringTint: cyan
+              }
+            }
+
+            // PLAY / PAUSE (signature center transport)
+            Box {
+              size: 68
+              ripple: false
+              onPress: pressed = "play_pause"
+              onRelease: pressed = ""
+              onTap: {
+                lastAction = isPlaying ? "PAUSE" : "PLAY"
+                lastActionAt = now
+                haptic("medium")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key play_pause")
+              }
+              PixelRoundBtn {
+                btnSize: 68
+                glyph: spPlayPause
+                gW: 14
+                gH: 9
+                gPx: 2
+                down: pressed == "play_pause"
+                lit: isPlaying
+                glyphTint: isPlaying ? green : accent
+                ringTint: isPlaying ? green : accent
+              }
+            }
+
+            // SKIP FORWARD 10s (long-press = Next)
+            Box {
+              size: 62
+              ripple: false
+              onPress: pressed = "skip_fwd"
+              onRelease: pressed = ""
+              onTap: {
+                lastAction = "FWD 10S"
+                lastActionAt = now
+                haptic("light")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key skip_forward")
+              }
+              onLongPress: {
+                lastAction = "NEXT"
+                lastActionAt = now
+                haptic("medium")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key next")
+              }
+              PixelRoundBtn {
+                btnSize: 62
+                glyph: spSkipFwd
+                gW: 13
+                gH: 10
+                gPx: 2
+                down: pressed == "skip_fwd"
+                glyphTint: foreground
+                ringTint: cyan
+              }
+            }
+          }
+
+          // ROW 3: Bottom Utility & Volume Rocker — [CC]  [ -  VOL  + ]  [APPS]
+          Row {
+            fill: width
+            gap: 12
+            align: center
+
+            // Control Center / Screensaver
+            Box {
+              size: 56
+              ripple: false
+              onPress: pressed = "cc"
+              onRelease: pressed = ""
+              onTap: {
+                lastAction = "CONTROL CTR"
+                lastActionAt = now
+                haptic("light")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key control_center")
+              }
+              onLongPress: {
+                lastAction = "SCREENSAVER"
+                lastActionAt = now
+                haptic("medium")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key screensaver")
+              }
+              PixelRoundBtn {
+                btnSize: 56
+                glyph: spCc
+                gW: 11
+                gH: 11
+                gPx: 2
+                down: pressed == "cc"
+                glyphTint: foreground
+                ringTint: yellow
+              }
+            }
+
+            // Chunky Split Pixel Volume Rocker Pill (-  VOL  +) with hold-to-repeat!
+            Row {
+              weight: 1
+              height: 54
+              gap: 0
+              background: btnFace
+              border: 3
+              borderColor: pressed == "vol_down" || pressed == "vol_up" ? accent : btnEdge
+              radius: 0
+
+              // Volume Down (hold to repeat)
+              Box {
+                weight: 1
+                fill: height
+                align: center
+                background: pressed == "vol_down" ? btnFaceDown : transparent
+                repeats: true
+                onPress: {
+                  pressed = "vol_down"
+                  lastAction = "VOL -"
+                  lastActionAt = now
+                  haptic("light")
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh key volume_down")
+                }
+                onRelease: pressed = ""
+                Canvas {
+                  width: 18
+                  height: 4
+                  sprite(spMinus, 0, 0, 2, palette: {x: pressed == "vol_down" ? accent : foreground})
+                }
+              }
+
+              // Center divider & VOL readout
+              Column {
+                width: 52
+                fill: height
+                align: center
+                justify: center
+                gap: 2
+                background: alpha(color0, 0.35)
+                Text {
+                  text: "VOL"
+                  font: press
+                  fontSize: 7
+                  color: muted
+                  align: center
+                }
+                if devVol != null {
+                  Text {
+                    text: "${devVol}"
+                    font: press
+                    fontSize: 7
+                    color: accent
+                    align: center
+                  }
+                }
+              }
+
+              // Volume Up (hold to repeat)
+              Box {
+                weight: 1
+                fill: height
+                align: center
+                background: pressed == "vol_up" ? btnFaceDown : transparent
+                repeats: true
+                onPress: {
+                  pressed = "vol_up"
+                  lastAction = "VOL +"
+                  lastActionAt = now
+                  haptic("light")
+                  run("bash ~/.local/share/omalauncher-atv/ctl.sh key volume_up")
+                }
+                onRelease: pressed = ""
+                Canvas {
+                  width: 18
+                  height: 18
+                  sprite(spPlus, 0, 0, 2, palette: {x: pressed == "vol_up" ? accent : foreground})
+                }
+              }
+            }
+
+            // Quick Apple TV Apps Launcher
+            Box {
+              size: 56
+              ripple: false
+              onPress: pressed = "apps"
+              onRelease: pressed = ""
+              onTap: {
+                haptic("light")
+                view = "apps"
+                if connected { run("bash ~/.local/share/omalauncher-atv/ctl.sh apps") }
+              }
+              PixelRoundBtn {
+                btnSize: 56
+                glyph: spApps
+                gW: 10
+                gH: 8
+                gPx: 2
+                down: pressed == "apps"
+                glyphTint: foreground
+                ringTint: accent
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ==================== DEVICES & PAIRING VIEW ====================
+    if view == "devices" {
+      Column {
+        fill: true
+        padding: [16, 14, 16, insetB + 14]
+        gap: 12
+
+        // Header
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          Row {
+            padding: [12, 10]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: btnEdge
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              if pairingActive { run("bash ~/.local/share/omalauncher-atv/ctl.sh pair_cancel") }
+              awaitingPair = false
+              view = "remote"
+            }
+            Text { text: "<"; font: press; fontSize: 10; color: foreground; maxLines: 1 }
+          }
+          Text { text: "APPLE TV"; font: press; fontSize: 11; color: accent; weight: 1; maxLines: 1 }
+          Box {
+            ripple: false
+            onTap: {
+              haptic("light")
+              run("bash ~/.local/share/omalauncher-atv/ctl.sh scan")
+            }
+            PixelTag { label: isScanning ? "..." : "SCAN"; tint: yellow; edge: yellow }
+          }
+          Row {
+            padding: [12, 10]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: red
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              if pairingActive { run("bash ~/.local/share/omalauncher-atv/ctl.sh pair_cancel") }
+              awaitingPair = false
+              view = "remote"
+            }
+            Text { text: "X"; font: press; fontSize: 9; color: red; maxLines: 1 }
+          }
+        }
+
+        // ACTIVE 4-DIGIT PIN PAIRING FLOW
+        if pairingActive || pairingBusy || awaitingPair {
+          Column {
+            fill: width
+            padding: 14
+            gap: 12
+            align: center
+            background: chassis
+            border: 3
+            borderColor: pairingBusy || awaitingPair ? accent : yellow
+            radius: 0
+
+            Text { text: pairingBusy || awaitingPair ? upper(atv.message ?? "VERIFYING PIN...") : "ENTER TV PIN"; font: press; fontSize: 10; color: pairingBusy || awaitingPair ? accent : yellow; align: center }
+            Text { text: upper(pairing.device_name); font: press; fontSize: 8; color: foreground; align: center; maxLines: 1 }
+            Text { text: pairingBusy || awaitingPair ? "LINKING WITH APPLE TV..." : "CHECK YOUR APPLE TV SCREEN"; font: press; fontSize: 7; color: muted; align: center }
+
+            // 4 retro digit boxes
+            Row {
+              gap: 10
+              justify: center
+              for i in range(4) {
+                Box {
+                  width: 52
+                  height: 58
+                  align: center
+                  background: lcdBg
+                  border: 3
+                  borderColor: len(pinCode) == i ? accent : len(pinCode) > i ? green : btnEdge
+                  radius: 0
+                  Text {
+                    text: i < len(pinCode) ? sub(pinCode, i, i + 1) : "_"
+                    font: press
+                    fontSize: 20
+                    color: i < len(pinCode) ? accent : muted
+                    align: center
+                  }
+                }
+              }
+            }
+
+            if pairing.error != "" {
+              Text { text: upper(pairing.error); font: press; fontSize: 7; color: red; align: center }
+            }
+
+            // Built-in chunky pixel keypad (1-9, CLR, 0, GO)
+            Grid {
+              columns: 3
+              gap: 8
+              fill: width
+              for d in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+                Box {
+                  height: 48
+                  align: center
+                  background: btnFace
+                  border: 2
+                  borderColor: btnEdge
+                  radius: 0
+                  onTap: {
+                    if len(pinCode) < 4 {
+                      haptic("light")
+                      pinCode = pinCode + d
+                    }
+                  }
+                  Text { text: d; font: press; fontSize: 14; color: foreground; align: center }
+                }
+              }
+              Box {
+                height: 48
+                align: center
+                background: btnFace
+                border: 2
+                borderColor: red
+                radius: 0
+                onTap: {
+                  haptic("light")
+                  pinCode = ""
+                }
+                Text { text: "CLR"; font: press; fontSize: 9; color: red; align: center }
+              }
+              Box {
+                height: 48
+                align: center
+                background: btnFace
+                border: 2
+                borderColor: btnEdge
+                radius: 0
+                onTap: {
+                  if len(pinCode) < 4 {
+                    haptic("light")
+                    pinCode = pinCode + "0"
+                  }
+                }
+                Text { text: "0"; font: press; fontSize: 14; color: foreground; align: center }
+              }
+              Box {
+                height: 48
+                align: center
+                background: len(pinCode) == 4 ? alpha(green, 0.25) : btnFace
+                border: 2
+                borderColor: len(pinCode) == 4 ? green : btnEdge
+                radius: 0
+                onTap: {
+                  if len(pinCode) == 4 && !pairingBusy && !awaitingPair {
+                    haptic("medium")
+                    let submitted = pinCode
+                    pinCode = ""
+                    awaitingPair = true
+                    run("bash ~/.local/share/omalauncher-atv/ctl.sh pair_pin ${sh(submitted)}")
+                  }
+                }
+                Text { text: "OK"; font: press; fontSize: 10; color: len(pinCode) == 4 ? green : muted; align: center }
+              }
+            }
+
+            Box {
+              ripple: false
+              onTap: {
+                pinCode = ""
+                awaitingPair = false
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh pair_cancel")
+              }
+              PixelTag { label: "CANCEL PAIRING"; tint: muted; edge: btnEdge }
+            }
+          }
+        } else {
+          // DISCOVERED DEVICES LIST
+          Column {
+            weight: 1
+            fill: width
+            scroll: true
+            gap: 10
+
+            if pairing.error != "" {
+              Column {
+                fill: width
+                padding: 12
+                gap: 6
+                align: center
+                background: alpha(red, 0.14)
+                border: 2
+                borderColor: red
+                radius: 0
+                Text { text: "PAIRING FAILED"; font: press; fontSize: 8; color: red; align: center }
+                Text { text: upper(pairing.error); font: press; fontSize: 7; color: foreground; align: center }
+              }
+            }
+
+            if len(devices) == 0 {
+              Column {
+                fill: width
+                padding: 16
+                gap: 10
+                align: center
+                background: chassis
+                border: 2
+                borderColor: lanBlocked ? red : btnEdge
+                radius: 0
+                Text {
+                  text: isScanning ? "SCANNING WI-FI..." : lanBlocked ? "LOCAL NETWORK BLOCKED" : "NO APPLE TV FOUND"
+                  font: press
+                  fontSize: 9
+                  color: isScanning ? yellow : lanBlocked ? red : foreground
+                  align: center
+                }
+                Text {
+                  text: lanBlocked
+                    ? "ANDROID OR VPN IS BLOCKING LAN (EPERM)."
+                    : "MAKE SURE PHONE & TV ARE ON THE SAME WI-FI."
+                  font: press
+                  fontSize: 7
+                  color: lanBlocked ? yellow : muted
+                  align: center
+                }
+                Text {
+                  text: lanBlocked
+                    ? "ALLOW LOCAL NETWORK FOR OMALAUNCHER OR TAILSCALE."
+                    : "OR ENTER YOUR APPLE TV IP ADDRESS BELOW."
+                  font: press
+                  fontSize: 7
+                  color: lanBlocked ? yellow : muted
+                  align: center
+                }
+              }
+            } else {
+              for d in devices key d.id {
+                let isCur = connected && atv.device.id == d.id
+                Row {
+                  fill: width
+                  padding: 12
+                  gap: 10
+                  align: center
+                  background: isCur ? alpha(accent, 0.14) : chassis
+                  border: 3
+                  borderColor: isCur ? green : d.paired ? accent : btnEdge
+                  radius: 0
+                  onTap: {
+                    haptic("medium")
+                    if d.paired {
+                      run("bash ~/.local/share/omalauncher-atv/ctl.sh connect ${sh(d.id)}")
+                      view = "remote"
+                    } else {
+                      pinCode = ""
+                      run("bash ~/.local/share/omalauncher-atv/ctl.sh pair_start ${sh(d.id)}")
+                    }
+                  }
+
+                  Column {
+                    weight: 1
+                    gap: 4
+                    Text { text: upper(d.name); font: press; fontSize: 9; color: isCur ? green : foreground; maxLines: 1 }
+                    Text { text: "${d.address} · ${upper(d.model)}"; font: press; fontSize: 7; color: muted; maxLines: 1 }
+                  }
+
+                  if isCur {
+                    PixelTag { label: "LIVE"; tint: green; bg: alpha(green, 0.16); edge: green }
+                  } else if d.paired {
+                    PixelTag { label: "LINK"; tint: accent; bg: alpha(accent, 0.16); edge: accent }
+                  } else {
+                    PixelTag { label: "PAIR"; tint: yellow; bg: alpha(yellow, 0.16); edge: yellow }
+                  }
+                }
+              }
+            }
+
+            if connected {
+              Row {
+                fill: width
+                justify: end
+                Box {
+                  ripple: false
+                  onTap: {
+                    haptic("light")
+                    run("bash ~/.local/share/omalauncher-atv/ctl.sh disconnect")
+                  }
+                  PixelTag { label: "DISCONNECT"; tint: red; edge: red }
+                }
+              }
+            }
+
+            // MANUAL IP ENTRY (great when multicast mDNS is blocked or across VLAN/Tailscale!)
+            Column {
+              fill: width
+              padding: 12
+              gap: 10
+              background: chassis
+              border: 2
+              borderColor: btnEdge
+              radius: 0
+
+              Text { text: "ADD BY IP ADDRESS"; font: press; fontSize: 8; color: accent }
+              Text { text: "SETTINGS > NETWORK ON APPLE TV"; font: press; fontSize: 7; color: muted }
+              Row {
+                fill: width
+                gap: 8
+                align: center
+                Box {
+                  weight: 1
+                  padding: [10, 8]
+                  background: lcdBg
+                  border: 2
+                  borderColor: btnEdge
+                  radius: 0
+                  Input {
+                    text: ipInput
+                    placeholder: "192.168.1.50"
+                    font: press
+                    fontSize: 9
+                    color: foreground
+                    underline: false
+                    onChange: ipInput = value
+                    onSubmit: {
+                      if trim(value) != "" {
+                        haptic("medium")
+                        let host = trim(value)
+                        ipInput = ""
+                        run("bash ~/.local/share/omalauncher-atv/ctl.sh add ${sh(host)}")
+                      }
+                    }
+                  }
+                }
+                Box {
+                  ripple: false
+                  onTap: {
+                    if trim(ipInput) != "" {
+                      haptic("medium")
+                      let host = trim(ipInput)
+                      ipInput = ""
+                      run("bash ~/.local/share/omalauncher-atv/ctl.sh add ${sh(host)}")
+                    }
+                  }
+                  PixelTag { label: "ADD"; tint: green; edge: green }
+                }
+              }
+            }
+
+            Spacer { height: 12 }
+          }
+
+          // Pinned bottom exit button so returning to the remote is always one tap away
+          Row {
+            fill: width
+            padding: [14, 12]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: btnEdge
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              view = "remote"
+            }
+            Text { text: "< BACK TO REMOTE"; font: press; fontSize: 9; color: foreground; maxLines: 1; align: center }
+          }
+        }
+      }
+    }
+
+    // ==================== TV KEYBOARD VIEW ====================
+    if view == "keyboard" {
+      Column {
+        fill: true
+        padding: [16, 14, 16, insetB + 14]
+        gap: 14
+
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          Row {
+            padding: [12, 10]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: btnEdge
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              view = "remote"
+            }
+            Text { text: "<"; font: press; fontSize: 10; color: foreground; maxLines: 1 }
+          }
+          Text { text: "TV KEYBOARD"; font: press; fontSize: 11; color: accent; weight: 1; maxLines: 1 }
+          Row {
+            padding: [12, 10]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: red
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              view = "remote"
+            }
+            Text { text: "X"; font: press; fontSize: 9; color: red; maxLines: 1 }
+          }
+        }
+
+        Column {
+          fill: width
+          padding: 14
+          gap: 12
+          background: chassis
+          border: 3
+          borderColor: kbFocused ? green : btnEdge
+          radius: 0
+
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Canvas {
+              width: 10
+              height: 10
+              rect(0, 0, 10, 10, fill: kbFocused ? green : muted)
+            }
+            Text {
+              text: !connected ? "CONNECT AN APPLE TV FIRST" : kbFocused ? "TV TEXT FIELD ACTIVE" : "OPEN A SEARCH BOX ON TV"
+              font: press
+              fontSize: 7
+              color: kbFocused ? green : muted
+              weight: 1
+            }
+          }
+
+          Box {
+            fill: width
+            padding: [12, 10]
+            background: lcdBg
+            border: 2
+            borderColor: accent
+            radius: 0
+            Input {
+              text: tvText
+              placeholder: "TYPE TEXT FOR TV..."
+              font: press
+              fontSize: 10
+              color: foreground
+              underline: false
+              focus: true
+              onChange: tvText = value
+              onSubmit: {
+                haptic("medium")
+                let msg = value
+                tvText = ""
+                lastAction = "SENT TEXT"
+                lastActionAt = now
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh text_set ${sh(msg)}")
+              }
+            }
+          }
+
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              padding: [12, 12]
+              align: center
+              justify: center
+              background: alpha(green, 0.16)
+              border: 2
+              borderColor: green
+              radius: 0
+              ripple: false
+              onTap: {
+                haptic("medium")
+                let msg = tvText
+                tvText = ""
+                lastAction = "SENT TEXT"
+                lastActionAt = now
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh text_set ${sh(msg)}")
+              }
+              Text { text: "SEND"; font: press; fontSize: 8; color: green; maxLines: 1; align: center }
+            }
+            Row {
+              weight: 1
+              padding: [12, 12]
+              align: center
+              justify: center
+              background: btnFace
+              border: 2
+              borderColor: yellow
+              radius: 0
+              ripple: false
+              onTap: {
+                haptic("light")
+                tvText = ""
+                lastAction = "CLEAR TEXT"
+                lastActionAt = now
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh text_clear")
+              }
+              Text { text: "CLEAR TV"; font: press; fontSize: 8; color: yellow; maxLines: 1; align: center }
+            }
+          }
+
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              padding: [12, 12]
+              align: center
+              justify: center
+              background: btnFace
+              border: 2
+              borderColor: accent
+              radius: 0
+              ripple: false
+              onTap: {
+                haptic("medium")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key select")
+              }
+              Text { text: "SELECT / GO"; font: press; fontSize: 8; color: accent; maxLines: 1; align: center }
+            }
+            Row {
+              weight: 1
+              padding: [12, 12]
+              align: center
+              justify: center
+              background: btnFace
+              border: 2
+              borderColor: btnEdge
+              radius: 0
+              ripple: false
+              onTap: {
+                haptic("light")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh key menu")
+              }
+              Text { text: "< BACK"; font: press; fontSize: 8; color: foreground; maxLines: 1; align: center }
+            }
+          }
+        }
+      }
+    }
+
+    // ==================== APPLE TV APPS LAUNCHER VIEW ====================
+    if view == "apps" {
+      Column {
+        fill: true
+        padding: [16, 14, 16, insetB + 14]
+        gap: 12
+
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          Row {
+            padding: [12, 10]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: btnEdge
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              view = "remote"
+            }
+            Text { text: "<"; font: press; fontSize: 10; color: foreground; maxLines: 1 }
+          }
+          Text { text: "TV APPS"; font: press; fontSize: 11; color: accent; weight: 1; maxLines: 1 }
+          if connected {
+            Box {
+              ripple: false
+              onTap: {
+                haptic("light")
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh apps")
+              }
+              PixelTag { label: "SYNC"; tint: cyan; edge: cyan }
+            }
+          }
+          Row {
+            padding: [12, 10]
+            align: center
+            justify: center
+            background: btnFace
+            border: 2
+            borderColor: red
+            radius: 0
+            ripple: false
+            onTap: {
+              haptic("light")
+              view = "remote"
+            }
+            Text { text: "X"; font: press; fontSize: 9; color: red; maxLines: 1 }
+          }
+        }
+
+        if !connected {
+          Column {
+            fill: width
+            padding: 18
+            gap: 12
+            align: center
+            background: chassis
+            border: 2
+            borderColor: btnEdge
+            radius: 0
+            Text { text: "NO APPLE TV LINKED"; font: press; fontSize: 9; color: foreground; align: center }
+            Text { text: "PAIR AND CONNECT TO LAUNCH APPS ON YOUR TV."; font: press; fontSize: 7; color: muted; align: center }
+            Box {
+              ripple: false
+              onTap: {
+                view = "devices"
+                run("bash ~/.local/share/omalauncher-atv/ctl.sh scan")
+              }
+              PixelTag { label: "FIND APPLE TV"; tint: accent; edge: accent }
+            }
+          }
+        } else {
+          Box {
+            fill: width
+            padding: [10, 8]
+            background: lcdBg
+            border: 2
+            borderColor: btnEdge
+            radius: 0
+            Input {
+              text: appQuery
+              placeholder: "FILTER TV APPS..."
+              font: press
+              fontSize: 9
+              color: foreground
+              underline: false
+              onChange: appQuery = value
+            }
+          }
+
+          Column {
+            weight: 1
+            fill: width
+            scroll: true
+            gap: 8
+
+            if len(filteredApps) == 0 {
+              Text { text: len(tvApps) == 0 ? "TAP SYNC TO LOAD APPS" : "NO MATCH"; font: press; fontSize: 8; color: muted; padding: 14; align: center }
+            } else {
+              for a in filteredApps key a.id {
+                Row {
+                  fill: width
+                  padding: 12
+                  gap: 10
+                  align: center
+                  background: chassis
+                  border: 2
+                  borderColor: btnEdge
+                  radius: 0
+                  onTap: {
+                    haptic("medium")
+                    lastAction = upper(a.name)
+                    lastActionAt = now
+                    run("bash ~/.local/share/omalauncher-atv/ctl.sh launch ${sh(a.id)}")
+                    view = "remote"
+                  }
+                  Canvas {
+                    width: 12
+                    height: 12
+                    rect(2, 2, 8, 8, fill: accent)
+                  }
+                  Text { text: upper(a.name); font: press; fontSize: 9; color: foreground; weight: 1; maxLines: 1 }
+                  Text { text: ">"; font: press; fontSize: 9; color: muted }
+                }
+              }
+            }
+            Spacer { height: 12 }
+          }
+        }
+      }
+    }
+  }
+}
