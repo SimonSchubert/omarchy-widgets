@@ -18,7 +18,7 @@ through and its hues in the paper, the hills and the cards, and it follows when 
   flattened near the edge, and drawn out after your finger past it; hold still for one deep thumbprint. It
   softens back to round over a few hours.
   Hold the time to choose how it looks: six typefaces, nine sculpted drawn faces (Bauhaus, Chrono, Eclipse,
-  Sundial, Ribbon, Railway, Flip, Nixie and Deco — pure Canvas geometry, no text), or nine faces drawn in dots
+  Sundial, Ribbon, Railway, animated split-flap Flip, Nixie and Deco — pure Canvas geometry, no text), or nine faces drawn in dots
   and light (a dot matrix, single dots, halftone, the hours over the minutes, a ring of the hour's minutes, a
   dotted dial, segments, strips of light and neon).
   The speaker by the battery chooses the voice, or silence. From any other page, the orb sits in the corner:
