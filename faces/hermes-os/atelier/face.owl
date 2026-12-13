@@ -11,7 +11,7 @@
 // the latest ones to pick up again, and Arch's packages and updates, after the
 // console face.
 face "atelier" {
-  meta { owl: 29; description: "Your whole home on one sheet of paper: tap a mark and it turns into that page, the AI you talk to, today, your day, replies, journeys, focus, switches or a workbench."; version: "4.3"; license: "MIT"; category: "home" }
+  meta { owl: 29; description: "Your whole home on one sheet of paper: tap a mark and it turns into that page, the AI you talk to, today, your day, replies, journeys, focus, switches or a workbench."; version: "4.4"; license: "MIT"; category: "home" }
   requires { pacman: ["jq", "curl", "python", "rhvoice", "rhvoice-language-english", "rhvoice-voice-slt", "rhvoice-voice-clb", "libpulse", "util-linux", "procps-ng", "imagemagick"] }
   edge: true
   statusBar: false
@@ -65,7 +65,8 @@ face "atelier" {
   let aiCode = """
 #!/usr/bin/env bash
 # The AI behind Atelier, the seven home pages in ~/.config/omalauncher/widgets/atelier*.owl. One assistant
-# for all of them: answers come from Claude Code (claude -p), and its voice from RHVoice or, where they are
+# for all of them: answers come from the launcher's default coding agent (~/.config/omalauncher/agent:
+# agy, claude, codex or hermes; claude if unset), and its voice from RHVoice or, where they are
 # set up (voices-setup), from the neural voices in ./voices, played on the phone through PulseAudio.
 #   ai ask <id> <text> [notifications-json]        answer something said (or Brief me); read it aloud
 #   ai draft <id> <app> <who> <message> [tone] [avoid]
@@ -93,7 +94,17 @@ D="${ATELIER_DIR:-$HOME/.local/share/atelier}"
 T="$D/turns"
 mkdir -p "$T" "$D/done"
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+AGENT_FILE="${OMALAUNCHER_AGENT_FILE:-$HOME/.config/omalauncher/agent}"
 CLAUDE="$(command -v claude || echo "$HOME/.local/share/mise/installs/claude/latest/claude")"
+AGY="$(command -v agy || echo "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")"
+CODEX="$(command -v codex || echo "$HOME/.local/share/mise/installs/codex/latest/bin/codex")"
+HERMES="$(command -v hermes || echo "$HOME/.local/bin/hermes")"
+
+active_agent() {
+  local a=""
+  [ -f "$AGENT_FILE" ] && a="$(tr -d ' \t\r\n' < "$AGENT_FILE" | tr '[:upper:]' '[:lower:]')"
+  echo "${a:-claude}"
+}
 
 put() { # put <file> <json>: write atomically, so a page never reads half a file
   local tmp; tmp="$(mktemp "$D/.w.XXXXXX")" && printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
@@ -126,29 +137,118 @@ once() { # once <kind> <id>: true the first time this id is seen
   return 0
 }
 
-claude_json() { # claude_json <system> <schema> <tools> <prompt>: prints the structured answer, or nothing
-  local model out
-  if ! [ -x "$CLAUDE" ]; then
-    echo "Claude Code isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
-    return 1
-  fi
-  model="$(cat "$D/model" 2>/dev/null || echo sonnet)"
-  if [ -n "$3" ]; then
-    out="$(cd "$D" && printf '%s' "$4" | timeout 170 "$CLAUDE" -p --safe-mode --no-session-persistence \
-      --model "$model" --tools $3 --allowedTools $3 \
-      --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
-  else
-    out="$(cd "$D" && printf '%s' "$4" | timeout 150 "$CLAUDE" -p --safe-mode --no-session-persistence \
-      --model "$model" --tools "" \
-      --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
-  fi
-  jq -ce '.structured_output // (.result | fromjson)' <<<"$out" 2>/dev/null || {
-    jq -r '.result // empty' <<<"$out" 2>/dev/null | head -c 160 > "$T/last.why"
-    return 1
-  }
+extract_json() { # pull a JSON object out of raw text (even if wrapped in code fences)
+  python3 -I -c '
+import json, re, sys
+s = sys.stdin.read().strip()
+s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S).strip()
+try:
+    obj = json.loads(s)
+    if isinstance(obj, dict):
+        print(json.dumps(obj))
+        sys.exit(0)
+except Exception:
+    pass
+dec = json.JSONDecoder()
+for i, ch in enumerate(s):
+    if ch == "{":
+        try:
+            obj, _ = dec.raw_decode(s[i:])
+            if isinstance(obj, dict):
+                print(json.dumps(obj))
+                sys.exit(0)
+        except Exception:
+            pass
+sys.exit(1)
+'
 }
 
-why() { local w; w="$(cat "$T/last.why" 2>/dev/null)"; [ -z "$w" ] && w="$(tail -c 160 "$T/last.err" 2>/dev/null)"; echo "${w:-Claude did not answer.}"; }
+agent_json() { # agent_json <system> <schema> <tools> <prompt>: prints the structured answer, or nothing
+  local agent model out full_prompt sfile ofile
+  rm -f "$T/last.why" "$T/last.err"
+  agent="$(active_agent)"
+  model=""
+  [ -f "$D/model" ] && model="$(tr -d ' \t\r\n' < "$D/model")"
+  case "$agent" in
+    agy|antigravity)
+      if ! [ -x "$AGY" ]; then
+        echo "Antigravity (agy) isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
+        return 1
+      fi
+      if [ -n "$3" ]; then
+        full_prompt="$1"$'\n\n'"Use web search only if needed for current facts; do not edit files or run shell commands."$'\n\n'"$4"
+      else
+        full_prompt="$1"$'\n\n'"Do not call any tools or run any commands; reply directly with the JSON object."$'\n\n'"$4"
+      fi
+      local args=(--disable-slash-commands --mode plan --output-format json --json-schema "$2" --print-timeout 160s)
+      if [ -n "$model" ] && [[ ! "$model" =~ ^(haiku|sonnet|opus)$ ]]; then
+        args+=(--model "$model")
+      fi
+      out="$(cd "$D" && timeout 170 "$AGY" "${args[@]}" --print="$full_prompt" </dev/null 2>"$T/last.err")"
+      local cid
+      cid="$(jq -r '.conversation_id // empty' <<<"$out" 2>/dev/null || true)"
+      [ -n "$cid" ] && "$AGY" conversations clean --yes "$cid" </dev/null >/dev/null 2>&1 || true
+      jq -ce '.structured_output // ((.response // empty) | fromjson)' <<<"$out" 2>/dev/null || {
+        jq -r '.structured_output // .response // empty' <<<"$out" 2>/dev/null | extract_json && return 0
+        jq -r '.error // .message // .response // empty' <<<"$out" 2>/dev/null | head -c 160 > "$T/last.why"
+        return 1
+      }
+      ;;
+    codex)
+      if ! [ -x "$CODEX" ]; then
+        echo "Codex isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
+        return 1
+      fi
+      sfile="$T/schema.$$.json"; ofile="$T/out.$$.json"
+      printf '%s' "$2" > "$sfile"
+      full_prompt="$1"$'\n\n'"$4"
+      local args=(exec --ephemeral --skip-git-repo-check --sandbox read-only --output-schema "$sfile" -o "$ofile")
+      if [ -n "$model" ] && [[ ! "$model" =~ ^(haiku|sonnet|opus)$ ]]; then
+        args+=(-m "$model")
+      fi
+      (cd "$D" && printf '%s' "$full_prompt" | timeout 170 "$CODEX" "${args[@]}" - >/dev/null 2>"$T/last.err")
+      out="$(cat "$ofile" 2>/dev/null)"
+      rm -f "$sfile" "$ofile"
+      jq -ce '.' <<<"$out" 2>/dev/null || { extract_json <<<"$out" && return 0; head -c 160 <<<"$out" > "$T/last.why"; return 1; }
+      ;;
+    hermes)
+      if ! [ -x "$HERMES" ]; then
+        echo "Hermes isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
+        return 1
+      fi
+      full_prompt="$1"$'\n\n'"Reply with ONLY a valid JSON object matching this JSON Schema (no markdown fences, no extra text): $2"$'\n\n'"$4"
+      local args=(chat --query-file - --oneshot -Q --safe-mode)
+      if [ -n "$model" ] && [[ ! "$model" =~ ^(haiku|sonnet|opus)$ ]]; then
+        args+=(-m "$model")
+      fi
+      [ -z "$3" ] && args+=(-t "")
+      out="$(cd "$D" && printf '%s' "$full_prompt" | timeout 170 "$HERMES" "${args[@]}" 2>"$T/last.err")"
+      extract_json <<<"$out" || { head -c 160 <<<"$out" > "$T/last.why"; return 1; }
+      ;;
+    *)
+      if ! [ -x "$CLAUDE" ]; then
+        echo "Claude Code isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
+        return 1
+      fi
+      model="${model:-sonnet}"
+      if [ -n "$3" ]; then
+        out="$(cd "$D" && printf '%s' "$4" | timeout 170 "$CLAUDE" -p --safe-mode --no-session-persistence \
+          --model "$model" --tools $3 --allowedTools $3 \
+          --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
+      else
+        out="$(cd "$D" && printf '%s' "$4" | timeout 150 "$CLAUDE" -p --safe-mode --no-session-persistence \
+          --model "$model" --tools "" \
+          --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
+      fi
+      jq -ce '.structured_output // (.result | fromjson)' <<<"$out" 2>/dev/null || {
+        jq -r '.result // empty' <<<"$out" 2>/dev/null | head -c 160 > "$T/last.why"
+        return 1
+      }
+      ;;
+  esac
+}
+
+why() { local w; w="$(cat "$T/last.why" 2>/dev/null)"; [ -z "$w" ] && w="$(tail -c 160 "$T/last.err" 2>/dev/null)"; echo "${w:-The AI did not answer.}"; }
 
 context() { # what the AI knows besides what was said
   local loc lat="" lon="" wx cal
@@ -621,7 +721,7 @@ ask_work() {
   fi
   [ -n "$hist" ] && prompt+=$'\n\n'"Earlier in this conversation:"$'\n'"$hist"
   prompt+=$'\n\n'"User said: $q"
-  if so="$(claude_json "$ASK_SYS" "$ASK_SCHEMA" "$tools" "$prompt")" && jq -e '.say' <<<"$so" >/dev/null 2>&1; then
+  if so="$(agent_json "$ASK_SYS" "$ASK_SCHEMA" "$tools" "$prompt")" && jq -e '.say' <<<"$so" >/dev/null 2>&1; then
     put "$D/ask.json" "$(jq -c --arg id "$id" --arg q "$q" '{id: $id, status: "done", q: $q, at: (now | floor), say, detail}' <<<"$so")"
     local turn; turn="$(jq -c --arg q "$q" '{q: $q, say, detail, at: (now | floor)}' <<<"$so")"
     if jq -e 'type == "array"' "$D/history.json" >/dev/null 2>&1; then
@@ -664,7 +764,7 @@ draft_work() {
   prompt="$(context)"$'\n\n'"In $app, $who wrote: $msg"
   [ -n "$says" ] && prompt+=$'\n\n'"Tone the user picked: $tone ($says)."
   [ -n "$avoid" ] && prompt+=$'\n\n'"The user asked for a different reply this time: something different from: $avoid"
-  if so="$(claude_json "$DRAFT_SYS" "$DRAFT_SCHEMA" "" "$prompt")" && jq -e '.draft' <<<"$so" >/dev/null 2>&1; then
+  if so="$(agent_json "$DRAFT_SYS" "$DRAFT_SCHEMA" "" "$prompt")" && jq -e '.draft' <<<"$so" >/dev/null 2>&1; then
     finish draft.json "$id" done "$(jq -c '{draft, alt, tone}' <<<"$so")"
   else
     finish draft.json "$id" error "$(jq -cn --arg e "$(why)" '{draft: "", alt: "", tone: "", why: $e}')"
@@ -684,7 +784,7 @@ day_work() {
   wx="$(curl -sf --max-time 8 'https://wttr.in/?format=j1' 2>/dev/null)"
   [ -n "$wx" ] && prompt+=$'\n'"Weather: $(jq -r '.current_condition[0] | "\(.temp_F)°F, \(.weatherDesc[0].value | ascii_downcase)"' <<<"$wx"); today high $(jq -r '.weather[0].maxtempF' <<<"$wx")°F, low $(jq -r '.weather[0].mintempF' <<<"$wx")°F; $(jq -r '[.weather[0].hourly[] | select((.time | tonumber) >= 900 and (.time | tonumber) <= 1800) | (.chanceofrain | tonumber)] | max // 0' <<<"$wx")% chance of rain in the daytime."
   prompt+=$'\n'"Today's events (start-end, title): $(jq -r 'if length == 0 then "none" else map("\(.s)-\(.e) \(.t)") | join("; ") end' <<<"$ev" 2>/dev/null || echo none)"
-  if so="$(claude_json "$DAY_SYS" "$DAY_SCHEMA" "" "$prompt")" && jq -e '.items' <<<"$so" >/dev/null 2>&1; then
+  if so="$(agent_json "$DAY_SYS" "$DAY_SCHEMA" "" "$prompt")" && jq -e '.items' <<<"$so" >/dev/null 2>&1; then
     finish day.json "$id" done "$(jq -c '{items, mood}' <<<"$so")"
   else
     finish day.json "$id" error "$(jq -cn --arg e "$(why)" '{items: [], mood: "", why: $e}')"
@@ -736,12 +836,13 @@ case "${1:-}" in
   _draft) draft_work "$2" ;;
   _day) day_work "$2" ;;
   reset) rm -f "$D/history.json"; hush; put "$D/ask.json" '{"id":"","status":"idle","at":0}' ;;
+  agent) active_agent ;;
   model) if [ -n "${2:-}" ]; then echo "$2" > "$D/model"; fi; cat "$D/model" 2>/dev/null || echo sonnet ;;
   units) case "${2:-}" in us|metric) echo "$2" > "$D/units" ;; auto) rm -f "$D/units" ;; esac; cat "$D/units" 2>/dev/null || echo auto ;;
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac
 """
-  source aiSetup = cmd("d=~/.local/share/atelier; [ \"$(cat $d/ai 2>/dev/null | sha256sum | cut -c1-16)\" = 80cbd4fbd9f91dcd ] || { mkdir -p $d && printf '%s\n' ${sh(aiCode)} > $d/.ai.new && mv -f $d/.ai.new $d/ai; }") every 6h optional
+  source aiSetup = cmd("d=~/.local/share/atelier; [ \"$(cat $d/ai 2>/dev/null | sha256sum | cut -c1-16)\" = d3923f1e93c5df11 ] || { mkdir -p $d && printf '%s\n' ${sh(aiCode)} > $d/.ai.new && mv -f $d/.ai.new $d/ai; }") every 6h optional
   let vellumCode = """
 #!/usr/bin/env python3
 # vellum: the colours of the home screen's wallpaper, for Atelier's Folio when its paper is vellum (frosted glass).
@@ -1105,9 +1206,9 @@ if __name__ == "__main__":
   let oat = #E3DACC
   let manilla = #EBDBBC
   let kraft = #D4A27F
-  let clay = #D97757
-  let clayD = #BD5D3A
-  let clayL = #E8A283
+  let clay = #E05B5B
+  let clayD = #B83B3B
+  let clayL = #EE8282
   let ink = atDark ? inkN : inkL
   let ink2 = atDark ? ink2N : ink2L
   let ink3 = atDark ? ink3N : ink3L
@@ -2098,13 +2199,13 @@ if __name__ == "__main__":
   // sky after sunset, the sea at night, a dark room, kraft by lamplight and dusk in the workshop; the nearest
   // hill on the AI page and Switches is clay in the dark
   let looksN = {
-    ai: {paper: #1B1916, h1: #25211C, h2: #312820, h3: #55301F, land: 0.8, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
+    ai: {paper: #1B1916, h1: #25211C, h2: #312820, h3: #572323, land: 0.8, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     today: {paper: #1D1B18, h1: #27231E, h2: #312B23, h3: #3D3228, land: 0.85, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     day: {paper: #1D2517, h1: #182012, h2: #28321E, h3: #454333, land: 0.82, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     reply: {paper: #17273D, h1: #1C2F48, h2: #15253B, h3: #0F1B2E, land: 0.86, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     journey: {paper: #141D1D, h1: #27231E, h2: #312B23, h3: #3D3228, land: 1.3, swell: 0, sea: 1, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     focus: {paper: #121212, h1: #1A1A19, h2: #21211F, h3: #2A2927, land: 0.87, swell: 0, sea: 0, card: #2A2A28, mark: cloud, shade: #000000, txt: inkN},
-    switches: {paper: #251D15, h1: #30251B, h2: #472F21, h3: #653724, land: 0.84, swell: 0.2, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
+    switches: {paper: #251D15, h1: #30251B, h2: #4A2525, h3: #682B2B, land: 0.84, swell: 0.2, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     bench: {paper: #1B1A24, h1: #22212D, h2: #2A2937, h3: #343345, land: 0.86, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN}
   }
   // tgt: the page the sheet is (or is turning into); view: the page whose things are on it, which follows tgt
@@ -2239,7 +2340,7 @@ if __name__ == "__main__":
   let txtNow = mix(lkA.txt, lkB.txt, mk)
   let waveNow = mix(nightFrom ? #2A4340 : #9CB9AD, nightTo ? #2A4340 : #9CB9AD, mk)
   // clay for words on a card: the darker by day, the lighter by night
-  let clayT = atDark ? #EA9476 : clayD
+  let clayT = atDark ? #F28B8B : clayD
   let fbTone = mix(lkA.card, lkB.card, mk)
   let fbMark = mix(lkA.mark, lkB.mark, mk)
   let fbShade = mix(lkA.shade, lkB.shade, mk)
@@ -2424,11 +2525,11 @@ if __name__ == "__main__":
   let midX = X0 + CW / 2
   let clockS = clamp(CW * 0.27, 96, 116)
   // the clock's look, picked by holding the clock. Six are fonts from Google Fonts, each with the weight, spacing
-  // and size that make it sit like the first; nine are drawn, with no font to load: a dot matrix, a segment
-  // display and neon, and six of dots and light: a single-dot face, halftone, hours stacked over minutes, a ring
-  // of the hour's minutes, a dotted dial and strips of light. The launcher keeps 8 fonts a face at most, and a 9th throws them all out to load again,
-  // over and over while the picker shows them all, every word on the face flickering: with serifF, serifI and
-  // sansF that leaves five new ones here (build.py counts them).
+  // and size that make it sit like the first; eighteen are drawn, with no font or text to load: nine sculpted
+  // faces (Bauhaus, Chrono, Eclipse, Sundial, Ribbon, Railway, Flip, Nixie, Deco) and nine of dots and light
+  // (matrix, single-dot, halftone, stacked, orbit, dial, segment, strip, neon). The launcher keeps 8 fonts a
+  // face at most, and a 9th throws them all out to load again, over and over while the picker shows them all,
+  // every word on the face flickering: with serifF, serifI and sansF that leaves five new ones here (build.py counts them).
   state clockFont = "newsreader" persist
   let gf = "https://raw.githubusercontent.com/google/fonts/main/ofl/"
   let clockFonts = [
@@ -2438,6 +2539,15 @@ if __name__ == "__main__":
     {k: "michroma", name: "Michroma", url: gf + "michroma/Michroma-Regular.ttf", draw: "", wt: 400, ls: -2, sz: 0.68},
     {k: "zetta", name: "Zetta", url: gf + "lexendzetta/LexendZetta%5Bwght%5D.ttf", draw: "", wt: 100, ls: -4, sz: 0.78},
     {k: "monoton", name: "Monoton", url: gf + "monoton/Monoton-Regular.ttf", draw: "", wt: 400, ls: 0, sz: 0.95},
+    {k: "bauhaus", name: "Bauhaus", url: "", draw: "bauhaus", wt: 400, ls: 0, sz: 1},
+    {k: "chrono", name: "Chrono", url: "", draw: "chrono", wt: 400, ls: 0, sz: 1},
+    {k: "eclipse", name: "Eclipse", url: "", draw: "eclipse", wt: 400, ls: 0, sz: 1},
+    {k: "sundial", name: "Sundial", url: "", draw: "sundial", wt: 400, ls: 0, sz: 1},
+    {k: "ribbon", name: "Ribbon", url: "", draw: "ribbon", wt: 400, ls: 0, sz: 1},
+    {k: "swiss", name: "Railway", url: "", draw: "swiss", wt: 400, ls: 0, sz: 1},
+    {k: "flip", name: "Flip", url: "", draw: "flip", wt: 400, ls: 0, sz: 1},
+    {k: "nixie", name: "Nixie", url: "", draw: "nixie", wt: 400, ls: 0, sz: 1},
+    {k: "deco", name: "Deco", url: "", draw: "deco", wt: 400, ls: 0, sz: 1},
     {k: "matrix", name: "Matrix", url: "", draw: "matrix", wt: 400, ls: 0, sz: 1},
     {k: "dot", name: "Dot", url: "", draw: "dot", wt: 400, ls: 0, sz: 1},
     {k: "halftone", name: "Halftone", url: "", draw: "halftone", wt: 400, ls: 0, sz: 1},
@@ -2451,7 +2561,7 @@ if __name__ == "__main__":
   let cf = find(clockFonts, f => f.k == clockFont) ?? clockFonts[0]
   // the clock's box keeps one height whatever its look, and the picker hangs under it
   let clockH = clockS * 1.3
-  let neonCore = atDark ? #FFEADF : clayD
+  let neonCore = atDark ? #FFE4E4 : clayD
   // the drawn clocks' digits: 5 by 7 dots (matrix), 7 by 11 in one-dot strokes (dot, stack), 10 by 15 sized
   // 0 to 9 by how much of Outfit's digit each covers (halftone), and which of the 7 segments (top, upper right,
   // lower right, bottom, lower left, upper left, middle) each lights, the segments' ends in a digit 1 by 2
@@ -2460,9 +2570,24 @@ if __name__ == "__main__":
   let halfGlyphs = ["003799730006975579604940000494960000006992000000298000000008700000000770000000077000000007800000000892000000299600000069494000049405975579600037997300", "002777720000255693000000029300000002930000000293000000029300000002930000000293000000029300000002930000000293000000029300000002930000000293000000027200", "003799740006974479504930000591030000019400000001940000000393000000188000000079200000079300000069300000069400000069400000059400000059866666656777777776", "177777777415555558920000004930000003940000002950000002860000000799850000010149700000000394000000008600000000770000000196471000069328965589500158997300", "000027300000007800000003930000000870000000492000000196001830059100293019500029306800002930974444596499999999990000002930000000293000000029300000001730", "037777777104955555510580000000067000000007600000000752342000088988982004400028810000000195000000007700000000770000000096471000069329965589500158997300", "000003730000001960000000781000000592000000394000000188675200079755794039500005937800000087950000005995000000597700000087394000059305974479500037997300", "677777777645555555960000000293000000068000000019400000004910000000860000000392000000068000000019400000005910000000860000000392000000078000000017300000", "003799730004963369400860000680193000039119400004910681001860017966971003886688302950000592680000008676000000677800000087494000049407964469700047997400", "003799730005974479603950000594780000008795000000599500000059780000008739500005940597557970002677881000000493000000295000000187000000069100000037300000"]
   let segOn = [[1, 1, 1, 1, 1, 1, 0], [0, 1, 1, 0, 0, 0, 0], [1, 1, 0, 1, 1, 0, 1], [1, 1, 1, 1, 0, 0, 1], [0, 1, 1, 0, 0, 1, 1], [1, 0, 1, 1, 0, 1, 1], [1, 0, 1, 1, 1, 1, 1], [1, 1, 1, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 1, 1]]
   let segLines = [[0, 0, 1, 0], [1, 0, 1, 1], [1, 1, 1, 2], [0, 2, 1, 2], [0, 1, 0, 2], [0, 0, 0, 1], [0, 1, 1, 1]]
-  // a drawn clock: t is "12:48", its digits sz dp high (the stack, the ring and the dial are as high as two
-  // lines of them). Only the sizes are worked out here; the drawing, in the Canvas, runs when t changes
-  component DrawnClock(style = "matrix", t = "12:48", sz = 80, tone = ink, glow = clay, core = ink, dark = false) {
+  // curved geometric vector strokes for Flip and Nixie digits 0..9 in [0..1] x [0..2]:
+  // ["L", x1, y1, x2, y2] for a straight segment, ["A", cx, cy, r, startDeg, sweepDeg] for a circular arc
+  let vecGlyphs = [
+    [["A", 0.5, 0.5, 0.5, 270, 180], ["L", 1, 0.5, 1, 1.5], ["A", 0.5, 1.5, 0.5, 90, 180], ["L", 0, 1.5, 0, 0.5]],
+    [["L", 0.24, 0.36, 0.55, 0], ["L", 0.55, 0, 0.55, 2], ["L", 0.18, 2, 0.92, 2]],
+    [["A", 0.5, 0.5, 0.5, 260, 215], ["L", 0.953, 0.711, 0.02, 2], ["L", 0.02, 2, 1, 2]],
+    [["A", 0.48, 0.46, 0.46, 265, 275], ["A", 0.48, 1.46, 0.54, 0, 255]],
+    [["L", 0.74, 0, 0.02, 1.38], ["L", 0.02, 1.38, 1, 1.38], ["L", 0.74, 0, 0.74, 2]],
+    [["L", 0.92, 0, 0.12, 0], ["L", 0.12, 0, 0.12, 0.84], ["L", 0.12, 0.84, 0.48, 0.84], ["A", 0.48, 1.42, 0.58, 0, 250]],
+    [["A", 0.52, 0.54, 0.52, 270, 130], ["L", 0, 0.54, 0, 1.5], ["A", 0.5, 1.5, 0.5, 0, 360]],
+    [["L", 0.04, 0, 0.98, 0], ["L", 0.98, 0, 0.34, 2]],
+    [["A", 0.5, 0.46, 0.46, 0, 360], ["A", 0.5, 1.46, 0.54, 0, 360]],
+    [["A", 0.5, 0.5, 0.5, 0, 360], ["L", 1, 0.5, 1, 1.46], ["A", 0.48, 1.46, 0.52, 90, 130]]
+  ]
+  // a drawn clock: t is "12:48", its digits sz dp high (the stack, rings and sculpted dials are as high as two
+  // lines of them). Pure Canvas geometry — no text calls. Only the sizes are worked out here; the drawing runs
+  // when t or sec changes
+  component DrawnClock(style = "matrix", t = "12:48", sz = 80, tone = ink, glow = clay, core = ink, dark = false, sec = 22) {
     Box {
       let nh = len(t) - 3
       // the dot grids: a column between digits, the colon a column of its own
@@ -2480,15 +2605,437 @@ if __name__ == "__main__":
       let k = style == "strip" ? 0 : 0.1
       let pad = style == "neon" || style == "strip" ? th * 2.3 : th / 2
       let xc = nh * w + (nh - 1) * gd + gc
-      // the stack's dot, and the ring's radius
+      // the stack's dot, and the circular dials' radius
       let ps = sz * 0.8 / 11
       let R = sz * 0.86
       let m = sz * 0.06
+      let roundDial = style == "dial" || style == "orbit" || style == "bauhaus" || style == "chrono" || style == "eclipse" || style == "sundial" || style == "ribbon" || style == "swiss"
+      // flip, nixie and deco dimensions
+      let flW = sz * 1.38
+      let flH = sz * 1.18
+      let flGap = sz * 0.22
+      let flPad = sz * 0.08
+      let nxW = sz * 0.68
+      let nxH = sz * 1.24
+      let nxC = sz * 0.28
+      let nxG = sz * 0.11
+      let nxP = sz * 0.1
+      let dcW = sz * 0.66
+      let dcH = sz * 1.1
+      let dcC = sz * 0.28
+      let dcG = sz * 0.16
+      let dcP = sz * 0.08
       Canvas {
-        width: grid ? (nh * (gw + 1) + cw + 2 * gw + 2) * p : style == "stack" ? 15 * ps + m * 2 : style == "dial" || style == "orbit" ? R * 2 + m * 2 : pad * 2 + xc + th + gc + 2 * w + gd + sz * k
-        height: grid ? sz : style == "stack" ? 23 * ps + m * 2 : style == "dial" || style == "orbit" ? R * 2 + m * 2 : sz + pad * 2
+        width: grid ? (nh * (gw + 1) + cw + 2 * gw + 2) * p : style == "stack" ? 15 * ps + m * 2 : roundDial ? R * 2 + m * 2 : style == "flip" ? flW * 2 + flGap + flPad * 2 : style == "nixie" ? nxP * 2 + (nh + 2) * nxW + nxC + (nh + 2) * nxG : style == "deco" ? dcP * 2 + (nh + 2) * dcW + dcC + (nh + 2) * dcG : pad * 2 + xc + th + gc + 2 * w + gd + sz * k
+        height: grid ? sz : style == "stack" ? 23 * ps + m * 2 : roundDial ? R * 2 + m * 2 : style == "flip" ? flH + flPad * 2 : style == "nixie" ? nxH + nxP * 2 + sz * 0.1 : style == "deco" ? dcH + dcP * 2 : sz + pad * 2
         let hh = num(sub(t, 0, nh), 0)
         let mm = num(sub(t, nh + 1, nh + 3), 0)
+        if style == "bauhaus" {
+          // mid-century geometric color-blocked art dial with sculpted hands and lollipop second hand
+          let c0 = R + m
+          circle(c0 + sz * 0.015, c0 + sz * 0.025, R, fill: alpha(#000000, dark ? 0.36 : 0.09))
+          circle(c0, c0, R, fill: radial(c0 - R * 0.28, c0 - R * 0.28, R * 1.45, dark ? [#2C2925, #1E1C19] : [#FDFCF8, #EFECE2]))
+          arc(c0, c0, R * 0.87, 0, 90, fill: alpha(dark ? #B58B52 : #E6C994, dark ? 0.26 : 0.48))
+          arc(c0, c0, R * 0.56, 180, 90, fill: alpha(dark ? #5E8BB5 : #6A9BCC, dark ? 0.26 : 0.22))
+          arc(c0, c0, R * 0.84, 105, 65, stroke: alpha(glow, 0.76), width: max(1.2, sz * 0.05), cap: round)
+          circle(c0, c0, R * 0.56, stroke: alpha(tone, 0.14), width: max(0.7, sz * 0.012))
+          circle(c0, c0, R, stroke: alpha(tone, dark ? 0.3 : 0.22), width: max(1.0, sz * 0.022))
+          // 12 o'clock inward coral triangle & 11 architectural indices
+          path([[c0, c0 - R * 0.67], [c0 - sz * 0.058, c0 - R * 0.88], [c0 + sz * 0.058, c0 - R * 0.88]], fill: glow, closed: true)
+          for i in range(1, 12) {
+            let a = rad(i * 30)
+            let r1 = i % 3 == 0 ? R * 0.72 : R * 0.8
+            line(c0 + r1 * sin(a), c0 - r1 * cos(a), c0 + R * 0.88 * sin(a), c0 - R * 0.88 * cos(a), stroke: alpha(tone, i % 3 == 0 ? 0.92 : 0.45), width: max(0.8, sz * (i % 3 == 0 ? 0.044 : 0.02)), cap: butt)
+          }
+          let ah = rad((hh % 12) * 30 + mm * 0.5)
+          let am = rad(mm * 6)
+          let asec = rad(sec * 6)
+          let hdx = sin(ah); let hdy = -cos(ah); let hpx = cos(ah); let hpy = sin(ah)
+          path([
+            [c0 - hdx * R * 0.16 - hpx * sz * 0.036, c0 - hdy * R * 0.16 - hpy * sz * 0.036],
+            [c0 - hdx * R * 0.16 + hpx * sz * 0.036, c0 - hdy * R * 0.16 + hpy * sz * 0.036],
+            [c0 + hdx * R * 0.53 + hpx * sz * 0.012, c0 + hdy * R * 0.53 + hpy * sz * 0.012],
+            [c0 + hdx * R * 0.53 - hpx * sz * 0.012, c0 + hdy * R * 0.53 - hpy * sz * 0.012]
+          ], fill: tone, closed: true)
+          line(c0 - R * 0.15 * sin(am), c0 + R * 0.15 * cos(am), c0 + R * 0.77 * sin(am), c0 - R * 0.77 * cos(am), stroke: tone, width: max(1.5, sz * 0.052), cap: round)
+          line(c0 - R * 0.22 * sin(asec), c0 + R * 0.22 * cos(asec), c0 + R * 0.82 * sin(asec), c0 - R * 0.82 * cos(asec), stroke: glow, width: max(0.8, sz * 0.02), cap: round)
+          circle(c0 + R * 0.65 * sin(asec), c0 - R * 0.65 * cos(asec), sz * 0.058, fill: glow)
+          circle(c0, c0, sz * 0.054, fill: tone)
+          circle(c0, c0, sz * 0.022, fill: dark ? #24211D : #FAF9F5)
+        }
+        if style == "chrono" {
+          // luxury Swiss dress watch: beveled bezel, double-baton 12, small-seconds subdial & faceted dauphine hands
+          let c0 = R + m
+          circle(c0, c0 + sz * 0.024, R, fill: alpha(#000000, dark ? 0.44 : 0.11))
+          circle(c0, c0, R, fill: linear(c0 - R, c0 - R, c0 + R, c0 + R, dark ? [#4A453E, #1C1A17] : [#E5E1D6, #A8A397]))
+          circle(c0, c0, R * 0.915, fill: radial(c0 - R * 0.22, c0 - R * 0.26, R * 1.32, dark ? [#2A2824, #171513] : [#FDFCF8, #E8E4D8]))
+          circle(c0, c0, R * 0.77, stroke: alpha(tone, 0.1), width: max(0.6, sz * 0.01))
+          for i in range(60) {
+            let a = rad(i * 6)
+            if i % 5 != 0 {
+              line(c0 + R * 0.84 * sin(a), c0 - R * 0.84 * cos(a), c0 + R * 0.885 * sin(a), c0 - R * 0.885 * cos(a), stroke: alpha(tone, 0.26), width: max(0.5, sz * 0.011))
+            }
+          }
+          // double baton at 12, sleek applied batons around the rest (shorter at 6 for subdial)
+          let bSep = sz * 0.032
+          line(c0 - bSep, c0 - R * 0.86, c0 - bSep, c0 - R * 0.7, stroke: tone, width: max(1.0, sz * 0.03), cap: butt)
+          line(c0 + bSep, c0 - R * 0.86, c0 + bSep, c0 - R * 0.7, stroke: tone, width: max(1.0, sz * 0.03), cap: butt)
+          for i in range(1, 12) {
+            let a = rad(i * 30)
+            let rIn = i == 6 ? R * 0.79 : i % 3 == 0 ? R * 0.71 : R * 0.75
+            line(c0 + rIn * sin(a), c0 - rIn * cos(a), c0 + R * 0.86 * sin(a), c0 - R * 0.86 * cos(a), stroke: alpha(tone, i % 3 == 0 ? 0.95 : 0.72), width: max(0.9, sz * (i % 3 == 0 ? 0.036 : 0.024)), cap: butt)
+          }
+          // 6 o'clock small-seconds subdial
+          let sy = c0 + R * 0.43
+          let sr = R * 0.24
+          circle(c0, sy, sr, fill: alpha(tone, dark ? 0.12 : 0.055), stroke: alpha(tone, 0.2), width: max(0.6, sz * 0.011))
+          for i in range(12) {
+            let a = rad(i * 30)
+            let rIn = i % 3 == 0 ? sr * 0.7 : sr * 0.82
+            line(c0 + rIn * sin(a), sy - rIn * cos(a), c0 + sr * 0.92 * sin(a), sy - sr * 0.92 * cos(a), stroke: alpha(tone, i % 3 == 0 ? 0.65 : 0.3), width: max(0.5, sz * 0.012))
+          }
+          let asec = rad(sec * 6)
+          line(c0 - sr * 0.24 * sin(asec), sy + sr * 0.24 * cos(asec), c0 + sr * 0.76 * sin(asec), sy - sr * 0.76 * cos(asec), stroke: glow, width: max(0.9, sz * 0.024), cap: round)
+          circle(c0, sy, sz * 0.026, fill: glow)
+          // faceted two-tone Dauphine hour & minute hands
+          let ah = rad((hh % 12) * 30 + mm * 0.5)
+          let am = rad(mm * 6)
+          let facet2 = mix(tone, dark ? #78736B : #8A867E, 0.48)
+          let hdx = sin(ah); let hdy = -cos(ah); let hpx = cos(ah); let hpy = sin(ah)
+          path([[c0 - hdx * R * 0.12, c0 - hdy * R * 0.12], [c0 + hpx * sz * 0.052, c0 + hpy * sz * 0.052], [c0 + hdx * R * 0.51, c0 + hdy * R * 0.51]], fill: tone, closed: true)
+          path([[c0 - hdx * R * 0.12, c0 - hdy * R * 0.12], [c0 - hpx * sz * 0.052, c0 - hpy * sz * 0.052], [c0 + hdx * R * 0.51, c0 + hdy * R * 0.51]], fill: facet2, closed: true)
+          let mdx = sin(am); let mdy = -cos(am); let mpx = cos(am); let mpy = sin(am)
+          path([[c0 - mdx * R * 0.14, c0 - mdy * R * 0.14], [c0 + mpx * sz * 0.042, c0 + mpy * sz * 0.042], [c0 + mdx * R * 0.77, c0 + mdy * R * 0.77]], fill: tone, closed: true)
+          path([[c0 - mdx * R * 0.14, c0 - mdy * R * 0.14], [c0 - mpx * sz * 0.042, c0 - mpy * sz * 0.042], [c0 + mdx * R * 0.77, c0 + mdy * R * 0.77]], fill: facet2, closed: true)
+          circle(c0, c0, sz * 0.048, fill: glow)
+          circle(c0 - sz * 0.01, c0 - sz * 0.01, sz * 0.016, fill: #FFF4EC)
+        }
+        if style == "eclipse" {
+          // celestial astrolabe: midnight sky medallion, central eclipse corona, orbiting golden Sun (h), crescent Moon (m) & comet (s)
+          let c0 = R + m
+          let ah = rad((hh % 12) * 30 + mm * 0.5)
+          let am = rad(mm * 6)
+          let asec = rad(sec * 6)
+          circle(c0, c0 + sz * 0.022, R, fill: alpha(#000000, dark ? 0.48 : 0.18))
+          circle(c0, c0, R, fill: radial(c0 - R * 0.18, c0 - R * 0.22, R * 1.25, [#252C42, #141826, #0C0E18]))
+          circle(c0, c0, R - sz * 0.012, stroke: alpha(#E5C790, 0.58), width: max(1.0, sz * 0.024))
+          circle(c0, c0, R * 0.75, stroke: alpha(#EDE6DA, 0.16), width: max(0.6, sz * 0.012))
+          circle(c0, c0, R * 0.47, stroke: alpha(#E5C790, 0.22), width: max(0.6, sz * 0.012))
+          for i in range(12) {
+            let a = rad(i * 30)
+            let sx = c0 + R * 0.885 * sin(a)
+            let sy = c0 - R * 0.885 * cos(a)
+            if i % 3 == 0 {
+              let dr = sz * 0.036
+              path([[sx, sy - dr], [sx + dr * 0.7, sy], [sx, sy + dr], [sx - dr * 0.7, sy]], fill: #E8CA91, closed: true)
+            } else {
+              circle(sx, sy, sz * 0.016, fill: alpha(#F2ECDF, 0.55))
+            }
+          }
+          // central solar eclipse corona & dark lunar disc
+          circle(c0, c0, R * 0.27, fill: radial(c0, c0, R * 0.27, [alpha(#FF8A5B, 0.58), alpha(#E5A95C, 0.24), alpha(#E5A95C, 0)]))
+          circle(c0, c0, R * 0.145, stroke: #F7D488, width: max(0.9, sz * 0.024))
+          circle(c0 + R * 0.02 * sin(ah), c0 - R * 0.02 * cos(ah), R * 0.132, fill: #121624)
+          // seconds comet trail on outer ecliptic
+          arc(c0, c0, R * 0.885, sec * 6 - 34, 34, stroke: alpha(glow, 0.52), width: max(0.9, sz * 0.02), cap: round)
+          circle(c0 + R * 0.885 * sin(asec), c0 - R * 0.885 * cos(asec), sz * 0.03, fill: #FFD2B8)
+          // orbiting golden Sun for the hour
+          let hx = c0 + R * 0.47 * sin(ah)
+          let hy = c0 - R * 0.47 * cos(ah)
+          line(c0 + R * 0.16 * sin(ah), c0 - R * 0.16 * cos(ah), hx, hy, stroke: alpha(#F5C97B, 0.35), width: max(0.7, sz * 0.014))
+          circle(hx, hy, sz * 0.14, fill: radial(hx, hy, sz * 0.14, [alpha(#FFB067, 0.7), alpha(#E05B5B, 0.22), alpha(#E05B5B, 0)]))
+          circle(hx, hy, sz * 0.072, fill: #F7CA79)
+          circle(hx, hy, sz * 0.038, fill: #FFF6DC)
+          // orbiting silver Crescent Moon for the minute
+          let mx = c0 + R * 0.75 * sin(am)
+          let my = c0 - R * 0.75 * cos(am)
+          circle(mx, my, sz * 0.11, fill: radial(mx, my, sz * 0.11, [alpha(#EAEFF8, 0.3), alpha(#EAEFF8, 0)]))
+          circle(mx, my, sz * 0.064, fill: #F4F1E8)
+          circle(mx + sz * 0.026 * cos(am), my + sz * 0.026 * sin(am), sz * 0.054, fill: #151926)
+        }
+        if style == "sundial" {
+          // sculpted recessed architectural paper dish with cast shadow wedge & raised clay gnomon
+          let c0 = R + m
+          let ahDeg = (hh % 12) * 30 + mm * 0.5
+          let ah = rad(ahDeg)
+          let am = rad(mm * 6)
+          circle(c0, c0, R, fill: linear(c0 - R, c0 - R, c0 + R, c0 + R, dark ? [#161412, #38332E] : [#D9D5C9, #FFFFFF]))
+          circle(c0, c0, R * 0.935, fill: radial(c0 + R * 0.22, c0 + R * 0.22, R * 1.35, dark ? [#2B2723, #1A1815] : [#FBF9F3, #E6E2D5]))
+          // carved radial hour grooves
+          for i in range(12) {
+            let a = rad(i * 30)
+            line(c0 + R * 0.24 * sin(a), c0 - R * 0.24 * cos(a), c0 + R * 0.87 * sin(a), c0 - R * 0.87 * cos(a), stroke: i == 0 ? alpha(glow, 0.55) : alpha(tone, dark ? 0.13 : 0.09), width: max(0.7, sz * (i % 3 == 0 ? 0.022 : 0.013)))
+          }
+          // outer sunlit hour-progress rim arc
+          arc(c0, c0, R * 0.89, 0, max(2, mm * 6), stroke: alpha(glow, 0.58), width: max(1.1, sz * 0.028), cap: round)
+          // cast shadow wedge behind the hour gnomon
+          arc(c0, c0, R * 0.62, ahDeg, 26, fill: alpha(#000000, dark ? 0.36 : 0.11))
+          arc(c0, c0, R * 0.6, ahDeg, 10, fill: alpha(#000000, dark ? 0.26 : 0.09))
+          // raised tapered coral-clay gnomon monolith (hour)
+          let hdx = sin(ah); let hdy = -cos(ah); let hpx = cos(ah); let hpy = sin(ah)
+          path([
+            [c0 + hpx * sz * 0.052, c0 + hpy * sz * 0.052],
+            [c0 - hpx * sz * 0.052, c0 - hpy * sz * 0.052],
+            [c0 + hdx * R * 0.61 - hpx * sz * 0.016, c0 + hdy * R * 0.61 - hpy * sz * 0.016],
+            [c0 + hdx * R * 0.61 + hpx * sz * 0.016, c0 + hdy * R * 0.61 + hpy * sz * 0.016]
+          ], fill: glow, closed: true)
+          // crisp ink minute blade with soft cast shadow & rim pointer dot
+          line(c0 + sz * 0.018, c0 + sz * 0.022, c0 + R * 0.81 * sin(am) + sz * 0.018, c0 - R * 0.81 * cos(am) + sz * 0.022, stroke: alpha(#000000, dark ? 0.34 : 0.13), width: max(1.2, sz * 0.036), cap: round)
+          line(c0, c0, c0 + R * 0.81 * sin(am), c0 - R * 0.81 * cos(am), stroke: tone, width: max(1.2, sz * 0.036), cap: round)
+          circle(c0 + R * 0.89 * sin(am), c0 - R * 0.89 * cos(am), sz * 0.036, fill: glow)
+          // raised central sculpted dome
+          circle(c0 + sz * 0.014, c0 + sz * 0.02, R * 0.16, fill: alpha(#000000, dark ? 0.42 : 0.14))
+          circle(c0, c0, R * 0.16, fill: radial(c0 - R * 0.05, c0 - R * 0.05, R * 0.24, dark ? [#46413B, #23201D] : [#FFFFFF, #DDD8CA]))
+          circle(c0, c0, R * 0.16, stroke: alpha(tone, 0.12), width: max(0.6, sz * 0.012))
+        }
+        if style == "ribbon" {
+          // three plush concentric radial progress arcs: outer = minutes, middle = hours, inner = seconds
+          let c0 = R + m
+          let bw = max(2.2, sz * 0.138)
+          let rM = R * 0.84
+          let rH = R * 0.59
+          let rS = R * 0.35
+          // subtle 12-hour compass notches around outer rim
+          for i in range(12) {
+            let a = rad(i * 30)
+            if i == 0 {
+              circle(c0, c0 - R * 0.99, sz * 0.03, fill: glow)
+            } else {
+              line(c0 + R * 0.96 * sin(a), c0 - R * 0.96 * cos(a), c0 + R * 1.02 * sin(a), c0 - R * 1.02 * cos(a), stroke: alpha(tone, i % 3 == 0 ? 0.5 : 0.22), width: max(0.7, sz * 0.018), cap: round)
+            }
+          }
+          // recessed tracks
+          circle(c0, c0, rM, stroke: alpha(tone, dark ? 0.11 : 0.08), width: bw)
+          circle(c0, c0, rH, stroke: alpha(glow, dark ? 0.16 : 0.13), width: bw)
+          circle(c0, c0, rS, stroke: alpha(dark ? #D8A972 : #B88652, 0.14), width: bw * 0.82)
+          // swept arcs
+          let mDeg = max(4, mm * 6 + sec * 0.1)
+          let hDeg = max(4, ((hh % 12) + mm / 60) * 30)
+          let sDeg = max(4, sec * 6)
+          arc(c0, c0, rM, 0, mDeg, stroke: tone, width: bw, cap: round)
+          arc(c0, c0, rH, 0, hDeg, stroke: glow, width: bw, cap: round)
+          arc(c0, c0, rS, 0, sDeg, stroke: dark ? #DFB27C : #BA8650, width: bw * 0.82, cap: round)
+          // luminous leading-tip pips
+          let am = rad(mDeg)
+          let ah = rad(hDeg)
+          let asec = rad(sDeg)
+          circle(c0 + rM * sin(am), c0 - rM * cos(am), bw * 0.24, fill: dark ? #1E1C19 : #FAF9F5)
+          circle(c0 + rH * sin(ah), c0 - rH * cos(ah), bw * 0.24, fill: #FFF4EC)
+          circle(c0 + rS * sin(asec), c0 - rS * cos(asec), bw * 0.18, fill: dark ? #1E1C19 : #FAF9F5)
+          circle(c0, c0, sz * 0.052, fill: alpha(tone, 0.35))
+        }
+        if style == "swiss" {
+          // iconic Swiss station modernist clock: crisp bezel, bold bar indices, paddle hands & clay lollipop second hand
+          let c0 = R + m
+          circle(c0, c0 + sz * 0.022, R, fill: alpha(#000000, dark ? 0.44 : 0.14))
+          circle(c0, c0, R, fill: dark ? #3B3732 : #262523)
+          circle(c0, c0, R * 0.915, fill: dark ? #1C1A18 : #FAF9F5)
+          for i in range(60) {
+            let a = rad(i * 6)
+            if i % 5 == 0 {
+              line(c0 + R * 0.68 * sin(a), c0 - R * 0.68 * cos(a), c0 + R * 0.865 * sin(a), c0 - R * 0.865 * cos(a), stroke: tone, width: max(1.4, sz * (i % 15 == 0 ? 0.054 : 0.044)), cap: butt)
+            } else {
+              line(c0 + R * 0.805 * sin(a), c0 - R * 0.805 * cos(a), c0 + R * 0.865 * sin(a), c0 - R * 0.865 * cos(a), stroke: alpha(tone, 0.65), width: max(0.6, sz * 0.017), cap: butt)
+            }
+          }
+          let ah = rad((hh % 12) * 30 + mm * 0.5)
+          let am = rad(mm * 6)
+          let asec = rad(sec * 6)
+          // tapered rectangular Swiss paddle hands with counterweights
+          let hdx = sin(ah); let hdy = -cos(ah); let hpx = cos(ah); let hpy = sin(ah)
+          path([
+            [c0 - hdx * R * 0.19 - hpx * sz * 0.044, c0 - hdy * R * 0.19 - hpy * sz * 0.044],
+            [c0 - hdx * R * 0.19 + hpx * sz * 0.044, c0 - hdy * R * 0.19 + hpy * sz * 0.044],
+            [c0 + hdx * R * 0.56 + hpx * sz * 0.032, c0 + hdy * R * 0.56 + hpy * sz * 0.032],
+            [c0 + hdx * R * 0.56 - hpx * sz * 0.032, c0 + hdy * R * 0.56 - hpy * sz * 0.032]
+          ], fill: tone, closed: true)
+          let mdx = sin(am); let mdy = -cos(am); let mpx = cos(am); let mpy = sin(am)
+          path([
+            [c0 - mdx * R * 0.21 - mpx * sz * 0.036, c0 - mdy * R * 0.21 - mpy * sz * 0.036],
+            [c0 - mdx * R * 0.21 + mpx * sz * 0.036, c0 - mdy * R * 0.21 + mpy * sz * 0.036],
+            [c0 + mdx * R * 0.81 + mpx * sz * 0.022, c0 + mdy * R * 0.81 + mpy * sz * 0.022],
+            [c0 + mdx * R * 0.81 - mpx * sz * 0.022, c0 + mdy * R * 0.81 - mpy * sz * 0.022]
+          ], fill: tone, closed: true)
+          // signature Swiss lollipop second hand
+          line(c0 - R * 0.26 * sin(asec), c0 + R * 0.26 * cos(asec), c0 + R * 0.64 * sin(asec), c0 - R * 0.64 * cos(asec), stroke: glow, width: max(1.0, sz * 0.026), cap: butt)
+          circle(c0 + R * 0.65 * sin(asec), c0 - R * 0.65 * cos(asec), sz * 0.088, fill: glow)
+          circle(c0, c0, sz * 0.044, fill: glow)
+          circle(c0, c0, sz * 0.016, fill: dark ? #1C1A18 : #FAF9F5)
+        }
+        if style == "flip" {
+          // dual-card mechanical Solari split-flap display with smooth custom-drawn curved vector digits
+          let flR = sz * 0.16
+          let parts = [sub(t, 0, nh), sub(t, nh + 1, nh + 3)]
+          let digH = flH * 0.62
+          let digW = digH * 0.5
+          let digGap = digW * 0.34
+          let sw = max(1.4, digH * 0.15)
+          for pIdx in range(2) {
+            let cx = flPad + pIdx * (flW + flGap)
+            let cy = flPad
+            let s = parts[pIdx]
+            let n = len(s)
+            rect(cx, cy + sz * 0.036, flW, flH, radius: flR, fill: alpha(#000000, dark ? 0.52 : 0.18))
+            rect(cx, cy, flW, flH, radius: flR, fill: dark ? #2C2924 : #211F1C)
+            rect(cx + sz * 0.015, cy + sz * 0.015, flW - sz * 0.03, flH * 0.5 - sz * 0.015, radius: flR * 0.82, fill: linear(cx, cy, cx, cy + flH * 0.5, dark ? [#3D3932, #312D27] : [#322F2A, #262420]))
+            rect(cx, cy, flW, flH, radius: flR, stroke: alpha(#FFFFFF, dark ? 0.12 : 0.07), width: max(0.7, sz * 0.014))
+            // draw curved vector digits centered inside the card
+            let totW = n * digW + (n - 1) * digGap
+            let sx0 = cx + (flW - totW) / 2
+            let sy0 = cy + (flH - digH) / 2
+            for j in range(n) {
+              let g = vecGlyphs[num(sub(s, j, j + 1), 0)]
+              let dx0 = sx0 + j * (digW + digGap)
+              for st in g {
+                if st[0] == "L" {
+                  line(dx0 + st[1] * digW, sy0 + st[2] * digW, dx0 + st[3] * digW, sy0 + st[4] * digW, stroke: #F5F1E8, width: sw, cap: round)
+                } else {
+                  arc(dx0 + st[1] * digW, sy0 + st[2] * digW, st[3] * digW, st[4], st[5], stroke: #F5F1E8, width: sw, cap: round)
+                }
+              }
+            }
+            // mechanical hinge slit, bottom-flap highlight, and metallic side tabs
+            let my = cy + flH * 0.5
+            line(cx, my, cx + flW, my, stroke: #100F0D, width: max(1.0, sz * 0.038))
+            line(cx + flR * 0.35, my + max(0.7, sz * 0.024), cx + flW - flR * 0.35, my + max(0.7, sz * 0.024), stroke: alpha(#FFFFFF, 0.12), width: max(0.5, sz * 0.012))
+            let tabW = max(1.2, sz * 0.048)
+            let tabH = max(2.2, sz * 0.14)
+            rect(cx + sz * 0.025, my - tabH / 2, tabW, tabH, radius: tabW * 0.4, fill: #5E5950)
+            rect(cx + flW - sz * 0.025 - tabW, my - tabH / 2, tabW, tabH, radius: tabW * 0.4, fill: #5E5950)
+          }
+          // twin coral-clay colon pips between the two cards
+          let colX = flPad + flW + flGap * 0.5
+          circle(colX, flPad + flH * 0.36, sz * 0.045, fill: glow)
+          circle(colX, flPad + flH * 0.64, sz * 0.045, fill: glow)
+        }
+        if style == "nixie" {
+          // glowing vintage Nixie vacuum glass tubes with mesh, specular highlight & incandescent curved wire filaments
+          let digH = nxH * 0.58
+          let digW = digH * 0.48
+          for i in range(len(t)) {
+            let c = sub(t, i, i + 1)
+            let tx = nxP + (i < nh ? i * (nxW + nxG) : i == nh ? nh * (nxW + nxG) : nh * (nxW + nxG) + nxC + nxG + (i - nh - 1) * (nxW + nxG))
+            let ty = nxP
+            if c == ":" {
+              let ch = nxH * 0.72
+              let cy = ty + (nxH - ch) * 0.55
+              rect(tx + nxC * 0.15, cy + ch - sz * 0.02, nxC * 0.7, sz * 0.1, radius: sz * 0.025, fill: dark ? #3E3A34 : #4A4640)
+              rect(tx, cy, nxC, ch, radius: nxC * 0.48, fill: linear(tx, cy, tx + nxC, cy, [#16110F, #241914, #14100E]))
+              for py in [cy + ch * 0.35, cy + ch * 0.65] {
+                circle(tx + nxC * 0.5, py, sz * 0.1, fill: radial(tx + nxC * 0.5, py, sz * 0.1, [alpha(#FF6A22, 0.65), alpha(#FF4A14, 0)]))
+                circle(tx + nxC * 0.5, py, sz * 0.04, fill: #FF9C3D)
+                circle(tx + nxC * 0.5, py, sz * 0.02, fill: #FFF4D2)
+              }
+              rect(tx, cy, nxC, ch, radius: nxC * 0.48, stroke: alpha(#FFFFFF, 0.18), width: max(0.6, sz * 0.012))
+            } else {
+              let g = vecGlyphs[num(c, 0)]
+              // socket base & metal pins
+              rect(tx + nxW * 0.1, ty + nxH - sz * 0.03, nxW * 0.8, sz * 0.11, radius: sz * 0.03, fill: dark ? #423D36 : #4D4841)
+              for pin in [0.26, 0.5, 0.74] {
+                line(tx + nxW * pin, ty + nxH + sz * 0.075, tx + nxW * pin, ty + nxH + sz * 0.135, stroke: #8F867A, width: max(0.8, sz * 0.024), cap: round)
+              }
+              // glass dome & warm interior cathode aura
+              rect(tx, ty + sz * 0.025, nxW, nxH, radius: nxW * 0.48, fill: alpha(#000000, dark ? 0.48 : 0.18))
+              rect(tx, ty, nxW, nxH, radius: nxW * 0.48, fill: linear(tx, ty, tx + nxW, ty, [#16110F, #261A14, #14100E]))
+              circle(tx + nxW * 0.5, ty + nxH * 0.52, nxH * 0.44, fill: radial(tx + nxW * 0.5, ty + nxH * 0.52, nxH * 0.44, [alpha(#FF641E, 0.28), alpha(#FF4812, 0.08), alpha(#FF4812, 0)]))
+              // subtle anode mesh hairlines
+              for my in [0.3, 0.5, 0.7] {
+                line(tx + nxW * 0.14, ty + nxH * my, tx + nxW * 0.86, ty + nxH * my, stroke: alpha(#FFE0B5, 0.07), width: max(0.4, sz * 0.008))
+              }
+              // glowing multi-pass filament wire numeral
+              let dx0 = tx + (nxW - digW) * 0.5
+              let dy0 = ty + (nxH - digH) * 0.52
+              for pass in [[0.16, 0.27, #FF5118], [0.3, 0.165, #FF832B], [0.55, 0.098, #FFB44A]] {
+                layer(pass[0]) {
+                  for st in g {
+                    if st[0] == "L" {
+                      line(dx0 + st[1] * digW, dy0 + st[2] * digW, dx0 + st[3] * digW, dy0 + st[4] * digW, stroke: pass[2], width: max(1.0, digH * pass[1]), cap: round)
+                    } else {
+                      arc(dx0 + st[1] * digW, dy0 + st[2] * digW, st[3] * digW, st[4], st[5], stroke: pass[2], width: max(1.0, digH * pass[1]), cap: round)
+                    }
+                  }
+                }
+              }
+              for st in g {
+                if st[0] == "L" {
+                  line(dx0 + st[1] * digW, dy0 + st[2] * digW, dx0 + st[3] * digW, dy0 + st[4] * digW, stroke: #FFF5D6, width: max(0.7, digH * 0.052), cap: round)
+                } else {
+                  arc(dx0 + st[1] * digW, dy0 + st[2] * digW, st[3] * digW, st[4], st[5], stroke: #FFF5D6, width: max(0.7, digH * 0.052), cap: round)
+                }
+              }
+              // glass specular highlight & thin dome rim
+              line(tx + nxW * 0.2, ty + nxH * 0.2, tx + nxW * 0.2, ty + nxH * 0.78, stroke: alpha(#FFFFFF, 0.22), width: max(0.7, sz * 0.022), cap: round)
+              rect(tx, ty, nxW, nxH, radius: nxW * 0.48, stroke: alpha(#FFFFFF, dark ? 0.16 : 0.24), width: max(0.7, sz * 0.014))
+            }
+          }
+        }
+        if style == "deco" {
+          // sculptural Art-Deco / Bauhaus geometric block-and-arc poster digits with coral-clay inlays
+          let b = dcW * 0.23
+          for i in range(len(t)) {
+            let c = sub(t, i, i + 1)
+            let x = dcP + (i < nh ? i * (dcW + dcG) : i == nh ? nh * (dcW + dcG) : nh * (dcW + dcG) + dcC + dcG + (i - nh - 1) * (dcW + dcG))
+            let y = dcP
+            if c == ":" {
+              let cx = x + dcC * 0.5
+              let dr = sz * 0.078
+              for cy in [y + dcH * 0.34, y + dcH * 0.66] {
+                path([[cx, cy - dr], [cx + dr * 0.78, cy], [cx, cy + dr], [cx - dr * 0.78, cy]], fill: glow, closed: true)
+              }
+            } else {
+              let d = num(c, 0)
+              if d == 0 {
+                rect(x + b * 0.5, y + b * 0.5, dcW - b, dcH - b, radius: (dcW - b) * 0.5, stroke: tone, width: b)
+                line(x + dcW * 0.5, y + dcH * 0.28, x + dcW * 0.5, y + dcH * 0.72, stroke: glow, width: max(1.1, b * 0.46), cap: round)
+              }
+              if d == 1 {
+                path([[x + dcW * 0.54, y], [x + dcW * 0.54, y + dcH * 0.32], [x + dcW * 0.14, y + dcH * 0.32]], fill: glow, closed: true)
+                rect(x + dcW * 0.5, y, b * 1.15, dcH, radius: b * 0.08, fill: tone)
+                rect(x + dcW * 0.2, y + dcH - b * 0.55, dcW * 0.68, b * 0.55, fill: tone)
+              }
+              if d == 2 {
+                arc(x + dcW * 0.5, y + dcW * 0.48, dcW * 0.38, 255, 225, stroke: tone, width: b, cap: butt)
+                path([[x + dcW * 0.89, y + dcH * 0.38], [x + dcW * 0.62, y + dcH * 0.38], [x + dcW * 0.02, y + dcH - b * 0.85], [x + dcW * 0.32, y + dcH - b * 0.85]], fill: tone, closed: true)
+                rect(x + dcW * 0.02, y + dcH - b * 0.9, dcW * 0.96, b * 0.9, radius: b * 0.08, fill: glow)
+              }
+              if d == 3 {
+                arc(x + dcW * 0.44, y + dcH * 0.26, dcH * 0.21, 265, 275, stroke: tone, width: b * 0.95, cap: butt)
+                arc(x + dcW * 0.44, y + dcH * 0.72, dcH * 0.23, 0, 265, stroke: tone, width: b * 0.95, cap: butt)
+                circle(x + dcW * 0.38, y + dcH * 0.48, b * 0.52, fill: glow)
+              }
+              if d == 4 {
+                line(x + dcW * 0.66, y + b * 0.45, x + dcW * 0.12, y + dcH * 0.65, stroke: tone, width: b * 0.95, cap: butt)
+                rect(x + dcW * 0.62, y, b * 1.05, dcH, radius: b * 0.08, fill: tone)
+                rect(x + dcW * 0.02, y + dcH * 0.59, dcW * 0.96, b * 0.88, radius: b * 0.08, fill: glow)
+              }
+              if d == 5 {
+                rect(x + dcW * 0.08, y, dcW * 0.86, b * 0.88, radius: b * 0.08, fill: glow)
+                rect(x + dcW * 0.08, y + b * 0.75, b * 0.92, dcH * 0.38, fill: tone)
+                arc(x + dcW * 0.48, y + dcH * 0.69, dcH * 0.245, 315, 295, stroke: tone, width: b * 0.96, cap: butt)
+              }
+              if d == 6 {
+                circle(x + dcW * 0.5, y + dcH * 0.69, dcH * 0.235, stroke: tone, width: b * 0.95)
+                circle(x + dcW * 0.5, y + dcH * 0.69, b * 0.48, fill: glow)
+                line(x + dcW * 0.65, y + b * 0.38, x + dcW * 0.14, y + dcH * 0.62, stroke: tone, width: b * 0.95, cap: round)
+              }
+              if d == 7 {
+                rect(x + dcW * 0.02, y, dcW * 0.96, b * 0.92, radius: b * 0.08, fill: glow)
+                path([[x + dcW * 0.96, y + b * 0.85], [x + dcW * 0.64, y + b * 0.85], [x + dcW * 0.16, y + dcH], [x + dcW * 0.48, y + dcH]], fill: tone, closed: true)
+              }
+              if d == 8 {
+                circle(x + dcW * 0.5, y + dcH * 0.26, dcH * 0.19, stroke: tone, width: b * 0.9)
+                circle(x + dcW * 0.5, y + dcH * 0.71, dcH * 0.23, stroke: tone, width: b * 0.95)
+                circle(x + dcW * 0.5, y + dcH * 0.26, b * 0.38, fill: glow)
+                circle(x + dcW * 0.5, y + dcH * 0.71, b * 0.46, fill: glow)
+              }
+              if d == 9 {
+                circle(x + dcW * 0.5, y + dcH * 0.31, dcH * 0.235, stroke: tone, width: b * 0.95)
+                circle(x + dcW * 0.5, y + dcH * 0.31, b * 0.48, fill: glow)
+                line(x + dcW * 0.86, y + dcH * 0.38, x + dcW * 0.35, y + dcH - b * 0.38, stroke: tone, width: b * 0.95, cap: round)
+              }
+            }
+          }
+        }
         if grid {
           let glyphs = style == "matrix" ? dotGlyphs : style == "dot" ? dotBig : halfGlyphs
           for i in range(len(t)) {
@@ -3498,16 +4045,40 @@ if __name__ == "__main__":
     done
     printf ']\n'
   """
-  // the latest Codex sessions, from its rollout logs, and how many codex processes run
+  // the latest Antigravity (agy) conversations, and how many are currently active
   let bXsCmd = """
-    n=$(pgrep -x codex 2>/dev/null | wc -l)
-    ls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -4 | while read -r f; do
-      jq -cs --arg m "$(stat -c %Y "$f")" '
-        (map(select(.type == "session_meta"))[0].payload) as $s |
-        {id: $s.id, cwd: $s.cwd,
-         title: ([.[] | select(.type == "event_msg" and .payload.type == "user_message") | .payload.message][0] // null),
-         mtime: ($m | tonumber)}' "$f" 2>/dev/null
-    done | jq -cs --argjson n "$n" '{running: $n, sessions: .}'
+    export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+    AGY="$(command -v agy || echo "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")"
+    [ -x "$AGY" ] || { printf '{"running":0,"sessions":[]}\n'; exit 0; }
+    timeout 10 "$AGY" conversations list --limit 0 </dev/null 2>/dev/null | python3 -I -c '
+import json, re, sys, time
+skip = (
+    "You are the AI on the home screen",
+    "You draft text-message replies",
+    "You help lay out the user",
+    "Reply with say=",
+)
+pat = re.compile(r"^([0-9a-f-]{36})\s+\S+\s+\S+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(active|idle)\s+(.*)$")
+rows = []
+running = 0
+for line in sys.stdin:
+    m = pat.match(line.rstrip("\r\n"))
+    if not m:
+        continue
+    cid, ts, st, title = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+    if any(title.startswith(p) for p in skip):
+        continue
+    try:
+        mt = int(time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M")))
+    except Exception:
+        mt = 0
+    act = (st == "active")
+    if act:
+        running += 1
+    rows.append({"id": cid, "title": title or "Antigravity session", "mtime": mt, "active": act})
+rows.sort(key=lambda r: (1 if r["active"] else 0, r["mtime"]), reverse=True)
+print(json.dumps({"running": running, "sessions": rows[:6]}))
+'
   """
   source bLxS = cmd(benchOn ? bLxCmd : null) every 30m json optional
   source bCsS = cmd(benchOn ? bCsCmd : null) every 10s json optional
@@ -3515,9 +4086,9 @@ if __name__ == "__main__":
   source bXsS = cmd(benchOn ? bXsCmd : null) every 30s json timeout 20s optional
   let bAgents = ag.installed ?? []
   let bUpdates = num(drawer.updates, 0)
-  // (the limits are left out of this copy: they need the logins Claude Code and Codex keep)
+  // (the limits are left out of this copy: they need the logins Claude Code and Antigravity keep)
   let bClS = null
-  let bCxUS = null
+  let bAgUS = null
   // what each last said is kept, so the Workbench opens on what it showed before and updates over it, rather
   // than starting empty while its commands run (they run only while it shows, and answer "null" otherwise)
   state bLxK = null persist
@@ -3525,7 +4096,7 @@ if __name__ == "__main__":
   state bChK = null persist
   state bXsK = null persist
   state bClK = null persist
-  state bCxUK = null persist
+  state bAgUK = null persist
   on bLxS { if bLxS != null { bLxK = bLxS } }
   on bCsS { if bCsS != null { bCsK = bCsS } }
   on bChS { if bChS != null { bChK = bChS } }
@@ -3535,13 +4106,15 @@ if __name__ == "__main__":
   let bCh = bChS ?? bChK
   let bXs = bXsS ?? bXsK
   let bCl = bClS ?? bClK
-  let bCxU = bCxUS ?? bCxUK
+  let bAgU = bAgUS ?? bAgUK
   let bClL = bCl.limits ?? []
   let bCl5 = bCl == null ? null : bCl.five_hour != null ? {pct: num(bCl.five_hour.utilization, 0), at: parseTime(bCl.five_hour.resets_at ?? "")} : first(bClL.filter(l => l.kind == "session").map(l => {pct: num(l.percent, 0), at: parseTime(l.resets_at ?? "")}))
   let bClW = bCl == null ? null : bCl.seven_day != null ? {pct: num(bCl.seven_day.utilization, 0), at: parseTime(bCl.seven_day.resets_at ?? "")} : first(bClL.filter(l => l.kind == "weekly_all").map(l => {pct: num(l.percent, 0), at: parseTime(l.resets_at ?? "")}))
-  let bRl = bCxU.rate_limit
-  let bCx5 = bRl.primary_window == null ? null : {pct: num(bRl.primary_window.used_percent, 0), at: bRl.primary_window.reset_at ?? (bRl.primary_window.reset_after_seconds == null ? null : now + bRl.primary_window.reset_after_seconds)}
-  let bCxW = bRl.secondary_window == null ? null : {pct: num(bRl.secondary_window.used_percent, 0), at: bRl.secondary_window.reset_at ?? (bRl.secondary_window.reset_after_seconds == null ? null : now + bRl.secondary_window.reset_after_seconds)}
+  let bAg5 = bAgU == null || bAgU.five_hour == null ? null : {pct: num(bAgU.five_hour.used_percent, 0), at: parseTime(bAgU.five_hour.resets_at ?? "")}
+  let bAgW = bAgU == null || bAgU.seven_day == null ? null : {pct: num(bAgU.seven_day.used_percent, 0), at: parseTime(bAgU.seven_day.resets_at ?? "")}
+  let bAgX = bAgU == null ? null : bAgU.extra
+  let bAgX5 = bAgX == null || bAgX.five_hour == null ? null : {pct: num(bAgX.five_hour.used_percent, 0), at: parseTime(bAgX.five_hour.resets_at ?? "")}
+  let bAgXW = bAgX == null || bAgX.seven_day == null ? null : {pct: num(bAgX.seven_day.used_percent, 0), at: parseTime(bAgX.seven_day.resets_at ?? "")}
   let bLimRows = []
   // Claude's last long turn, as the claude-done hook noted it: the Workbench's mark has a dot until you look
   source doneF = file("~/.local/share/atelier/claude-done.json") json optional
@@ -3551,12 +4124,15 @@ if __name__ == "__main__":
   let bUpgraded = parseTime(bLx.upgraded ?? "")
   let bSess = (bCs ?? []).sortBy(s => s.status == "idle" ? 1 : 0)
   let bBusy = len(bSess.filter(s => s.status != "idle"))
+  let bAgRun = num(bXs.running, 0)
+  let bOpenTotal = len(bSess) + bAgRun
+  let bBusyTotal = bBusy + bAgRun
   let bCC = bAgents.find(a => a.bin == "claude")
-  let bCX = bAgents.find(a => a.bin == "codex")
+  let bAG = bAgents.find(a => a.bin == "agy")
   let bXsess = (bXs.sessions ?? []).filter(x => x != null && x.id != null)
   let bHist = (bCh ?? []).filter(h => h != null && h.id != null)
   let bPast = bHist.filter(h => !bSess.any(s => s.sessionId == h.id))
-  // the running sessions first, then the latest past ones of Claude Code and Codex, newest first
+  // the running sessions first, then the latest past ones of Claude Code and Antigravity, newest first
   let bRunning = bSess.map(s => {
     kind: "claude",
     run: true,
@@ -3565,6 +4141,15 @@ if __name__ == "__main__":
     note: s.status == "idle" ? "open, idle" : "${s.status} ${fmtDuration(max(0, now - num(s.statusUpdatedAt, 0) / 1000))}",
     hot: s.status != "idle",
     id: s.sessionId,
+    last: now
+  }) + bXsess.filter(x => x.active == true).map(x => {
+    kind: "agy",
+    run: true,
+    name: trim(first(lines(x.title ?? "")) ?? "") == "" ? "An Antigravity session" : trim(first(lines(x.title))),
+    cwd: "Antigravity",
+    note: "active",
+    hot: true,
+    id: x.id,
     last: now
   })
   let bResumable = (bPast.map(h => {
@@ -3576,28 +4161,28 @@ if __name__ == "__main__":
     hot: false,
     id: h.id,
     last: num(h.mtime, 0)
-  }) + bXsess.map(x => {
-    kind: "codex",
+  }) + bXsess.filter(x => x.active != true).map(x => {
+    kind: "agy",
     run: false,
-    name: trim(first(lines(x.title ?? "")) ?? "") == "" ? "A Codex session" : trim(first(lines(x.title))),
-    cwd: x.cwd ?? "",
-    note: x.mtime == null ? "" : now - x.mtime < 180 ? "active" : "${fmtAgo(x.mtime, now)} ago",
-    hot: x.mtime != null && now - x.mtime < 180,
+    name: trim(first(lines(x.title ?? "")) ?? "") == "" ? "An Antigravity session" : trim(first(lines(x.title))),
+    cwd: "Antigravity",
+    note: x.mtime == null ? "" : "${fmtAgo(x.mtime, now)} ago",
+    hot: false,
     id: x.id,
     last: num(x.mtime, 0)
   })).sortBy(r => -r.last)
   let bStrips = (bRunning + bResumable).take(4)
-  let bNote = !linux ? "Linux isn't running." : bBusy > 0 ? (bBusy == 1 ? "Claude is at work on something." : "${bBusy} sessions are at work.") : bDoneRecent ? "Claude finished “${doneF.title ?? "a session"}” ${fmtAgo(doneF.at, now)} ago." : bUpdates > 0 ? (bUpdates == 1 ? "One update waits for Arch." : "${bUpdates} updates wait for Arch.") : "All quiet at the bench."
+  let bNote = !linux ? "Linux isn't running." : bBusy > 0 ? (bBusy == 1 ? "Claude is at work on something." : "${bBusy} sessions are at work.") : bAgRun > 0 ? (bAgRun == 1 ? "Antigravity is active." : "${bAgRun} Antigravity sessions active.") : bDoneRecent ? "Claude finished “${doneF.title ?? "a session"}” ${fmtAgo(doneF.at, now)} ago." : bUpdates > 0 ? (bUpdates == 1 ? "One update waits for Arch." : "${bUpdates} updates wait for Arch.") : "All quiet at the bench."
   let bTop = land ? headY - 8 : headY + 84
   let bHeadH = 66
   let bRowH = 50
   let bSessH = bHeadH + 2 + (len(bStrips) == 0 ? 46 : len(bStrips) * bRowH) + 8
   let bArchH = 84
-  let bPills = [{k: "claude", label: "Claude", ic: ic_plus}, {k: "codex", label: "Codex", ic: ic_plus}, {k: "shell", label: "Shell", ic: ic_square_terminal}, {k: "files", label: "Files", ic: ic_folder}]
+  let bPills = [{k: "claude", label: "Claude", ic: ic_plus}, {k: "agy", label: "AGY", ic: ic_plus}, {k: "shell", label: "Shell", ic: ic_square_terminal}, {k: "files", label: "Files", ic: ic_folder}]
   let bPillW = (cw + mg * 2) / 4
   let bLimRowH = 58
   let bLimH = 22 + len(bLimRows) * bLimRowH + (len(bLimRows) - 1) * 8
-  let bGW = (cw - 40 - 62 - 28) / 2
+  let bGW = (cw - 40 - 82 - 24) / 2
   // a limit: what it's for and how much is used (clay from 80%), its groove filling with clay, and when it resets
   component BGauge(lbl, g, wd, sd = 0) {
     Column {
@@ -3677,8 +4262,8 @@ if __name__ == "__main__":
               haptic("light")
               if p.k == "claude" {
                 if bCC != null { open(bCC.key) } else { launcher("agents") }
-              } else if p.k == "codex" {
-                if bCX != null { open(bCX.key) } else { launcher("agents") }
+              } else if p.k == "agy" {
+                if bAG != null { open(bAG.key) } else { launcher("agents") }
               } else if p.k == "shell" {
                 terminal("bash -l", "arch")
               } else {
@@ -3912,7 +4497,7 @@ if __name__ == "__main__":
             if cf.draw != "" {
               Box {
                 offset: [0, -clockS * 0.05]
-                DrawnClock { style: cf.draw; t: fmtTime(now, "h:mm"); sz: clockS * 0.68; tone: ink; glow: clay; core: neonCore; dark: atDark }
+                DrawnClock { style: cf.draw; t: fmtTime(now, "h:mm"); sz: clockS * 0.68; tone: ink; glow: clay; core: neonCore; dark: atDark; sec: int(fmtTime(now, "s")) }
               }
             } else {
               Row {
@@ -3949,35 +4534,41 @@ if __name__ == "__main__":
                   border: 1
                   borderColor: alpha(ink, 0.08)
                   Text { text: "The clock"; font: serifF; fontSize: 16; color: ink2; width: hw - 24; align: center }
-                  for row in range(5) {
-                    if row == 0 || row == 2 { Text { text: row == 0 ? "Type" : "Drawn"; font: sansF; fontSize: 11; fontWeight: 600; letterSpacing: 0.6; color: alpha(ink2, 0.8); padding: [4, row == 0 ? 0 : 4, 0, 0] } }
-                    Row {
-                      width: hw - 24
-                      gap: 8
-                      for col in range(3) {
-                        let f = clockFonts[row * 3 + col]
-                        let picked = f.k == cf.k
-                        let cw = (hw - 24 - 16) / 3
-                        Box {
-                          width: cw
-                          height: 76
-                          radius: 16
-                          background: picked ? alpha(clay, 0.16) : alpha(ink, 0.04)
-                          border: picked ? 1.5 : 0
-                          borderColor: clay
-                          onTap: { haptic("light"); clockFont = f.k }
-                          Column {
+                  Column {
+                    width: hw - 24
+                    height: min(504, max(220, H - TOP - BOT - 130))
+                    scroll: true
+                    gap: 8
+                    for row in range(8) {
+                      if row == 0 || row == 2 || row == 5 { Text { text: row == 0 ? "Type" : row == 2 ? "Sculpted" : "Dot & Light"; font: sansF; fontSize: 11; fontWeight: 600; letterSpacing: 0.6; color: alpha(ink2, 0.8); padding: [4, row == 0 ? 0 : 4, 0, 0] } }
+                      Row {
+                        width: hw - 24
+                        gap: 8
+                        for col in range(3) {
+                          let f = clockFonts[row * 3 + col]
+                          let picked = f.k == cf.k
+                          let cw = (hw - 24 - 16) / 3
+                          Box {
                             width: cw
                             height: 76
-                            align: center
-                            justify: center
-                            gap: 6
-                            if f.draw != "" {
-                              DrawnClock { style: f.draw; t: fmtTime(now, "h:mm"); sz: 20; tone: ink; glow: clay; core: neonCore; dark: atDark }
-                            } else {
-                              Text { text: fmtTime(now, "h:mm"); font: f.url; fontSize: 30 * f.sz; fontWeight: f.wt; letterSpacing: f.ls * 0.3; color: ink; maxLines: 1; align: center; width: cw }
+                            radius: 16
+                            background: picked ? alpha(clay, 0.16) : alpha(ink, 0.04)
+                            border: picked ? 1.5 : 0
+                            borderColor: clay
+                            onTap: { haptic("light"); clockFont = f.k }
+                            Column {
+                              width: cw
+                              height: 76
+                              align: center
+                              justify: center
+                              gap: 6
+                              if f.draw != "" {
+                                DrawnClock { style: f.draw; t: fmtTime(now, "h:mm"); sz: 20; tone: ink; glow: clay; core: neonCore; dark: atDark; sec: 22 }
+                              } else {
+                                Text { text: fmtTime(now, "h:mm"); font: f.url; fontSize: 30 * f.sz; fontWeight: f.wt; letterSpacing: f.ls * 0.3; color: ink; maxLines: 1; align: center; width: cw }
+                              }
+                              Text { text: f.name; font: sansF; fontSize: 11; fontWeight: 600; color: picked ? clay : ink2; maxLines: 1; align: center; width: cw }
                             }
-                            Text { text: f.name; font: sansF; fontSize: 11; fontWeight: 600; color: picked ? clay : ink2; maxLines: 1; align: center; width: cw }
                           }
                         }
                       }
@@ -5878,7 +6469,7 @@ if __name__ == "__main__":
             Box {
               width: cw + mg * 2
               height: bSessH + mg * 2
-              Slab { wd: cw + mg * 2; ht: bSessH + mg * 2; mg: mg; strip: bBusy > 0 ? 5 : 0; seq: 0; shadeTone: #1F1E2A; ox: 29; oy: 13 }
+              Slab { wd: cw + mg * 2; ht: bSessH + mg * 2; mg: mg; strip: bBusyTotal > 0 ? 5 : 0; seq: 0; shadeTone: #1F1E2A; ox: 29; oy: 13 }
               Column {
                 offset: [mg, mg * 0.55]
                 width: cw
@@ -5891,21 +6482,21 @@ if __name__ == "__main__":
                   ripple: false
                   onPress: down = "bcc"
                   onRelease: down = ""
-                  onTap: { haptic("light"); if bCC != null { open(bCC.key) } else { launcher("agents") } }
+                  onTap: { haptic("light"); if ag.default != null { open(ag.default.key) } else if bAG != null { open(bAG.key) } else if bCC != null { open(bCC.key) } else { launcher("agents") } }
                   onLongPress: launcher("agents")
                   Row {
                     fill: true
                     padding: [20, 0, 20, 0]
                     align: center
                     gap: 14
-                    Icon { ic: ic_bot; sz: 28; tone: bBusy > 0 ? clay : ink }
+                    Icon { ic: ic_bot; sz: 28; tone: bBusyTotal > 0 ? clay : ink }
                     Column {
                       weight: 1
                       gap: 1
-                      Text { text: "Claude Code"; font: serifF; fontSize: 20; fontWeight: 500; color: ink; maxLines: 1 }
-                      Text { text: !linux ? "Linux isn't running" : bCs == null ? "Looking…" : bBusy > 0 ? "${bBusy} at work · ${len(bSess)} open" : len(bSess) > 0 ? (len(bSess) == 1 ? "One session open, idle" : "${len(bSess)} sessions open, idle") : "No sessions open"; font: serifF; fontSize: 15; color: ink2; maxLines: 1 }
+                      Text { text: "Sessions"; font: serifF; fontSize: 20; fontWeight: 500; color: ink; maxLines: 1 }
+                      Text { text: !linux ? "Linux isn't running" : bCs == null && bXs == null ? "Looking…" : bBusyTotal > 0 ? "${bBusyTotal} active · ${bOpenTotal} open" : bOpenTotal > 0 ? (bOpenTotal == 1 ? "One session open, idle" : "${bOpenTotal} sessions open, idle") : "No sessions open"; font: serifF; fontSize: 15; color: ink2; maxLines: 1 }
                     }
-                    Text { text: linux && bCs != null ? str(len(bSess)) : "—"; font: serifF; fontSize: 34; fontWeight: 400; color: bBusy > 0 ? clay : ink; maxLines: 1 }
+                    Text { text: linux && (bCs != null || bXs != null) ? str(bOpenTotal) : "—"; font: serifF; fontSize: 34; fontWeight: 400; color: bBusyTotal > 0 ? clay : ink; maxLines: 1 }
                   }
                 }
                 Box {
@@ -5926,14 +6517,14 @@ if __name__ == "__main__":
                       ripple: false
                       onPress: down = "bs${si}"
                       onRelease: down = ""
-                      onTap: { haptic("light"); if s.kind == "codex" { terminal("cd ${sh(s.cwd)} && codex resume ${sh(s.id)}", "codex") } else if s.run { terminal("cd ${sh(s.cwd)}", "shell") } else { terminal("cd ${sh(s.cwd)} && claude --resume ${sh(s.id)}", "claude") } }
+                      onTap: { haptic("light"); if s.kind == "agy" { terminal("agy --resume ${sh(s.id)}", "agy") } else if s.run { terminal("cd ${sh(s.cwd)}", "shell") } else { terminal("cd ${sh(s.cwd)} && claude --resume ${sh(s.id)}", "claude") } }
                       onLongPress: launcher("agents")
                       Box {
                         width: 38
                         height: 38
                         align: center
                         Groove { wd: 38; ht: 38; mg: 3; tone: ivory; ox: 7 + si * 31; oy: 3 + si * 17 }
-                        Text { text: s.kind == "codex" ? "Cx" : "Cc"; font: serifF; fontSize: 15; fontWeight: 600; color: s.hot ? clay : ink2; align: center }
+                        Text { text: s.kind == "agy" ? "Ag" : "Cc"; font: serifF; fontSize: 15; fontWeight: 600; color: s.hot ? clay : ink2; align: center }
                       }
                       Column {
                         weight: 1
@@ -5965,11 +6556,11 @@ if __name__ == "__main__":
                       width: cw - 40
                       height: bLimRowH
                       align: center
-                      gap: 14
+                      gap: 12
                       Column {
-                        width: 62
+                        width: 82
                         gap: 1
-                        Text { text: r.name; font: serifF; fontSize: 17; fontWeight: 500; color: ink; maxLines: 1 }
+                        Text { text: r.name; font: serifF; fontSize: 16; fontWeight: 500; color: ink; maxLines: 1 }
                         Text { text: r.sub; font: serifF; fontSize: 13; color: ink3; maxLines: 1 }
                       }
                       BGauge { lbl: "5 hours"; g: r.a; wd: bGW; sd: ri * 2 }
