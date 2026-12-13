@@ -1,4 +1,8 @@
-# Omagara v2.1.1
+# Omagara v2.2.0
+
+## v2.2.0 changes: Search destinations
+
+Type in Search, then tap the inline globe (or selected destination icon) to send the current query. Hold the globe to open Search engine settings without losing the query; hold another destination icon to manage destinations. The browser entry in **⋮** also has a Search engine button. Enter opens the first visible app/contact match; if none match, it opens the selected destination by default. Calculator expressions stay local and automatic fallback waits for results to load. Tap **⋮** to choose Android's share sheet, add up to eight installed apps, select a one-use destination or set a persistent default. Disable automatic Enter fallback or external search entirely in that menu; restore either in **Omagara Settings → Search**, alongside calculator and contact search settings. App destinations copy the text and open the app; paste manually. Choose Google (default), DuckDuckGo, Brave Search, Bing, Startpage or a custom HTTPS search URL in **Settings → Search → Search engine**. For a custom engine, paste a known HTTPS search engine's home or supported search URL (including `https://noai.duckduckgo.com/`) to resolve it automatically. The resolved URL is shown before saving. Other engines require an explicit HTTPS URL with exactly one `%s` placeholder, e.g. `https://search.example.com/?q=%s`; search text is URL-encoded. No network discovery or guessing of unknown paths or parameters. The chosen engine opens through Android's default browser or resolver, independently of the browser's own search engine setting. OWL 29 cannot target arbitrary text fields or force a particular browser. Nothing is sent while typing. Saved destinations, engine and toggles are included in settings backups. No new permissions or packages.
 
 ## v2.1.1 changes
 
