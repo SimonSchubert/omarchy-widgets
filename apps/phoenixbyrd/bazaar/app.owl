@@ -1,0 +1,1423 @@
+app "bazaar" {
+  // A storefront for the omalauncher store: pill search, featured carousel, top charts,
+  // category shelves, a store-shaped detail page (stats strip, screenshots, ratings) and a bottom nav
+  // (For you / Top charts / Categories / Installed). Browsing is live from the store's published indexes;
+  // Install downloads the reviewed file from the same place the native store does, checks its SHA-256,
+  // and writes it, with the same market- file name and .market record, into the widgets folder, so the
+  // native store sees the install too. Uninstall moves the file to .removed, as the launcher does.
+  meta { owl: 24; description: "A bazaar for omalauncher apps, widgets, faces and panels: search, featured picks, top charts, categories, screenshots, ratings and install"; version: "1.0"; license: "MIT"; category: "system" }
+  requires { pacman: ["python"] }
+  title: ""
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#252B3A"/>
+    <path d="M97 92V72a31 31 0 0 1 62 0v20" fill="none" stroke="#F5D9A8" stroke-width="13"/>
+    <path d="M64 90h128l7 118a18 18 0 0 1-18 19H75a18 18 0 0 1-18-19z" fill="#F2A93B"/>
+    <rect x="64" y="90" width="128" height="17" fill="#D98E26"/>
+    <circle cx="102" cy="148" r="20" fill="#FFF8EC"/>
+    <circle cx="154" cy="148" r="20" fill="#FFF8EC"/>
+    <circle cx="102" cy="150" r="9" fill="#252B3A"/>
+    <circle cx="154" cy="150" r="9" fill="#252B3A"/>
+    <path d="M118 170h20l-10 13z" fill="#252B3A"/>
+  </svg>"""
+
+  state tab = "foryou" persist
+  state kind = "app" persist
+  state query = ""
+  state openKey = ""
+  state viewShot = ""
+  state forceKey = 0
+  state pullKey = 0
+  state actCmd = ""
+  state actKind = ""
+  state actId = ""
+  state actExtra = ""
+  state busyKey = ""
+  state message = ""
+  state confirmKey = ""
+  state chartSort = "top"
+  state catFilter = ""
+  state descFull = false
+
+  back: viewShot != "" || openKey != ""
+  onBack: {
+    if viewShot != "" {
+      viewShot = ""
+    } else if openKey != "" {
+      openKey = ""
+    }
+  }
+
+  source sys = android.system every 1m
+  source d = android.drawer
+  source said = android.speech
+  // Writes the helper the catalogue, install, uninstall and gesture commands run (kept in ~/.cache/play-store).
+  source boot = cmd("""
+    mkdir -p "$HOME/.cache/play-store"
+    cat > "$HOME/.cache/play-store/helper.py.tmp" <<'PY'
+    import gzip
+    import hashlib
+    import json
+    import os
+    import re
+    import sys
+    import time
+    import urllib.request
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    BASE = "https://simonschubert.github.io/omarchy-widgets/"
+    HOME = Path.home()
+    WDIR = HOME / ".config/omalauncher/widgets"
+    STYLE = HOME / ".config/omalauncher/style/style.toml"
+    TMP = HOME / ".cache/play-store"
+    FILES = {"widget": "index.json", "app": "apps.json", "face": "faces.json", "panel": "panels.json"}
+    KEYS = {"widget": "widgets", "app": "apps", "face": "faces", "panel": "panels"}
+    RECORD = {
+        "widget": WDIR / ".market.json",
+        "app": WDIR / ".market-apps.json",
+        "face": WDIR / ".market-faces.json",
+        "panel": WDIR / ".market-panels.json",
+    }
+    IDRE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9][a-z0-9-]{0,38}$")
+    NOLINUX = ("http GET ", "http POST ", "browser GET ", "image GET ", "sound GET ", "font GET ",
+               "read Android ", "read installed Android apps", "read the recently opened apps")
+    GESTURES = ("swipe-up", "swipe-down", "double-tap")
+
+
+    def fetch(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "omalauncher-play-store", "Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read()
+        if data[:2] == b"\x1f\x8b":
+            data = gzip.decompress(data)
+        return data
+
+
+    def fetch_json(path):
+        return json.loads(fetch(BASE + path).decode("utf-8"))
+
+
+    def index_doc(kind, force=False):
+        # The four indexes are a few MB together; cache each for ten minutes on disk (one minute when forced,
+        # so a pull-to-refresh fetches fresh indexes but an immediate second run still hits the cache).
+        TMP.mkdir(parents=True, exist_ok=True)
+        cache = TMP / ("idx-" + kind + ".json")
+        try:
+            if time.time() - cache.stat().st_mtime < (60 if force else 600):
+                return json.loads(cache.read_text())
+        except Exception:
+            pass
+        doc = fetch_json(FILES[kind])
+        try:
+            cache.write_text(json.dumps(doc))
+        except Exception:
+            pass
+        return doc
+
+
+    def ver_parts(v):
+        out = []
+        for p in str(v).split("."):
+            m = re.match(r"\d+", p or "")
+            out.append(int(m.group()) if m else 0)
+        return out
+
+
+    def cmp_ver(a, b):
+        pa, pb = ver_parts(a), ver_parts(b)
+        n = max(len(pa), len(pb))
+        pa += [0] * (n - len(pa))
+        pb += [0] * (n - len(pb))
+        return (pa > pb) - (pa < pb)
+
+
+    def file_for(kind, author, namepart, n=1):
+        word = "" if kind == "widget" else kind + "-"
+        return "market-" + word + author + "-" + namepart + (("." + str(n)) if n > 1 else "") + ".owl"
+
+
+    def load_record(kind):
+        try:
+            d = json.loads(RECORD[kind].read_text())
+            if isinstance(d, dict) and isinstance(d.get("data"), dict):
+                return d["data"]
+        except Exception:
+            pass
+        return {}
+
+
+    def save_record(kind, data):
+        p = RECORD[kind]
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps({"v": 1, "data": data}))
+        os.chmod(tmp, 0o600)
+        tmp.replace(p)
+
+
+    def gestures():
+        out = {"swipe-up": "", "swipe-down": "", "double-tap": ""}
+        try:
+            lines = STYLE.read_text().splitlines()
+        except Exception:
+            return out
+        sec = False
+        for ln in lines:
+            s = ln.strip()
+            if s.startswith("["):
+                sec = s == "[gestures]"
+                continue
+            if sec and "=" in s:
+                k, v = s.split("=", 1)
+                k = k.strip()
+                if k in out:
+                    out[k] = v.strip().strip('"').strip("'")
+        return out
+
+
+    def build_entry(kind, e, theme, rec, full=False):
+        eid = e.get("id") or ""
+        author = e.get("author") or eid.split("/")[0]
+        namepart = eid.split("/", 1)[-1]
+        pages = e.get("pages") or []
+        reg = rec.get(eid)
+        installed = False
+        iver = ""
+        edited = False
+        changed = False
+        if reg:
+            rfiles = [reg.get("file")] + [p.get("file") for p in (reg.get("pages") or [])]
+            installed = any(f and (WDIR / f).is_file() for f in rfiles)
+            if installed:
+                iver = reg.get("version") or ""
+                hashes = [reg.get("sha256")] + [p.get("sha256") for p in (reg.get("pages") or [])]
+                for f, h in zip(rfiles, hashes):
+                    if f and (WDIR / f).is_file():
+                        if not h or hashlib.sha256((WDIR / f).read_bytes()).hexdigest() != str(h).lower():
+                            edited = True
+                changed = (reg.get("commands") or []) != (e.get("commands") or []) or (reg.get("requires") or {}) != (e.get("requires") or {})
+        themes = e.get("themes") or {}
+        screens = e.get("screens") or e.get("widgetScreens") or {}
+        added = e.get("added") or ""
+        isnew = bool(e.get("new"))
+        if not isnew and added:
+            try:
+                d = date.fromisoformat(added[:10])
+                t = date.today()
+                isnew = d <= t and d > t - timedelta(days=3)
+            except Exception:
+                pass
+        cmds = e.get("commands") or []
+        reqs = e.get("requires") or {}
+        needs_linux = bool(reqs) or any(not c.startswith(NOLINUX) and not c.startswith("if Linux is installed: ") for c in cmds)
+        size = e.get("size")
+        ratings = e.get("ratings") or {}
+        if not full:
+            ratings = dict(list(ratings.items())[:3])
+        item = {
+            "kind": kind,
+            "key": kind + "/" + eid,
+            "id": eid,
+            "name": e.get("name") or namepart,
+            "author": author,
+            "version": e.get("version") or "",
+            "description": e.get("description") or "",
+            "license": e.get("license") or "",
+            "category": e.get("category") or "other",
+            "size": size,
+            "pages": len(pages),
+            "file": file_for(kind, author, namepart, 1),
+            "pkgs": [p for v in reqs.values() for p in (v or [])],
+            "cmdCount": len(cmds),
+            "shot": themes.get(theme) or e.get("preview") or "",
+            "shots": (screens.get(theme) or screens.get("tokyo-night") or [])[:4],
+            "iconUrl": e.get("iconFile") or "",
+            "owl": e.get("owl") or 1,
+            "added": added,
+            "isNew": isnew,
+            "stars": e.get("stars"),
+            "elo": e.get("elo") or 0,
+            "ratings": ratings,
+            "installed": installed,
+            "installedVersion": iver,
+            "update": bool(installed and cmp_ver(e.get("version") or "", iver) > 0),
+            "edited": edited,
+            "changed": changed,
+            "needsLinux": needs_linux,
+            "rankCat": 0,
+            "rankKind": 0,
+        }
+        if full:
+            item["path"] = e.get("path") or ""
+            item["sha256"] = (e.get("sha256") or "").lower()
+            item["requires"] = reqs
+            item["commands"] = cmds
+            item["pageFiles"] = [file_for(kind, author, namepart, i + 2) for i in range(len(pages))]
+        return item
+
+
+    def add_ranks(items):
+        groups = {}
+        for it in items:
+            groups.setdefault((it["kind"], it["category"]), []).append(it)
+            groups.setdefault((it["kind"], "*"), []).append(it)
+        for (kind, cat), g in groups.items():
+            g.sort(key=lambda x: -(x["elo"] or 0))
+            field = "rankKind" if cat == "*" else "rankCat"
+            for i, it in enumerate(g):
+                it[field] = i + 1
+
+
+    def do_catalog(theme, force, force_index=False):
+        TMP.mkdir(parents=True, exist_ok=True)
+        cache = TMP / "catalog-cache.json"
+        if not force and not force_index:
+            try:
+                c = json.loads(cache.read_text())
+                if c.get("theme") == theme and time.time() - c.get("t", 0) < 600:
+                    print(json.dumps(c["data"]))
+                    return
+            except Exception:
+                pass
+        try:
+            items = []
+            for kind in FILES:
+                rec = load_record(kind)
+                doc = index_doc(kind, force_index)
+                for e in doc.get(KEYS[kind]) or []:
+                    eid = e.get("id") or ""
+                    if not IDRE.match(eid) or (e.get("author") or "") != eid.split("/")[0]:
+                        continue
+                    items.append(build_entry(kind, e, theme, rec))
+            add_ranks(items)
+            data = {"items": items, "gestures": gestures(), "stale": False, "error": ""}
+            cache.write_text(json.dumps({"t": time.time(), "theme": theme, "data": data}))
+            print(json.dumps(data))
+        except Exception as ex:
+            try:
+                c = json.loads(cache.read_text())
+                d = c["data"]
+                d["stale"] = True
+                d["error"] = str(ex)
+                print(json.dumps(d))
+            except Exception:
+                print(json.dumps({"items": [], "gestures": gestures(), "stale": False, "error": str(ex)}))
+
+
+    def find_raw(kind, eid):
+        doc = index_doc(kind)
+        for e in doc.get(KEYS[kind]) or []:
+            if e.get("id") == eid:
+                return e
+        return None
+
+
+    def do_entry(key, theme):
+        kind, _, eid = (key or "").partition("/")
+        if kind not in FILES or not IDRE.match(eid or ""):
+            print("null")
+            return
+        e = find_raw(kind, eid)
+        if not e:
+            print("null")
+            return
+        item = build_entry(kind, e, theme, load_record(kind), full=True)
+        item["rankCat"] = 0
+        item["rankKind"] = 0
+        print(json.dumps(item))
+
+
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}))
+
+
+    def do_install(kind, eid):
+        if kind not in FILES or not IDRE.match(eid or ""):
+            fail("Unknown item.")
+            return
+        e = find_raw(kind, eid)
+        if not e:
+            fail("No longer in the store.")
+            return
+        author, namepart = eid.split("/", 1)
+        specs = [(e.get("path") or "", (e.get("sha256") or "").lower(), file_for(kind, author, namepart, 1))]
+        page_hashes = []
+        for i, p in enumerate(e.get("pages") or []):
+            specs.append((p.get("path") or "", (p.get("sha256") or "").lower(), file_for(kind, author, namepart, i + 2)))
+            page_hashes.append(specs[-1][1])
+        payloads = []
+        for path, sha, fname in specs:
+            data = fetch(BASE + path)
+            if hashlib.sha256(data).hexdigest().lower() != sha:
+                fail("Download did not match the store copy (SHA-256).")
+                return
+            payloads.append((fname, data))
+        written = []
+        for fname, data in payloads:
+            tmp = WDIR / (fname + ".part")
+            tmp.write_bytes(data)
+            os.chmod(tmp, 0o600)
+            tmp.replace(WDIR / fname)
+            written.append(fname)
+        rec = load_record(kind)
+        entry = {"file": written[0], "version": e.get("version") or "", "commands": e.get("commands") or [],
+                 "requires": e.get("requires") or {}, "sha256": specs[0][1]}
+        if page_hashes:
+            entry["pages"] = [{"file": written[i + 1], "sha256": page_hashes[i]} for i in range(len(page_hashes))]
+        rec[eid] = entry
+        save_record(kind, rec)
+        print(json.dumps({"ok": True, "id": eid, "file": written[0], "version": entry["version"]}))
+
+
+    def do_uninstall(kind, eid):
+        rec = load_record(kind)
+        reg = rec.get(eid)
+        if not reg:
+            fail("Not installed from the store.")
+            return
+        files = [reg.get("file")] + [p.get("file") for p in (reg.get("pages") or [])]
+        trash = WDIR / ".removed"
+        trash.mkdir(exist_ok=True)
+        for f in files:
+            if f:
+                src = WDIR / f
+                if src.is_file():
+                    dst = trash / f
+                    if dst.exists():
+                        dst.unlink()
+                    src.replace(dst)
+        del rec[eid]
+        save_record(kind, rec)
+        print(json.dumps({"ok": True, "id": eid}))
+
+
+    def do_gesture(g, fname):
+        if g not in GESTURES:
+            fail("Unknown gesture.")
+            return
+        if fname not in ("", "off") and not re.fullmatch(r"market-panel-[a-z0-9][a-z0-9-]*(\.\d+)?\.owl", fname or ""):
+            fail("Not a store panel file.")
+            return
+        try:
+            text = STYLE.read_text()
+        except Exception:
+            text = "version = 1\n"
+        lines = text.splitlines()
+        start = None
+        end = len(lines)
+        for i, ln in enumerate(lines):
+            if ln.strip() == "[gestures]":
+                start = i
+            elif start is not None and ln.strip().startswith("["):
+                end = i
+                break
+        keyre = re.compile(r"^\s*" + re.escape(g) + r"\s*=")
+        if start is None:
+            if fname and fname != "off":
+                if lines and lines[-1].strip() != "":
+                    lines.append("")
+                lines.append("[gestures]")
+                lines.append(g + ' = "' + fname + '"')
+        else:
+            body = [ln for ln in lines[start + 1:end] if not keyre.match(ln)]
+            if fname and fname != "off":
+                body.insert(0, g + ' = "' + fname + '"')
+            lines = lines[:start + 1] + body + lines[end:]
+        tmp = STYLE.with_name(STYLE.name + ".tmp")
+        tmp.write_text("\n".join(lines) + ("\n" if text.endswith("\n") or not text else ""))
+        try:
+            os.chmod(tmp, STYLE.stat().st_mode & 0o777)
+        except Exception:
+            os.chmod(tmp, 0o600)
+        tmp.replace(STYLE)
+        print(json.dumps({"ok": True, "gesture": g, "file": fname}))
+
+
+    def main():
+        if len(sys.argv) < 2:
+            fail("No request.")
+            return
+        cmd = sys.argv[1]
+        try:
+            if cmd == "catalog":
+                do_catalog(sys.argv[2] if len(sys.argv) > 2 else "tokyo-night",
+                           len(sys.argv) > 3 and sys.argv[3] not in ("0", ""),
+                           len(sys.argv) > 4 and sys.argv[4] not in ("0", ""))
+            elif cmd == "entry":
+                do_entry(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "tokyo-night")
+            elif cmd == "install":
+                do_install(sys.argv[2], sys.argv[3])
+            elif cmd == "uninstall":
+                do_uninstall(sys.argv[2], sys.argv[3])
+            elif cmd == "gesture":
+                do_gesture(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+            else:
+                fail("Unknown request.")
+        except Exception as ex:
+            if cmd == "catalog":
+                print(json.dumps({"items": [], "gestures": gestures(), "stale": False, "error": str(ex)}))
+            else:
+                fail(str(ex))
+
+
+    if __name__ == "__main__":
+        main()
+    PY
+    mv "$HOME/.cache/play-store/helper.py.tmp" "$HOME/.cache/play-store/helper.py"
+    echo ready
+  """) every 1h
+  source cat = cmd("while [ ! -f ~/.cache/play-store/helper.py ]; do sleep 1; done; python3 ~/.cache/play-store/helper.py catalog ${sh(sys.theme ?? "tokyo-night")} ${int(forceKey)} ${int(pullKey)}") json timeout 120s every 10m
+  source det = cmd(openKey == "" ? "echo null" : "python3 ~/.cache/play-store/helper.py entry ${sh(openKey)} ${sh(sys.theme ?? "tokyo-night")}") json timeout 60s
+  source act = cmd(actId == "" ? "echo null" : "python3 ~/.cache/play-store/helper.py ${sh(actCmd)} ${sh(actKind)} ${sh(actId)} ${sh(actExtra)}") json timeout 180s
+
+  asset icHome = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTIgM2w5IDhoLTN2OWExIDEgMCAwIDEtMSAxaC00di02YTEgMSAwIDAgMC0xLTFoLTBhMSAxIDAgMCAwLTEgMXY2SDdhMSAxIDAgMCAxLTEtMXYtOUgzeiIvPjwvc3ZnPg=="
+  asset icChart = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNNCAyMGgxNnYySDR6TTUgMTZ2LTVoM3Y1SDV6TTEwLjUgMTZWNmgzdjEwaC0zek0xNiAxNnYtOGgzdjhoLTN6Ii8+PC9zdmc+"
+  asset icGrid = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNNCA0aDd2N0g0ek0xMyA0aDd2N2gtN3pNNCAxM2g3djdINHpNMTMgMTNoN3Y3aC03eiIvPjwvc3ZnPg=="
+  asset icInstall = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTIgM3YxMC42bDMuMi0zLjIgMS40IDEuNEwxMiAxNi40bC00LjYtNC42IDEuNC0xLjRMMTIgMTMuNlYzek01IDE4aDE0djNINXoiLz48L3N2Zz4="
+  asset icSearch = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTUuNSAxNGgtLjc5bC0uMjgtLjI3YTYuNSA2LjUgMCAxIDAtLjcuN2wuMjcuMjh2Ljc5bDUgNC45OUwyMC40OSAxOWwtNC45OS01em0tNiAwQTQuNSA0LjUgMCAxIDEgMTQgOS41IDQuNSA0LjUgMCAwIDEgOS41IDE0eiIvPjwvc3ZnPg=="
+  asset icBack = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTkgMTFINy44M2w0Ljg4LTQuODgtMS40MS0xLjQxTDMuNyAxMi4zYTEgMSAwIDAgMCAwIDEuNDFsNy42IDcuNiAxLjQxLTEuNDFMNy44MyAxNUgxOXoiLz48L3N2Zz4="
+  asset icShare = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTggMTYuMDhjLS43NiAwLTEuNDQuMy0xLjk2Ljc3TDguOTEgMTIuN2EyLjkgMi45IDAgMCAwIDAtMS40bDcuMDUtNC4xMWMuNTQuNSAxLjI1LjgxIDIuMDQuODFhMyAzIDAgMCAwIDAtNiAzIDMgMCAwIDAtMi45MiAzYzAgLjI0LjA0LjQ3LjA5LjdMOC4wNCA5LjgxYTIuOTkgMi45OSAwIDAgMC0yLjA0LS44MSAzIDMgMCAwIDAgMCA2Yy43OSAwIDEuNS0uMzEgMi4wNC0uODFsNy4xMiA0LjE2Yy0uMDUuMjEtLjA4LjQzLS4wOC42NWEyLjkyIDIuOTIgMCAwIDAgNS44NCAwIDIuOTIgMi45MiAwIDAgMC0yLjkyLTIuOTJ6Ii8+PC9zdmc+"
+  asset icClose = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTkgNi40MUwxNy41OSA1IDEyIDEwLjU5IDYuNDEgNSA1IDYuNDEgMTAuNTkgMTIgNSAxNy41OSA2LjQxIDE5IDEyIDEzLjQxIDE3LjU5IDE5IDE5IDE3LjU5IDEzLjQxIDEyeiIvPjwvc3ZnPg=="
+  asset icMic = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTIgMTRhMyAzIDAgMCAwIDMtM1Y2YTMgMyAwIDAgMC02IDB2NWEzIDMgMCAwIDAgMyAzem01LTNhNSA1IDAgMCAxLTEwIDBINWE3IDcgMCAwIDAgNiA2LjkyVjIxaDJ2LTMuMDhBNyA3IDAgMCAwIDE5IDExaC0yeiIvPjwvc3ZnPg=="
+
+  let base = "https://simonschubert.github.io/omarchy-widgets/"
+  let items = cat.items ?? []
+  let byKind = items.filter(i => i.kind == kind)
+  let q = lower(trim(query))
+  let searching = q != ""
+  let results = searching ? byKind.filter(i => split(q, " ").all(w => contains(lower(i.name + " " + i.author + " " + i.category + " " + i.description), w))).sortBy(i => -(i.elo ?? 0)) : []
+  let filtered = byKind.filter(i => catFilter == "" ? true : catFilter == "new" ? i.isNew : i.category == catFilter)
+  let topAll = filtered.sortBy(i => -(i.elo ?? 0))
+  let topFive = topAll.take(5)
+  let featured = filtered.filter(i => !i.installed).sortBy(i => -(i.elo ?? 0)).take(8)
+  let newItems = byKind.filter(i => i.isNew).sortBy(i => -(parseTime(i.added ?? "") ?? 0)).take(10)
+  let suggested = topAll.filter(i => !any(topFive, f => f.key == i.key) && !any(featured.take(4), f => f.key == i.key)).take(12)
+  let chartList = chartSort == "new" ? filtered.sortBy(i => -(parseTime(i.added ?? "") ?? 0)) : chartSort == "az" ? filtered.sortBy(i => lower(i.name)) : topAll
+  let catGroup = groupBy(byKind, i => i.category)
+  let catList = keys(catGroup).map(c => {name: c, count: len(get(catGroup, c))}).sortBy(c => -c.count)
+  let topCats = catList.take(3)
+  let installedItems = byKind.filter(i => i.installed)
+  let updateItems = byKind.filter(i => i.update)
+  let gestures = cat.gestures ?? {}
+  let listCurrent = openKey == "" ? null : first(items.filter(i => i.key == openKey))
+  let current = det != null && det.key == openKey && listCurrent != null ? merge(det, {installed: listCurrent.installed, update: listCurrent.update, installedVersion: listCurrent.installedVersion, edited: listCurrent.edited, changed: listCurrent.changed, rankCat: listCurrent.rankCat, rankKind: listCurrent.rankKind}) : listCurrent
+  let detailApp = current != null && current.kind == "app" ? first(d.apps.filter(a => a.kind == "owl" && lower(a.name) == lower(current.name ?? ""))) : null
+  let similar = current != null ? byKind.filter(i => i.category == current.category && i.key != current.key).sortBy(i => -(i.elo ?? 0)).take(10) : []
+  let shotsAll = current == null ? [] : (current.shot != "" && current.shot != null ? [current.shot] : []) + (current.shots ?? [])
+
+  let foryouRows = flatten([
+    len(featured) > 0 ? [{key: "h-featured", type: "head", title: "Featured"}] : [],
+    len(featured) > 0 ? [{key: "r-featured", type: "hero", items: featured}] : [],
+    len(topFive) > 0 ? [{key: "h-top", type: "head", title: "Top charts", go: "charts"}] : [],
+    topFive.map(i => {key: "t-" + i.key, type: "chart", item: i, rank: i.rankKind}),
+    len(newItems) > 0 ? [{key: "h-new", type: "head", title: "New & trending"}] : [],
+    len(newItems) > 0 ? [{key: "r-new", type: "rail", items: newItems}] : [],
+    len(suggested) > 0 ? [{key: "h-sugg", type: "head", title: "Suggested for you"}] : [],
+    suggested.map(i => {key: "s-" + i.key, type: "row", item: i}),
+    flatten(topCats.map(c => [
+      {key: "h-cat-" + c.name, type: "head", title: capitalize(c.name), goCat: c.name},
+      {key: "r-cat-" + c.name, type: "rail", items: byKind.filter(i => i.category == c.name).sortBy(i => -(i.elo ?? 0)).take(8)}
+    ]))
+  ])
+  let chartRows = chartList.map((i, n) => {key: "c-" + i.key, type: "chart", item: i, rank: chartSort == "top" ? i.rankKind : n + 1})
+  let catsRows = flatten([
+    [{key: "h-cats", type: "head", title: "Categories"}],
+    chunk(catList, 2).map((pair, r) => {key: "cats:" + r, type: "cats", items: pair})
+  ])
+  let installedRows = flatten([
+    len(updateItems) > 0 ? [{key: "h-upd", type: "head", title: "Updates available"}] : [],
+    updateItems.map(i => {key: "u-" + i.key, type: "row", item: i}),
+    len(installedItems) > 0 ? [{key: "h-inst", type: "head", title: "Installed"}] : [],
+    installedItems.map(i => {key: "i-" + i.key, type: "row", item: i}),
+    len(installedItems) == 0 ? [{key: "e-inst", type: "empty", text: "Nothing of this kind is installed yet. Tap Install on anything you like."}] : []
+  ])
+  let searchRows = flatten([
+    [{key: "h-search", type: "head", title: "Results for: ${trim(query)}"}],
+    len(results) == 0 ? [{key: "e-search", type: "empty", text: "No matches. Try fewer words, or browse the categories."}] : [],
+    results.map(i => {key: "q-" + i.key, type: "row", item: i})
+  ])
+  let rows = len(items) == 0 ? [] : searching ? searchRows : tab == "charts" ? chartRows : tab == "categories" ? catsRows : tab == "installed" ? installedRows : foryouRows
+
+  component NewBadge() {
+    Box {
+      radius: 8 * corners
+      background: alpha(accent, 0.18)
+      padding: [7, 2]
+      align: center
+      Text { text: "NEW"; fontSize: 10; bold: true; color: accent }
+    }
+  }
+
+  component Art(it, sz, rad) {
+    Box {
+      size: sz
+      radius: rad
+      clip: true
+      background: surface
+      align: center
+      Text { text: upper(sub(it.name ?? "?", 0, 1)); fontSize: sz / 3; bold: true; align: center; color: accent }
+      if it.iconUrl != "" && it.iconUrl != null {
+        Image { src: base + it.iconUrl; fill: width; height: sz; fit: cover; label: it.name }
+      } else if it.shot != "" && it.shot != null {
+        Image { src: base + it.shot; fill: width; height: sz; fit: cover; label: it.name }
+      }
+    }
+  }
+
+  component Stars(s, fs = 13) {
+    Row {
+      gap: 1
+      for n in range(5) {
+        Text { text: "★"; fontSize: fs; color: (s ?? 0) >= n + 1 ? yellow : (s ?? 0) >= n + 0.5 ? mix(yellow, alpha(muted, 0.45), 0.5) : alpha(muted, 0.45) }
+      }
+    }
+  }
+
+  component MiniBtn(it) {
+    Box {
+      width: 96
+      radius: 16 * corners
+      padding: [14, 7]
+      align: center
+      background: busyKey == it.key ? alpha(accent, 0.18) : it.update ? accent : it.installed ? transparent : accent
+      border: it.installed && !it.update ? 1 : 0
+      borderColor: border
+      onTap: {
+        if busyKey == "" {
+          haptic()
+          let a = it.kind == "app" && it.installed && !it.update ? first(d.apps.filter(x => x.kind == "owl" && lower(x.name) == lower(it.name))) : null
+          if it.installed && !it.update && a != null {
+            open(a.key)
+          } else if it.installed && !it.update {
+            openKey = it.key
+            confirmKey = ""
+            descFull = false
+          } else {
+            busyKey = it.key
+            actCmd = "install"
+            actKind = it.kind
+            actId = it.id
+            actExtra = ""
+            message = ""
+          }
+        }
+      }
+      Text {
+        align: center
+        text: busyKey == it.key ? "Working…" : it.update ? "Update" : it.installed ? (it.kind == "app" ? "Open" : "Installed") : "Install"
+        fontSize: 13
+        bold: true
+        color: it.installed && !it.update && busyKey != it.key ? accent : background
+        maxLines: 1
+      }
+    }
+  }
+
+  component AppRow(it) {
+    Row {
+      let sub = it.kind == "widget" ? (it.size != null ? "${it.size[0]}×${it.size[1]} widget" : "Widget") : it.kind == "face" ? (it.pages > 0 ? "Face · ${it.pages + 1} pages" : "Face · full screen") : it.kind == "panel" ? "Panel" : "App"
+      fill: width
+      gap: 12
+      align: center
+      padding: [16, 6]
+      radius: 16 * corners
+      onTap: { openKey = it.key; confirmKey = ""; descFull = false; message = "" }
+      Art { it: it; sz: 56; rad: 14 * corners }
+      Column {
+        weight: 1
+        gap: 2
+        Row {
+          gap: 6
+          align: center
+          Text { spans: it.isNew ? [it.name, {text: "  NEW", color: accent, bold: true, fontSize: 11}] : [it.name]; weight: 1; maxLines: 1; fontSize: 15 }
+          if it.update { Text { text: "update"; style: small; bold: true; color: accent } }
+        }
+        Text { text: "${capitalize(it.category)} · ${sub}"; style: small; color: muted; maxLines: 1 }
+        if it.stars != null {
+          Row {
+            gap: 5
+            align: center
+            Text { text: fixed(it.stars, 1); style: small; color: muted }
+            Stars { s: it.stars; fs: 11 }
+            Text { text: "· ${it.author}"; style: small; color: muted; maxLines: 1 }
+          }
+        } else {
+          Text { text: it.author; style: small; color: muted; maxLines: 1 }
+        }
+      }
+      MiniBtn { it: it }
+    }
+  }
+
+  component ChartRow(it, rank) {
+    Row {
+      fill: width
+      gap: 10
+      align: center
+      padding: [16, 6]
+      radius: 16 * corners
+      onTap: { openKey = it.key; confirmKey = ""; descFull = false; message = "" }
+      Text { text: "${rank}"; fontSize: 20; bold: true; color: rank <= 3 ? accent : muted; width: 30; align: center }
+      Art { it: it; sz: 52; rad: 13 * corners }
+      Column {
+        weight: 1
+        gap: 2
+        Row {
+          gap: 6
+          align: center
+          Text { spans: it.isNew ? [it.name, {text: "  NEW", color: accent, bold: true, fontSize: 11}] : [it.name]; weight: 1; maxLines: 1; fontSize: 15 }
+        }
+        Text { text: "${capitalize(it.category)} · ${it.author}"; style: small; color: muted; maxLines: 1 }
+        if it.stars != null {
+          Row {
+            gap: 5
+            align: center
+            Text { text: fixed(it.stars, 1); style: small; color: muted }
+            Stars { s: it.stars; fs: 11 }
+          }
+        }
+      }
+      MiniBtn { it: it }
+    }
+  }
+
+  component HeroCard(it) {
+    Column {
+      width: 272
+      gap: 8
+      onTap: { openKey = it.key; confirmKey = ""; descFull = false; message = "" }
+      Box {
+        fill: width
+        height: 148
+        radius: 20 * corners
+        clip: true
+        background: surface
+        align: center
+        if it.shot != "" && it.shot != null {
+          Image { src: base + it.shot; fill: width; height: 148; fit: cover; label: it.name }
+        } else {
+          Text { text: it.name; color: muted; style: small }
+        }
+        if it.isNew {
+          Box {
+            align: topStart
+            fill: width
+            padding: 10
+            NewBadge { }
+          }
+        }
+      }
+      Row {
+        gap: 10
+        align: center
+        fill: width
+        Art { it: it; sz: 44; rad: 11 * corners }
+        Column {
+          weight: 1
+          gap: 1
+          Text { text: it.name; fontSize: 16; bold: true; maxLines: 1 }
+          Text { text: "${capitalize(it.category)} · ${it.author}"; style: small; color: muted; maxLines: 1 }
+        }
+        if it.stars != null {
+          Row {
+            gap: 4
+            align: center
+            Text { text: fixed(it.stars, 1); style: small; color: muted }
+            Stars { s: it.stars; fs: 11 }
+          }
+        }
+      }
+    }
+  }
+
+  component MiniCard(it) {
+    Column {
+      width: 118
+      gap: 6
+      onTap: { openKey = it.key; confirmKey = ""; descFull = false; message = "" }
+      Art { it: it; sz: 118; rad: 24 * corners }
+      Text { text: it.name; fontSize: 13; maxLines: 2; minLines: 2; fill: width }
+      if it.stars != null {
+        Row {
+          gap: 4
+          align: center
+          Text { text: fixed(it.stars, 1); style: small; color: muted }
+          Stars { s: it.stars; fs: 10 }
+        }
+      } else {
+        Text { text: it.category; style: small; color: muted; maxLines: 1 }
+      }
+    }
+  }
+
+  component Rail(list, big) {
+    Row {
+      scroll: true
+      fill: width
+      gap: 12
+      padding: [16, 2, 16, 6]
+      for it in list key it.key {
+        if big {
+          HeroCard { it: it }
+        } else {
+          MiniCard { it: it }
+        }
+      }
+    }
+  }
+
+  component HeadRow(title, go = "", goCat = "") {
+    Row {
+      fill: width
+      align: center
+      gap: 8
+      padding: [16, 12, 16, 4]
+      Text { text: title; fontSize: 17; bold: true; weight: 1; maxLines: 1 }
+      if go != "" {
+        Text { text: "See all"; color: accent; style: small; bold: true; onTap: { tab = go; query = "" } }
+      }
+      if goCat != "" {
+        Text { text: "See all"; color: accent; style: small; bold: true; onTap: { catFilter = goCat; tab = "foryou"; query = "" } }
+      }
+    }
+  }
+
+  component CatTile(c) {
+    Column {
+      let pal = [accent, green, yellow, magenta, cyan, blue, orange, purple]
+      let cc = pal[min(int(hash(c.name) * 8), 7)]
+      weight: 1
+      gap: 8
+      padding: 14
+      background: surface
+      radius: 18 * corners
+      onTap: { catFilter = c.name; tab = "foryou"; query = "" }
+      Box {
+        size: 42
+        radius: 12 * corners
+        background: alpha(cc, 0.18)
+        align: center
+        Text { text: upper(sub(c.name, 0, 1)); color: cc; fontSize: 19; bold: true; align: center }
+      }
+      Text { text: capitalize(c.name); fontSize: 15; bold: true; maxLines: 1 }
+      Text { text: "${c.count} here"; style: small; color: muted }
+    }
+  }
+
+  component KindPill(v, label) {
+    Box {
+      weight: 1
+      radius: 18 * corners
+      padding: [0, 8]
+      align: center
+      background: kind == v ? accent : surface
+      onTap: { kind = v; catFilter = ""; openKey = "" }
+      Text { text: label; fontSize: 13; bold: true; align: center; color: kind == v ? background : foreground; maxLines: 1 }
+    }
+  }
+
+  component ChipPill(v, label) {
+    Box {
+      radius: 16 * corners
+      padding: [13, 7]
+      align: center
+      background: catFilter == v ? accent : surface
+      border: catFilter == v ? 0 : 1
+      borderColor: border
+      onTap: catFilter = v
+      Text { text: label; style: small; bold: catFilter == v; align: center; color: catFilter == v ? background : foreground; maxLines: 1 }
+    }
+  }
+
+  component NavItem(v, ic, label) {
+    Column {
+      weight: 1
+      align: center
+      gap: 2
+      padding: [4, 2]
+      onTap: { tab = v; query = "" }
+      Box {
+        radius: 14 * corners
+        padding: [18, 4]
+        align: center
+        background: tab == v && !searching ? alpha(accent, 0.18) : transparent
+        Image { src: ic; size: 22; tint: tab == v && !searching ? accent : muted; label: label }
+      }
+      Text { text: label; fontSize: 11; align: center; bold: tab == v && !searching; color: tab == v && !searching ? foreground : muted; maxLines: 1 }
+    }
+  }
+
+  component InfoRow(label, value) {
+    Row {
+      gap: 10
+      fill: width
+      Text { text: label; style: small; color: muted; width: 104 }
+      Text { text: value; style: small; weight: 1; maxLines: 3 }
+    }
+  }
+
+  on act {
+    if value != null {
+      if value.ok == true {
+        haptic()
+        message = actCmd == "install" ? "Installed ${value.id ?? ""} — the launcher is adding it now." : actCmd == "uninstall" ? "Removed ${value.id ?? ""}. Its file is in .removed, in case you want it back." : "Gesture updated."
+      } else {
+        message = "That did not work: ${value.error ?? "unknown error"}"
+      }
+      actId = ""
+      actKind = ""
+      actCmd = ""
+      actExtra = ""
+      busyKey = ""
+      confirmKey = ""
+      forceKey = forceKey + 1
+    }
+  }
+
+  on said.final {
+    if value != null && trim(value) != "" {
+      query = value
+    }
+  }
+
+  on cat {
+    if message == "Refreshing the catalogue…" {
+      message = ""
+    }
+  }
+
+  Column {
+    fill: true
+    gap: 0
+    if viewShot != "" {
+      Column {
+        fill: true
+        gap: 10
+        padding: [16, 12, 16, 16]
+        Row {
+          align: center
+          gap: 10
+          Box {
+            size: 40
+            radius: 20 * corners
+            background: surface
+            align: center
+            onTap: viewShot = ""
+            Image { src: icBack; size: 20; tint: foreground; label: "back" }
+          }
+          Text { text: current != null ? current.name : "Screenshot"; fontSize: 17; bold: true; weight: 1; maxLines: 1 }
+        }
+        Box {
+          weight: 1
+          fill: width
+          radius: 18 * corners
+          clip: true
+          background: surface
+          onTap: viewShot = ""
+          Image { src: viewShot; fill: width; height: (screenHeight ?? 700) - 170; fit: contain; label: "screenshot" }
+        }
+      }
+    } else if openKey != "" {
+      Column {
+        fill: true
+        scroll: true
+        gap: 12
+        padding: [16, 10, 16, 28]
+        if current == null {
+          Text { text: "Loading…"; color: muted; align: center; fill: width; padding: [0, 40] }
+        } else {
+          Row {
+            fill: width
+            align: center
+            Box {
+              size: 40
+              radius: 20 * corners
+              align: center
+              onTap: openKey = ""
+              Image { src: icBack; size: 22; tint: foreground; label: "back" }
+            }
+            Spacer { weight: 1 }
+            Box {
+              size: 40
+              radius: 20 * corners
+              align: center
+              onTap: share(current.path != null && current.path != "" ? "https://github.com/SimonSchubert/omarchy-widgets/tree/main/${current.path}" : "https://github.com/SimonSchubert/omarchy-widgets")
+              Image { src: icShare; size: 20; tint: foreground; label: "share" }
+            }
+          }
+          Row {
+            fill: width
+            gap: 14
+            align: center
+            Art { it: current; sz: 84; rad: 20 * corners }
+            Column {
+              weight: 1
+              gap: 3
+              Row {
+                gap: 8
+                align: center
+                Text { spans: current.isNew ? [current.name, {text: "  NEW", color: accent, bold: true, fontSize: 12}] : [current.name]; fontSize: 22; bold: true; weight: 1; maxLines: 2 }
+              }
+              Text { text: "${current.author} · ${capitalize(current.category)}"; style: small; bold: true; color: accent; maxLines: 1 }
+              Text { text: "v${current.version} · ${current.license} · ${current.kind == "app" ? "App" : current.kind == "widget" ? "Widget" : current.kind == "face" ? "Face" : "Panel"}"; style: small; color: muted; maxLines: 1 }
+            }
+          }
+          Row {
+            fill: width
+            background: surface
+            radius: 16 * corners
+            padding: [8, 12]
+            align: center
+            Column {
+              weight: 1
+              align: center
+              gap: 3
+              if current.stars != null {
+                Row {
+                  gap: 4
+                  align: center
+                  Text { text: fixed(current.stars, 1); fontSize: 16; bold: true }
+                  Text { text: "★"; fontSize: 15; color: yellow }
+                }
+              } else {
+                Text { text: "—"; fontSize: 16; bold: true }
+              }
+              Text { text: "AI rating"; style: small; color: muted }
+            }
+            Spacer { width: 1; height: 30; background: border }
+            Column {
+              weight: 1
+              align: center
+              gap: 3
+              Text { text: "#${current.rankCat}"; fontSize: 16; bold: true }
+              Text { text: capitalize(current.category); style: small; color: muted; maxLines: 1 }
+            }
+            Spacer { width: 1; height: 30; background: border }
+            Column {
+              weight: 1
+              align: center
+              gap: 3
+              Text { text: current.kind == "widget" ? (current.size != null ? "${current.size[0]}×${current.size[1]}" : "—") : current.kind == "face" ? (current.pages > 0 ? "${current.pages + 1} pages" : "Full") : "—"; fontSize: 16; bold: true }
+              Text { text: "Size"; style: small; color: muted }
+            }
+            Spacer { width: 1; height: 30; background: border }
+            Column {
+              weight: 1
+              align: center
+              gap: 3
+              Text { text: "v${current.version}"; fontSize: 16; bold: true; maxLines: 1 }
+              Text { text: "Version"; style: small; color: muted }
+            }
+          }
+          if current.edited && current.installed {
+            Text { text: "You edited the installed file. Updating overwrites your edits."; style: small; bold: true; color: red }
+          }
+          if current.changed && current.installed {
+            Text { text: "Its commands or packages changed since you installed it — review them below before updating."; style: small; bold: true; color: red }
+          }
+          if busyKey == current.key {
+            Row {
+              fill: width
+              gap: 10
+              align: center
+              padding: [0, 6]
+              Ring { size: 22; value: 0.7; thickness: 3; color: accent }
+              Text { text: actCmd == "install" ? "Installing…" : actCmd == "uninstall" ? "Removing…" : "Working…"; color: accent; bold: true }
+            }
+          } else if current.update {
+            Row {
+              fill: width
+              gap: 10
+              Box {
+                weight: 1
+                radius: 24 * corners
+                background: accent
+                padding: [0, 13]
+                align: center
+                onTap: { haptic(); busyKey = current.key; actCmd = "install"; actKind = current.kind; actId = current.id; actExtra = ""; message = "" }
+                Text { text: "Update to v${current.version}"; color: background; bold: true; fontSize: 16; align: center; fill: width }
+              }
+              Box {
+                visible: confirmKey == current.key
+                width: 132
+                radius: 24 * corners
+                background: red
+                padding: [0, 13]
+                align: center
+                onTap: { haptic(); busyKey = current.key; actCmd = "uninstall"; actKind = current.kind; actId = current.id; actExtra = ""; message = "" }
+                Text { text: "Remove"; color: background; bold: true; fontSize: 16; align: center; fill: width }
+              }
+              Box {
+                visible: confirmKey != current.key
+                width: 132
+                radius: 24 * corners
+                border: 1
+                borderColor: red
+                padding: [0, 13]
+                align: center
+                onTap: confirmKey = current.key
+                Text { text: "Remove"; color: red; bold: true; fontSize: 16; align: center; fill: width }
+              }
+            }
+          } else if current.installed {
+            Row {
+              fill: width
+              gap: 10
+              Box {
+                visible: current.kind == "app"
+                weight: 1
+                radius: 24 * corners
+                background: accent
+                padding: [0, 13]
+                align: center
+                onTap: { let a = detailApp; if a != null { open(a.key) } }
+                Text { text: "Open"; color: background; bold: true; fontSize: 16; align: center; fill: width }
+              }
+              Box {
+                visible: current.kind != "app"
+                weight: 1
+                radius: 24 * corners
+                background: alpha(accent, 0.16)
+                padding: [0, 13]
+                align: center
+                Text { text: "✓ Installed"; color: accent; bold: true; fontSize: 16; align: center; fill: width }
+              }
+              Box {
+                visible: confirmKey == current.key
+                weight: 1
+                radius: 24 * corners
+                background: red
+                padding: [0, 13]
+                align: center
+                onTap: { haptic(); busyKey = current.key; actCmd = "uninstall"; actKind = current.kind; actId = current.id; actExtra = ""; message = "" }
+                Text { text: "Tap again to ${current.kind == "app" ? "uninstall" : "remove"}"; color: background; bold: true; fontSize: 16; maxLines: 1; align: center; fill: width }
+              }
+              Box {
+                visible: confirmKey != current.key
+                width: 132
+                radius: 24 * corners
+                border: 1
+                borderColor: red
+                padding: [0, 13]
+                align: center
+                onTap: confirmKey = current.key
+                Text { text: current.kind == "app" ? "Uninstall" : "Remove"; color: red; bold: true; fontSize: 16; align: center; fill: width }
+              }
+            }
+            if current.kind == "app" && detailApp == null {
+              Text { text: "Installed, but not in the drawer list yet — it appears within a second."; style: small; color: muted }
+            }
+          } else {
+            Box {
+              fill: width
+              radius: 24 * corners
+              background: accent
+              padding: [0, 13]
+              align: center
+              onTap: { haptic(); busyKey = current.key; actCmd = "install"; actKind = current.kind; actId = current.id; actExtra = ""; message = "" }
+              Text { text: current.kind == "widget" ? "Add to home" : current.kind == "face" ? "Add face" : "Install"; color: background; bold: true; fontSize: 16; align: center; fill: width }
+            }
+          }
+          if current.kind == "panel" && current.installed {
+            Column {
+              gap: 8
+              Text { text: "Opens on"; fontSize: 15; bold: true }
+              Row {
+                gap: 8
+                fill: width
+                for o in [{v: "swipe-up", label: "Swipe up"}, {v: "swipe-down", label: "Swipe down"}, {v: "double-tap", label: "Double tap"}] key o.v {
+                  Box {
+                    weight: 1
+                    radius: 16 * corners
+                    padding: [0, 9]
+                    align: center
+                    background: get(gestures, o.v, "") == current.file ? accent : surface
+                    border: get(gestures, o.v, "") == current.file ? 0 : 1
+                    borderColor: border
+                    onTap: { haptic(); busyKey = current.key; actCmd = "gesture"; actKind = o.v; actId = current.file; actExtra = ""; message = "" }
+                    Text { text: o.label; style: small; bold: true; align: center; color: get(gestures, o.v, "") == current.file ? background : foreground; maxLines: 1 }
+                  }
+                }
+              }
+              if get(gestures, "swipe-up", "") == current.file || get(gestures, "swipe-down", "") == current.file || get(gestures, "double-tap", "") == current.file {
+                Text { text: "Pick a different gesture here to move it, or turn it off in Settings › Gestures."; style: small; color: muted }
+              }
+            }
+          }
+          if message != "" {
+            Text { text: message; style: small; color: muted }
+          }
+          if len(shotsAll) > 0 {
+            Column {
+              gap: 8
+              Text { text: "Screenshots"; fontSize: 17; bold: true }
+              Row {
+                scroll: true
+                fill: width
+                gap: 10
+                padding: [0, 2, 0, 4]
+                for s in shotsAll key s {
+                  Box {
+                    width: current.kind == "widget" ? 296 : 204
+                    height: current.kind == "widget" ? 188 : 284
+                    radius: 18 * corners
+                    clip: true
+                    background: surface
+                    onTap: viewShot = base + s
+                    Image { src: base + s; fill: width; height: current.kind == "widget" ? 188 : 284; fit: cover; label: current.name }
+                  }
+                }
+              }
+            }
+          }
+          Column {
+            gap: 6
+            Text { text: "About this ${current.kind == "app" ? "app" : current.kind}"; fontSize: 17; bold: true }
+            Text { text: current.description; maxLines: descFull ? 30 : 3; fill: width; onTap: descFull = !descFull }
+            Text { text: descFull ? "Show less" : "Read more"; style: small; bold: true; color: accent; onTap: descFull = !descFull }
+          }
+          Column {
+            gap: 8
+            Text { text: "Ratings & reviews"; fontSize: 17; bold: true }
+            Row {
+              fill: width
+              gap: 16
+              align: center
+              background: surface
+              radius: 16 * corners
+              padding: 14
+              Column {
+                align: center
+                gap: 2
+                Text { text: current.stars != null ? fixed(current.stars, 1) : "—"; fontSize: 34; bold: true }
+                Stars { s: current.stars ?? 0; fs: 13 }
+                Text { text: len(keys(current.ratings ?? {})) == 1 ? "1 AI reviewer" : "${len(keys(current.ratings ?? {}))} AI reviewers"; style: small; color: muted }
+              }
+              Column {
+                weight: 1
+                gap: 6
+                if len(keys(current.ratings ?? {})) == 0 {
+                  Text { text: "No ratings yet."; style: small; color: muted }
+                }
+                for m in entries(current.ratings ?? {}).sortBy(x => -(x.value ?? 0)).take(4) key m.key {
+                  Row {
+                    gap: 8
+                    align: center
+                    fill: width
+                    Text { text: m.key == "claude-sonnet" ? "Claude" : m.key == "grok-4.7" ? "Grok" : capitalize(m.key); style: small; width: 86; maxLines: 1 }
+                    Box { weight: 1; Progress { value: clamp((m.value ?? 0) / 2500 * 100, 0, 100); height: 6; fill: width; color: accent; track: alpha(muted, 0.35) } }
+                    Text { text: fmtNum(m.value ?? 0); style: small; color: muted; width: 42; align: end }
+                  }
+                }
+              }
+            }
+            Text { text: "Ranks are by the AI reviewers' scores among ${capitalize(current.category)} ${current.kind}s; the stars are their average, out of 5."; style: small; color: muted }
+          }
+          Column {
+            gap: 8
+            background: surface
+            radius: 16 * corners
+            padding: 14
+            fill: width
+            InfoRow { label: "Version"; value: current.installed ? "${current.version} (installed ${current.installedVersion})" : current.version }
+            InfoRow { label: "Category"; value: capitalize(current.category) }
+            InfoRow { label: "Kind"; value: current.kind == "app" ? "App" : current.kind == "widget" ? "Home-screen widget" : current.kind == "face" ? "Face" : "Panel" }
+            InfoRow { label: "Author"; value: current.author }
+            InfoRow { label: "License"; value: current.license }
+            InfoRow { label: "Added"; value: current.added != "" && current.added != null ? current.added : "—" }
+            InfoRow { label: "Size"; value: current.kind == "widget" ? (current.size != null ? "${current.size[0]}×${current.size[1]} cells" : "—") : current.kind == "face" ? (current.pages > 0 ? "Full screen · ${current.pages + 1} pages" : "Full screen") : "Full screen" }
+            InfoRow { label: "OWL level"; value: "${current.owl}" }
+            InfoRow { label: "Packages"; value: len(current.pkgs ?? []) > 0 ? join(current.pkgs, ", ") : "None — no packages to install" }
+            InfoRow { label: "Linux commands"; value: current.needsLinux ? "Yes" : "No — runs from Android alone" }
+          }
+          Column {
+            gap: 6
+            fill: width
+            Text { text: "What it runs"; fontSize: 17; bold: true }
+            Text { text: "Reviewed by the store. Installing downloads this exact file, checks its SHA-256, and puts it in the widgets folder."; style: small; color: muted }
+            Column {
+              gap: 6
+              background: surface
+              radius: 16 * corners
+              padding: 14
+              fill: width
+              if det == null || det.key != current.key {
+                Text { text: "Loading its commands…"; style: small; color: muted }
+              } else if len(current.commands ?? []) == 0 {
+                Text { text: "Runs no commands."; style: small; color: muted }
+              }
+              for c in (current.commands ?? []).take(12) {
+                Text { text: c; font: mono; fontSize: 11; color: muted; maxLines: 4; fill: width }
+              }
+              if det != null && det.key == current.key && len(current.commands ?? []) > 12 {
+                Text { text: "…and ${len(current.commands)} more, all listed in the native store."; style: small; color: muted }
+              }
+            }
+          }
+          if len(similar) > 0 {
+            Column {
+              gap: 8
+              Text { text: "Similar"; fontSize: 17; bold: true }
+              Rail { list: similar; big: false }
+            }
+          }
+          if current.kind == "app" || current.kind == "widget" {
+            Text { text: "Also in the native store: long-press empty home space. Updates there and here are the same files."; style: small; color: muted }
+          }
+        }
+      }
+    } else {
+      Column {
+        fill: true
+        gap: 0
+        Column {
+          gap: 10
+          padding: [16, 12, 16, 6]
+          Row {
+            gap: 10
+            align: center
+            fill: width
+            Box {
+              weight: 1
+              radius: 24 * corners
+              background: surface
+              padding: [14, 3]
+              Row {
+                gap: 8
+                align: center
+                fill: width
+                Image { src: icSearch; size: 20; tint: muted; label: "search" }
+                Input { text: query; placeholder: "Search the store"; weight: 1; underline: false; fontSize: 16; onChange: query = value }
+                if searching {
+                  Box {
+                    size: 32
+                    align: center
+                    onTap: query = ""
+                    Image { src: icClose; size: 17; tint: muted; label: "clear search" }
+                  }
+                } else {
+                  Box {
+                    size: 32
+                    align: center
+                    onTap: speech("toggle")
+                    Image { src: icMic; size: 20; tint: said.listening == true ? accent : muted; label: "voice search" }
+                  }
+                }
+              }
+            }
+          }
+          Row {
+            gap: 8
+            fill: width
+            KindPill { v: "app"; label: "Apps" }
+            KindPill { v: "widget"; label: "Widgets" }
+            KindPill { v: "face"; label: "Faces" }
+            KindPill { v: "panel"; label: "Panels" }
+          }
+          if searching {
+            Text { text: "${len(results)} result${len(results) == 1 ? "" : "s"} in ${kind == "app" ? "apps" : kind == "widget" ? "widgets" : kind == "face" ? "faces" : "panels"}"; style: small; color: muted; padding: [2, 0] }
+          } else if tab == "foryou" || tab == "charts" {
+            Row {
+              scroll: true
+              fill: width
+              gap: 8
+              padding: [0, 0, 0, 2]
+              ChipPill { v: ""; label: "All" }
+              ChipPill { v: "new"; label: "New" }
+              for c in catList key c.name {
+                ChipPill { v: c.name; label: "${capitalize(c.name)} · ${c.count}" }
+              }
+            }
+          }
+          if tab == "charts" && !searching {
+            Row {
+              gap: 8
+              fill: width
+              for o in [{v: "top", label: "Top rated"}, {v: "new", label: "Newest"}, {v: "az", label: "A-Z"}] key o.v {
+                Box {
+                  weight: 1
+                  radius: 14 * corners
+                  padding: [0, 7]
+                  align: center
+                  background: chartSort == o.v ? alpha(accent, 0.18) : surface
+                  onTap: chartSort = o.v
+                  Text { text: o.label; style: small; bold: chartSort == o.v; align: center; color: chartSort == o.v ? accent : foreground; maxLines: 1 }
+                }
+              }
+            }
+          }
+          if message != "" {
+            Row {
+              gap: 8
+              align: center
+              fill: width
+              Text { text: message; style: small; color: muted; weight: 1; maxLines: 2 }
+              Text { text: "✕"; color: muted; onTap: message = "" }
+            }
+          }
+          if cat.stale == true {
+            Text { text: "Offline — showing the saved catalogue."; style: small; color: muted }
+          }
+        }
+        Column {
+          weight: 1
+          fill: width
+          lazy: true
+          gap: 2
+          padding: [0, 2, 0, 14]
+          onPull: { forceKey = forceKey + 1; pullKey = pullKey + 1; message = "Refreshing the catalogue…" }
+          if len(items) == 0 {
+            Column {
+              align: center
+              gap: 12
+              padding: [24, 48]
+              fill: width
+              Ring { size: 38; value: 0.7; thickness: 4; color: accent }
+              Text { text: cat.error != null && cat.error != "" ? "Could not load the store: ${cat.error}" : "Loading the store…"; color: cat.error != null && cat.error != "" ? red : muted; align: center }
+              if cat.error != null && cat.error != "" {
+                Text { text: "Reported by the native store too — check the connection, then pull down to retry."; style: small; color: muted; align: center }
+              }
+            }
+          }
+          for row in rows key row.key {
+            if row.type == "head" {
+              HeadRow { title: row.title; go: row.go ?? ""; goCat: row.goCat ?? "" }
+            } else if row.type == "hero" {
+              Rail { list: row.items; big: true }
+            } else if row.type == "rail" {
+              Rail { list: row.items; big: false }
+            } else if row.type == "chart" {
+              ChartRow { it: row.item; rank: row.rank }
+            } else if row.type == "row" {
+              AppRow { it: row.item }
+            } else if row.type == "cats" {
+              Row {
+                fill: width
+                gap: 12
+                padding: [16, 4]
+                for c in row.items key c.name {
+                  CatTile { c: c }
+                }
+                if len(row.items) == 1 {
+                  Spacer { weight: 1 }
+                }
+              }
+            } else if row.type == "empty" {
+              Text { text: row.text; color: muted; align: center; fill: width; padding: [28, 18] }
+            }
+          }
+        }
+        Spacer { height: 1; fill: width; background: border }
+        Row {
+          fill: width
+          background: surface
+          padding: [8, 6]
+          align: center
+          NavItem { v: "foryou"; ic: icHome; label: "For you" }
+          NavItem { v: "charts"; ic: icChart; label: "Top charts" }
+          NavItem { v: "categories"; ic: icGrid; label: "Categories" }
+          NavItem { v: "installed"; ic: icInstall; label: "Installed" }
+        }
+      }
+    }
+  }
+}
