@@ -1,0 +1,1147 @@
+face "omaman" {
+  meta {
+    owl: 23
+    description: "Retro cyber-arcade face with pixel clock, live system dashboard, app launcher, and playable Omaman maze mini-game with original pixel-art characters"
+    version: "1.2"
+    license: "MIT"
+    category: "fun"
+  }
+
+  requires { pacman: ["btop"] }
+
+  page: -2
+  statusBar: false
+  lock: playing
+  fps: playing ? 30 : modes.saver ? 8 : 12
+  padding: 0
+  background: #050712
+
+  // Sources — all native Android sources, instant & live
+  source now = clock every 1s
+  source bat = android.battery
+  source sys = android.system every 5s
+  source net = android.network every 5s
+  source notif = android.notifications
+  source media = android.media
+  source alarm = android.alarm
+  source apps = android.apps
+  source modes = android.modes
+
+  // Retro arcade pixel font (Google Fonts OFL)
+  let press = "https://raw.githubusercontent.com/google/fonts/main/ofl/pressstart2p/PressStart2P-Regular.ttf"
+
+  // Cyber-arcade palette
+  let bgDeep = #050712
+  let bgCard = #0b1024
+  let wallFill = #172756
+  let wallGlow = #3b82ff
+  let heroMint = #00f5a0
+  let heroGold = #ffe600
+  let zapperRed = #ff2e63
+  let glitchViolet = #c850ff
+  let bugCyan = #00e5ff
+  let flareOrange = #ff8c00
+  let powerPink = #ff3ea5
+  let shardIce = #b8f4ff
+  // Text on the fixed dark ground, so it reads in light themes too
+  let inkLight = #c0caf5
+  let inkDim = #7a84b0
+  let stunnedBlue = #2550ff
+
+  // Layout responsiveness
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+
+  // Live network speed state
+  state netDown = 0
+  state netUp = 0
+  on net {
+    if old != null && value.uptime > old.uptime {
+      let dtNet = value.uptime - old.uptime
+      if value.rx != null && old.rx != null && value.rx >= old.rx {
+        netDown = (value.rx - old.rx) / dtNet
+      }
+      if value.tx != null && old.tx != null && value.tx >= old.tx {
+        netUp = (value.tx - old.tx) / dtNet
+      }
+    }
+  }
+
+  // Derived system metrics
+  let ramTotal = sys.memory.total ?? 0
+  let ramUsed = sys.memory.used ?? 0
+  let ramPct = ramTotal > 0 ? round(ramUsed / ramTotal * 100) : 0
+
+  let diskTotal = sys.storage.total ?? 0
+  let diskUsed = sys.storage.used ?? 0
+  let diskFree = sys.storage.free ?? 0
+  let diskPct = diskTotal > 0 ? round(diskUsed / diskTotal * 100) : 0
+
+  let batLevel = bat.level ?? 0
+  let batTemp = bat.temp != null ? round(bat.temp) : null
+  let notifCount = notif.available ? (notif.count ?? 0) : 0
+  let sec = num(fmtTime(now, "s"), 0)
+
+  // Top apps for the arcade dock
+  let topApps = (apps ?? [])
+    .filter(a => !a.system || a.score > 0)
+    .sortBy(a => -a.score)
+    .take(wide ? 6 : 8)
+
+  // 15x13 original cyber-maze (no dead ends, dual warp portals on rows 3 & 9, core chamber on row 6)
+  let MW = 15
+  let MH = 13
+  let maze = [
+    "###############",
+    "#o...#...#...o#",
+    "#.##.#.#.#.##.#",
+    ".......#.......",
+    "##.#.......#.##",
+    "#..#.## ##.#..#",
+    "#.##.#   #.##.#",
+    "#....#####....#",
+    "#.##... ...##.#",
+    "..##.#####.##..",
+    "#.##...#...##.#",
+    "#o...#...#...o#",
+    "###############"
+  ]
+
+  // Precomputed static wall cells & shard-capable cells for fast rendering
+  let wallCells = flatten(range(MH).map(r =>
+    range(MW).filter(c => sub(maze[r], c, c + 1) == "#").map(c => {r: r, c: c})
+  ))
+  let dotCells = flatten(range(MH).map(r =>
+    range(MW)
+      .filter(c => sub(maze[r], c, c + 1) == "." || sub(maze[r], c, c + 1) == "o")
+      .map(c => {r: r, c: c, idx: r * MW + c})
+  ))
+
+  // Initial shards array (195 cells: 0=empty/wall, 1=data shard, 2=overdrive core)
+  let initDots = flatten(range(MH).map(r =>
+    range(MW).map(c => sub(maze[r], c, c + 1) == "." ? 1 : (sub(maze[r], c, c + 1) == "o" ? 2 : 0))
+  ))
+  let initDotsCount = count(initDots, d => d > 0)
+
+  // Game state
+  state playing = false
+  state gameOver = false
+  state score = 0
+  state best = 0 persist
+  state lives = 3
+  state level = 1
+  state gt = 0
+  state scaredUntil = -10
+  state dots = flatten(range(13).map(r =>
+    range(15).map(c =>
+      sub(["###############","#o...#...#...o#","#.##.#.#.#.##.#",".......#.......","##.#.......#.##","#..#.## ##.#..#","#.##.#   #.##.#","#....#####....#","#.##... ...##.#","..##.#####.##..","#.##...#...##.#","#o...#...#...o#","###############"][r], c, c + 1) == "." ? 1 :
+      (sub(["###############","#o...#...#...o#","#.##.#.#.#.##.#",".......#.......","##.#.......#.##","#..#.## ##.#..#","#.##.#   #.##.#","#....#####....#","#.##... ...##.#","..##.#####.##..","#.##...#...##.#","#o...#...#...o#","###############"][r], c, c + 1) == "o" ? 2 : 0)
+    )
+  ))
+  state dotsLeft = 91
+  // Hero ("BYTE") position & direction (0=right, 1=down, 2=left, 3=up)
+  state px = 7.0
+  state py = 8.0
+  state pdir = 2
+  state wantDir = 2
+  // 4 Unique Cyber-Enemies: Zapper (0), Glitch (1), Byte-Bug (2), Flare (3)
+  state enemies = [
+    {id: 0, gx: 7.0, gy: 4.0, dir: 2},
+    {id: 1, gx: 6.0, gy: 6.0, dir: 0},
+    {id: 2, gx: 7.0, gy: 6.0, dir: 3},
+    {id: 3, gx: 8.0, gy: 6.0, dir: 2}
+  ]
+
+  let dxVec = [1, 0, -1, 0]
+  let dyVec = [0, 1, 0, -1]
+
+  // Hero ("BYTE" — neon cyber-cat bot) 8x8 sprites, 2 animation frames
+  let heroRightA = [
+    ".a....a.",
+    ".mmmmmm.",
+    "mmwmmwmm",
+    "mmkmmkmm",
+    "mmmmmm..",
+    "mmmmmmm.",
+    ".mmmmmm.",
+    ".m.mm.m."
+  ]
+  let heroRightB = [
+    ".a....a.",
+    ".mmmmmm.",
+    "mmwmmwmm",
+    "mmkmmkmm",
+    "mmmmmmmm",
+    "mmmmmmmm",
+    ".mmmmmm.",
+    "..m..m.."
+  ]
+  let heroLeftA = [
+    ".a....a.",
+    ".mmmmmm.",
+    "mmwmmwmm",
+    "mmkmmkmm",
+    "..mmmmmm",
+    ".mmmmmmm",
+    ".mmmmmm.",
+    ".m.mm.m."
+  ]
+  let heroLeftB = [
+    ".a....a.",
+    ".mmmmmm.",
+    "mmwmmwmm",
+    "mmkmmkmm",
+    "mmmmmmmm",
+    "mmmmmmmm",
+    ".mmmmmm.",
+    "..m..m.."
+  ]
+
+  // 4 Distinct 8x8 Pixel-Art Enemy Sprites (2 frames each)
+  // 0: ZAPPER (spiky crimson virus drone)
+  let zapperA = [
+    "...bb...",
+    ".b.bb.b.",
+    "..bbbb..",
+    "bbwbbwbb",
+    "bbkbbkbb",
+    "..bbbb..",
+    ".b.bb.b.",
+    "...bb..."
+  ]
+  let zapperB = [
+    ".b....b.",
+    "..bbbb..",
+    ".bbbbbb.",
+    "bbwbbwbb",
+    "bbkbbkbb",
+    ".bbbbbb.",
+    "..bbbb..",
+    ".b....b."
+  ]
+
+  // 1: GLITCH (winged violet cyber-bat)
+  let glitchA = [
+    "b......b",
+    "bb.bb.bb",
+    "bbbbbbbb",
+    "bbwbbwbb",
+    ".bkbbkb.",
+    "..bbbb..",
+    ".b.bb.b.",
+    "........"
+  ]
+  let glitchB = [
+    "........",
+    "..bbbb..",
+    "bbbbbbbb",
+    "bbwbbwbb",
+    "bbkbbkbb",
+    "b.bbbb.b",
+    "b..bb..b",
+    "........"
+  ]
+
+  // 2: BYTE-BUG (cyan armored laser-crab)
+  let bugA = [
+    "b......b",
+    ".b.bb.b.",
+    ".bbbbbb.",
+    "bbwbbwbb",
+    "bbbbbbbb",
+    ".bbbbbb.",
+    "b..bb..b",
+    "b......b"
+  ]
+  let bugB = [
+    ".b....b.",
+    ".b.bb.b.",
+    ".bbbbbb.",
+    "bbwbbwbb",
+    "bbbbbbbb",
+    ".bbbbbb.",
+    ".b.bb.b.",
+    "b......b"
+  ]
+
+  // 3: FLARE (solar flame-imp)
+  let flareA = [
+    "..a..a..",
+    ".ab..ba.",
+    ".bbbbbb.",
+    "bbwbbwbb",
+    "bbkbbkbb",
+    "bbbbbbbb",
+    ".bbbbbb.",
+    ".b.bb.b."
+  ]
+  let flareB = [
+    ".a....a.",
+    "..abba..",
+    ".bbbbbb.",
+    "bbwbbwbb",
+    "bbkbbkbb",
+    "bbbbbbbb",
+    ".bbbbbb.",
+    "..b..b.."
+  ]
+
+  // Hacked / Stunned wireframe cube when Overdrive Core is active
+  let stunnedSprite = [
+    ".bbbbbb.",
+    "b......b",
+    "b.w..w.b",
+    "b..bb..b",
+    "b.w..w.b",
+    "b.wwww.b",
+    "b......b",
+    ".bbbbbb."
+  ]
+
+  let enemySpritesA = [zapperA, glitchA, bugA, flareA]
+  let enemySpritesB = [zapperB, glitchB, bugB, flareB]
+  let enemyColors = [zapperRed, glitchViolet, bugCyan, flareOrange]
+
+  // Main game & attract-mode loop
+  every frame {
+    let stepDt = min(dt, 0.05)
+    gt = gt + stepDt
+
+    if !gameOver {
+      let heroSpeed = playing ? min(4.6 + (level - 1) * 0.35, 6.8) : 3.8
+      let pStep = heroSpeed * stepDt
+
+      // Allow instant reversal
+      let curDir = wantDir == (pdir + 2) % 4 ? wantDir : pdir
+      let cx = round(px)
+      let cy = round(py)
+      let distCenter = abs(px - cx) + abs(py - cy)
+
+      // Check tile openness (dual warp portals on rows 3 & 9, laser gate at 7,5)
+      let wx = cx + dxVec[wantDir]
+      let wy = cy + dyVec[wantDir]
+      let wantOpen = wy >= 0 && wy < MH && (wx < 0 || wx >= MW ? (wy == 3 || wy == 9) : (sub(maze[wy], wx, wx + 1) != "#" && !(wx == 7 && wy == 5)))
+
+      // In attract mode, pick a fun valid direction at intersections
+      let cands = [0, 1, 2, 3].filter(d =>
+        d != (curDir + 2) % 4 &&
+        (cy + dyVec[d]) >= 0 && (cy + dyVec[d]) < MH &&
+        ((cx + dxVec[d]) < 0 || (cx + dxVec[d]) >= MW
+          ? ((cy + dyVec[d]) == 3 || (cy + dyVec[d]) == 9)
+          : (sub(maze[cy + dyVec[d]], cx + dxVec[d], cx + dxVec[d] + 1) != "#" && !((cx + dxVec[d]) == 7 && (cy + dyVec[d]) == 5)))
+      )
+      let dotCands = cands.filter(d => dots[(cy + dyVec[d]) * MW + ((cx + dxVec[d] + MW) % MW)] > 0)
+      let attractPick = len(dotCands) > 0 ? dotCands[random(len(dotCands))] : (len(cands) > 0 ? cands[random(len(cands))] : (curDir + 2) % 4)
+      let attractDir = !playing && distCenter < pStep + 0.08 ? attractPick : curDir
+
+      let nextDir = playing ? (wantOpen && distCenter < pStep + 0.14 ? wantDir : curDir) : attractDir
+      let turned = nextDir != pdir
+      let baseX = turned ? cx : px
+      let baseY = turned ? cy : py
+
+      let nxTile = cx + dxVec[nextDir]
+      let nyTile = cy + dyVec[nextDir]
+      let fwdOpen = nyTile >= 0 && nyTile < MH && (nxTile < 0 || nxTile >= MW ? (nyTile == 3 || nyTile == 9) : (sub(maze[nyTile], nxTile, nxTile + 1) != "#" && !(nxTile == 7 && nyTile == 5)))
+
+      let rawX = baseX + dxVec[nextDir] * pStep
+      let rawY = baseY + dyVec[nextDir] * pStep
+
+      let clampedX = !fwdOpen && ((dxVec[nextDir] > 0 && rawX > cx) || (dxVec[nextDir] < 0 && rawX < cx)) ? cx : rawX
+      let clampedY = !fwdOpen && ((dyVec[nextDir] > 0 && rawY > cy) || (dyVec[nextDir] < 0 && rawY < cy)) ? cy : rawY
+
+      // Dual warp portal wrap
+      let finalX = clampedX < -0.45 ? 14.45 : (clampedX > 14.45 ? -0.45 : clampedX)
+      let finalY = clampedY
+
+      px = finalX
+      py = finalY
+      pdir = nextDir
+      if !playing {
+        wantDir = nextDir
+      }
+
+      // Collect shard or overdrive core at current tile
+      let tx = clamp(round(finalX), 0, MW - 1)
+      let ty = clamp(round(finalY), 0, MH - 1)
+      let tidx = ty * MW + tx
+      let cellDot = dots[tidx]
+      if cellDot > 0 {
+        dots = set(dots, tidx, 0)
+        dotsLeft = dotsLeft - 1
+        if playing {
+          let pts = cellDot == 2 ? 50 : 10
+          score = score + pts
+          if score > best { best = score }
+          if cellDot == 2 {
+            scaredUntil = gt + 7.5
+            haptic("medium")
+          }
+        } else {
+          if cellDot == 2 {
+            scaredUntil = gt + 5.0
+          }
+        }
+      }
+
+      // Respawn shards if board cleared
+      if dotsLeft <= 0 {
+        dots = initDots
+        dotsLeft = initDotsCount
+        if playing {
+          level = level + 1
+          score = score + 500
+          if score > best { best = score }
+          px = 7.0
+          py = 8.0
+          pdir = 2
+          wantDir = 2
+          scaredUntil = -10
+          haptic("strong")
+        }
+      }
+
+      // Move 4 cyber-enemies
+      let isScared = scaredUntil > gt
+      let gSpeed = (isScared ? 2.2 : (playing ? min(3.4 + (level - 1) * 0.3, 5.4) : 3.0)) * stepDt
+
+      enemies = enemies.map(g => merge(g, {
+        dir: round(g.gy) == 6 && round(g.gx) >= 6 && round(g.gx) <= 8
+          ? (round(g.gx) < 7 ? 0 : (round(g.gx) > 7 ? 2 : 3))
+          : (round(g.gx) == 7 && round(g.gy) == 5
+            ? 3
+            : (abs(g.gx - round(g.gx)) + abs(g.gy - round(g.gy)) < gSpeed + 0.08
+              ? (
+                playing && g.id < 2 && random() < 0.72
+                  ? (
+                    ([0, 1, 2, 3].filter(d =>
+                      d != (g.dir + 2) % 4 &&
+                      (round(g.gy) + dyVec[d]) >= 0 && (round(g.gy) + dyVec[d]) < MH &&
+                      ((round(g.gx) + dxVec[d]) < 0 || (round(g.gx) + dxVec[d]) >= MW
+                        ? ((round(g.gy) + dyVec[d]) == 3 || (round(g.gy) + dyVec[d]) == 9)
+                        : (sub(maze[round(g.gy) + dyVec[d]], round(g.gx) + dxVec[d], round(g.gx) + dxVec[d] + 1) != "#" && !((round(g.gx) + dxVec[d]) == 7 && (round(g.gy) + dyVec[d]) == 5)))
+                    )
+                    .sortBy(d => (isScared ? -1 : 1) * (abs(round(g.gx) + dxVec[d] - finalX) + abs(round(g.gy) + dyVec[d] - finalY)))[0]) ?? (g.dir + 2) % 4
+                  )
+                  : (
+                    shuffle([0, 1, 2, 3].filter(d =>
+                      d != (g.dir + 2) % 4 &&
+                      (round(g.gy) + dyVec[d]) >= 0 && (round(g.gy) + dyVec[d]) < MH &&
+                      ((round(g.gx) + dxVec[d]) < 0 || (round(g.gx) + dxVec[d]) >= MW
+                        ? ((round(g.gy) + dyVec[d]) == 3 || (round(g.gy) + dyVec[d]) == 9)
+                        : (sub(maze[round(g.gy) + dyVec[d]], round(g.gx) + dxVec[d], round(g.gx) + dxVec[d] + 1) != "#" && !((round(g.gx) + dxVec[d]) == 7 && (round(g.gy) + dyVec[d]) == 5)))
+                    ))[0] ?? (g.dir + 2) % 4
+                  )
+              )
+              : g.dir))
+      }))
+
+      // Advance enemies along their chosen direction (snap when turning)
+      enemies = enemies.map(g => merge(g, {
+        gx: (g.gx + dxVec[g.dir] * gSpeed) < -0.45 ? 14.45 : ((g.gx + dxVec[g.dir] * gSpeed) > 14.45 ? -0.45 : (abs(dyVec[g.dir]) > 0 ? round(g.gx) : g.gx + dxVec[g.dir] * gSpeed)),
+        gy: abs(dxVec[g.dir]) > 0 ? round(g.gy) : g.gy + dyVec[g.dir] * gSpeed
+      }))
+
+      // Check Hero vs Enemy collisions (in play mode)
+      if playing {
+        let hit = enemies.find(g => abs(g.gx - finalX) < 0.62 && abs(g.gy - finalY) < 0.62)
+        if hit != null {
+          if isScared {
+            score = score + 200
+            if score > best { best = score }
+            enemies = enemies.map(g => g.id == hit.id ? merge(g, {gx: 7.0, gy: 6.0, dir: 3}) : g)
+            haptic("medium")
+          } else {
+            lives = lives - 1
+            haptic("strong")
+            if lives <= 0 {
+              gameOver = true
+            } else {
+              px = 7.0
+              py = 8.0
+              pdir = 2
+              wantDir = 2
+              enemies = [
+                {id: 0, gx: 7.0, gy: 4.0, dir: 2},
+                {id: 1, gx: 6.0, gy: 6.0, dir: 0},
+                {id: 2, gx: 7.0, gy: 6.0, dir: 3},
+                {id: 3, gx: 8.0, gy: 6.0, dir: 2}
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Reusable retro pixel label
+  component Px(label, size = 8, tint = inkLight, alignText = "start") {
+    Text {
+      text: label
+      font: press
+      fontSize: size
+      color: tint
+      align: alignText
+      maxLines: 1
+    }
+  }
+
+  // Retro arcade system stat card
+  component StatCard(title, val, subVal, pct, tint) {
+    Column {
+      gap: 5
+      padding: [10, 8]
+      background: bgCard
+      border: 2
+      borderColor: alpha(wallGlow, 0.72)
+      radius: 4 * corners
+
+      Row {
+        fill: width
+        align: center
+        Px { label: title; size: 7; tint: tint }
+        Spacer { weight: 1 }
+        Px { label: val; size: 9; tint: inkLight }
+      }
+
+      // Segmented retro LED bar
+      Canvas {
+        fill: width
+        height: 7
+        let segs = 10
+        let gapW = 2
+        let sw = (width - (segs - 1) * gapW) / segs
+        let filled = round(clamp(pct, 0, 100) / 100 * segs)
+        for i in range(segs) {
+          rect(i * (sw + gapW), 0, sw, height, fill: i < filled ? tint : alpha(wallGlow, 0.22), radius: 1)
+        }
+      }
+
+      Px { label: subVal; size: 6; tint: inkDim }
+    }
+  }
+
+  // Large Retro Animated Clock Section
+  component ClockHeader() {
+    Column {
+      fill: width
+      gap: 6
+      align: center
+      padding: [14, 14, 14, 4]
+
+      // Classic Arcade Top Score Row (BYTE / HIGH SCORE / LVL)
+      Row {
+        fill: width
+        align: center
+        Column {
+          weight: 1
+          gap: 2
+          Px { label: "OMAMAN"; size: 7; tint: now % 2 == 0 ? heroMint : alpha(heroMint, 0.45) }
+          Px { label: pad(score, 6, "0"); size: 8; tint: inkLight }
+        }
+        Column {
+          weight: 1
+          align: center
+          gap: 2
+          Px { label: "HIGH SCORE"; size: 7; tint: heroGold; alignText: "center" }
+          Px { label: pad(best, 6, "0"); size: 8; tint: inkLight; alignText: "center" }
+        }
+        Column {
+          weight: 1
+          align: end
+          gap: 2
+          Px { label: "SECTOR"; size: 7; tint: bugCyan; alignText: "end" }
+          Px { label: pad(level, 2, "0"); size: 8; tint: inkLight; alignText: "end" }
+        }
+      }
+
+      // Giant Retro Pixel Clock with Neon Shadow & Blinking Colon
+      Box {
+        fill: width
+        align: center
+        padding: [0, 4]
+        let hh = fmtTime(now, "HH")
+        let mm = fmtTime(now, "mm")
+        let colonOn = now % 2 == 0
+        let clockSize = wide ? 36 : 52
+
+        // Retro cyber-blue 3D drop shadow
+        Text {
+          text: "${hh}:${mm}"
+          font: press
+          fontSize: clockSize
+          color: wallFill
+          offset: [4, 4]
+          align: center
+          maxLines: 1
+        }
+        // Main glowing Mint / Ice digits
+        Text {
+          spans: [
+            {text: hh, color: heroMint},
+            {text: ":", color: colonOn ? powerPink : alpha(powerPink, 0.22)},
+            {text: mm, color: #e8fff6}
+          ]
+          font: press
+          fontSize: clockSize
+          align: center
+          maxLines: 1
+        }
+      }
+
+      // Date + Seconds + Next Alarm Row
+      Row {
+        gap: 10
+        align: center
+        Px { label: upper(fmtTime(now, "EEE d MMM")); size: 8; tint: bugCyan }
+        Px { label: ":${pad(sec, 2, "0")}"; size: 8; tint: flareOrange }
+        if alarm.set {
+          Px { label: "AL ${fmtTime(alarm.time, "HH:mm")}"; size: 7; tint: glitchViolet }
+        }
+      }
+
+      // Animated 60-Second BYTE & Zapper Shard Chase Strip
+      Canvas {
+        fill: width
+        height: 22
+        let prog = clamp((sec + (time % 1)) / 60, 0, 1)
+        let padX = 10
+        let trackW = width - padX * 2
+        let cy = height / 2
+        let heroX = padX + prog * trackW
+        let animFrame = floor(time * 8) % 2 == 0
+
+        // Track rails
+        line(padX, 2, width - padX, 2, stroke: alpha(wallGlow, 0.45), width: 1.5)
+        line(padX, height - 2, width - padX, height - 2, stroke: alpha(wallGlow, 0.45), width: 1.5)
+
+        // Data shards & overdrive cores along the 60s track
+        for i in range(24) {
+          let dx = padX + (i + 0.5) / 24 * trackW
+          if dx > heroX + 8 {
+            let isCore = i % 6 == 5
+            if isCore {
+              circle(dx, cy, 3.2, fill: powerPink)
+              circle(dx, cy, 1.5, fill: heroGold)
+            } else {
+              rect(dx - 1.5, cy - 1.5, 3, 3, fill: shardIce)
+            }
+          }
+        }
+
+        // Trailing Zapper chasing BYTE
+        let droneX = heroX - 24
+        if droneX > padX - 4 {
+          let zFrame = animFrame ? zapperA : zapperB
+          let zTint = sec >= 45 ? stunnedBlue : zapperRed
+          sprite(zFrame, droneX - 6, cy - 6, 1.5, palette: {b: zTint, w: #ffffff, k: #081028})
+        }
+
+        // BYTE cyber-cat runner on the seconds ticker
+        let hFrame = animFrame ? heroRightA : heroRightB
+        sprite(hFrame, heroX - 6, cy - 6, 1.5, palette: {m: heroMint, a: heroGold, w: #ffffff, k: #050712})
+      }
+    }
+  }
+
+  // Interactive Cyber-Maze Arena (Attract Mode + Playable Game)
+  component MazeArena() {
+    Box {
+      fill: true
+      padding: [10, 2]
+      align: center
+
+      Box {
+        fill: true
+        background: #040610
+        border: 2
+        borderColor: playing ? heroMint : wallGlow
+        radius: 6 * corners
+        clip: true
+        align: center
+
+        // Swipe anywhere on the maze to steer BYTE when playing; tap to start!
+        onTap: {
+          if !playing {
+            playing = true
+            gameOver = false
+            score = 0
+            lives = 3
+            level = 1
+            dots = initDots
+            dotsLeft = initDotsCount
+            px = 7.0
+            py = 8.0
+            pdir = 2
+            wantDir = 2
+            scaredUntil = -10
+            enemies = [
+              {id: 0, gx: 7.0, gy: 4.0, dir: 2},
+              {id: 1, gx: 6.0, gy: 6.0, dir: 0},
+              {id: 2, gx: 7.0, gy: 6.0, dir: 3},
+              {id: 3, gx: 8.0, gy: 6.0, dir: 2}
+            ]
+            haptic("medium")
+          } else if gameOver {
+            gameOver = false
+            score = 0
+            lives = 3
+            level = 1
+            dots = initDots
+            dotsLeft = initDotsCount
+            px = 7.0
+            py = 8.0
+            pdir = 2
+            wantDir = 2
+            scaredUntil = -10
+            enemies = [
+              {id: 0, gx: 7.0, gy: 4.0, dir: 2},
+              {id: 1, gx: 6.0, gy: 6.0, dir: 0},
+              {id: 2, gx: 7.0, gy: 6.0, dir: 3},
+              {id: 3, gx: 8.0, gy: 6.0, dir: 2}
+            ]
+            haptic("medium")
+          }
+        }
+        onDrag: {
+          if playing && !gameOver && (abs(dx) > 4 || abs(dy) > 4) {
+            wantDir = abs(dx) > abs(dy) ? (dx > 0 ? 0 : 2) : (dy > 0 ? 1 : 3)
+          }
+        }
+
+        Column {
+          fill: true
+          gap: 0
+
+          // Layered Box: static maze walls behind dynamic entities for smooth 30fps
+          Box {
+            fill: width
+            weight: 1
+
+            // Layer 1: Static Maze Walls, Dual Warp Portals & Laser Gate (drawn once)
+            Canvas {
+              fill: true
+              let pad = 6
+              let cell = min((width - pad * 2) / MW, (height - pad * 2) / MH)
+              let ox = (width - cell * MW) / 2
+              let oy = (height - cell * MH) / 2
+
+              // Static Maze Walls
+              for w in wallCells {
+                let rx = ox + w.c * cell
+                let ry = oy + w.r * cell
+                rect(rx + 1.2, ry + 1.2, cell - 2.4, cell - 2.4, fill: wallFill, stroke: wallGlow, width: 1.3, radius: 3)
+              }
+
+              // Dual Warp Portal Markers (Rows 3 & 9)
+              for pr in [3, 9] {
+                let pyPos = oy + (pr + 0.5) * cell
+                line(ox + 1, pyPos - cell * 0.32, ox + 1, pyPos + cell * 0.32, stroke: powerPink, width: 2.5, cap: round)
+                line(ox + MW * cell - 1, pyPos - cell * 0.32, ox + MW * cell - 1, pyPos + cell * 0.32, stroke: powerPink, width: 2.5, cap: round)
+              }
+
+              // Core Chamber Laser Gate at (7, 5)
+              line(ox + 7 * cell + 2, oy + 5.5 * cell, ox + 8 * cell - 2, oy + 5.5 * cell, stroke: powerPink, width: 2.5, cap: round)
+            }
+
+            // Layer 2: Dynamic Data Shards, Overdrive Cores, 4 Cyber-Enemies & BYTE Hero
+            Canvas {
+              fill: true
+              let pad = 6
+              let cell = min((width - pad * 2) / MW, (height - pad * 2) / MH)
+              let ox = (width - cell * MW) / 2
+              let oy = (height - cell * MH) / 2
+              let isScared = scaredUntil > gt
+              let flashScared = isScared && (scaredUntil - gt) < 2.2 && floor(time * 8) % 2 == 0
+              let pulse = 0.8 + 0.24 * sin(time * 7)
+              let animFrame = floor(time * 7) % 2 == 0
+
+              // Remaining Data Shards & Overdrive Cores
+              let shardHalf = max(1.6, cell * 0.11)
+              let coreRad = max(3.2, cell * 0.27 * pulse)
+              for d in dotCells {
+                let dVal = dots[d.idx]
+                if dVal == 1 {
+                  let cxPos = ox + (d.c + 0.5) * cell
+                  let cyPos = oy + (d.r + 0.5) * cell
+                  rect(cxPos - shardHalf, cyPos - shardHalf, shardHalf * 2, shardHalf * 2, fill: shardIce, radius: 1)
+                } else if dVal == 2 {
+                  let cxPos = ox + (d.c + 0.5) * cell
+                  let cyPos = oy + (d.r + 0.5) * cell
+                  circle(cxPos, cyPos, coreRad, fill: powerPink)
+                  circle(cxPos, cyPos, coreRad * 0.48, fill: heroGold)
+                }
+              }
+
+              // Draw 4 Unique Pixel-Art Cyber-Enemies
+              let gPx = cell * 0.88 / 8
+              for g in enemies {
+                let gxPos = ox + (g.gx + 0.5) * cell - 4 * gPx
+                let gyPos = oy + (g.gy + 0.5) * cell - 4 * gPx
+                if isScared {
+                  sprite(stunnedSprite, gxPos, gyPos, gPx, palette: {b: flashScared ? #ffffff : stunnedBlue, w: flashScared ? zapperRed : bugCyan})
+                } else {
+                  let spr = animFrame ? enemySpritesA[g.id] : enemySpritesB[g.id]
+                  sprite(spr, gxPos, gyPos, gPx, palette: {b: enemyColors[g.id], a: heroGold, w: #ffffff, k: #050712})
+                }
+              }
+
+              // Draw BYTE Hero (Neon Cyber-Cat Bot)
+              let hPx = cell * 0.9 / 8
+              let hxPos = ox + (px + 0.5) * cell - 4 * hPx
+              let hyPos = oy + (py + 0.5) * cell - 4 * hPx
+              let hSpr = pdir == 2
+                ? (animFrame ? heroLeftA : heroLeftB)
+                : (animFrame ? heroRightA : heroRightB)
+              sprite(hSpr, hxPos, hyPos, hPx, palette: {m: heroMint, a: heroGold, w: #ffffff, k: #050712})
+            }
+          }
+
+          // Clean docked arcade prompt strip at bottom of maze frame
+          if !playing {
+            Row {
+              fill: width
+              justify: center
+              padding: [8, 5]
+              background: alpha(wallFill, 0.55)
+              Text {
+                text: now % 2 == 0 ? "▶ TAP ARENA TO PLAY" : "  TAP ARENA TO PLAY"
+                font: press
+                fontSize: 7
+                color: heroMint
+                align: center
+                maxLines: 1
+              }
+            }
+          }
+        }
+
+        // Game Over overlay
+        if playing && gameOver {
+          Column {
+            align: center
+            gap: 8
+            padding: [18, 14]
+            background: alpha(bgDeep, 0.92)
+            border: 2
+            borderColor: zapperRed
+            radius: 6 * corners
+            Px { label: "SYSTEM DOWN"; size: 13; tint: zapperRed; alignText: "center" }
+            Px { label: "SCORE ${score}"; size: 9; tint: heroGold; alignText: "center" }
+            Px { label: "TAP TO REBOOT"; size: 7; tint: bugCyan; alignText: "center" }
+          }
+        }
+      }
+    }
+  }
+
+  // System Dashboard (2x2 retro stat grid + live ticker)
+  component Dashboard() {
+    Column {
+      fill: width
+      gap: 6
+      padding: [10, 4]
+
+      Grid {
+        columns: 2
+        gap: 6
+        StatCard {
+          title: "RAM"
+          val: "${ramPct}%"
+          subVal: "${fmtBytes(ramUsed)} / ${fmtBytes(ramTotal)}"
+          pct: ramPct
+          tint: zapperRed
+        }
+        StatCard {
+          title: "DISK"
+          val: "${diskPct}%"
+          subVal: "${fmtBytes(diskFree)} FREE"
+          pct: diskPct
+          tint: bugCyan
+        }
+        StatCard {
+          title: "BATT"
+          val: "${batLevel}%"
+          subVal: bat.charging ? "CHARGING" : (batTemp != null ? "${batTemp}C  ${bat.status ?? ""}" : (bat.status ?? "OK"))
+          pct: batLevel
+          tint: bat.charging ? heroMint : (batLevel < 20 ? zapperRed : heroGold)
+        }
+        StatCard {
+          title: "NET"
+          val: netDown > 1024 ? "${fmtBytes(netDown)}/s" : "IDLE"
+          subVal: "UP ${fmtDuration(sys.uptime ?? 0)}"
+          pct: clamp(netDown / 5000000 * 100, 8, 100)
+          tint: flareOrange
+        }
+      }
+
+      // Live Media / Notification / System Ticker Bar
+      Row {
+        fill: width
+        gap: 8
+        align: center
+        padding: [10, 7]
+        background: bgCard
+        border: 1.5
+        borderColor: alpha(glitchViolet, 0.65)
+        radius: 4 * corners
+        onTap: {
+          if media.playing {
+            media("toggle")
+          } else {
+            terminal("btop")
+          }
+          haptic("light")
+        }
+
+        if media.playing {
+          Px { label: "♪"; size: 9; tint: heroMint }
+          Text {
+            text: "${media.title ?? "PLAYING"}${media.artist ? " - ${media.artist}" : ""}"
+            font: press
+            fontSize: 7
+            color: inkLight
+            maxLines: 1
+            weight: 1
+          }
+          Px { label: "||"; size: 7; tint: heroGold }
+        } else {
+          Px { label: "MSG ${pad(notifCount, 2, "0")}"; size: 7; tint: glitchViolet }
+          Px { label: "·"; size: 7; tint: inkDim }
+          Text {
+            text: "CPU ${sys.cpu.cores ?? 8}C · ${upper(sys.theme ?? "ARCADE")}"
+            font: press
+            fontSize: 7
+            color: inkDim
+            maxLines: 1
+            weight: 1
+          }
+          Px { label: "BTOP ›"; size: 7; tint: bugCyan }
+        }
+      }
+    }
+  }
+
+  // Retro Arcade Apps Dock (shown when not actively playing)
+  component AppsDock() {
+    Column {
+      fill: width
+      gap: 6
+      padding: [10, 4, 10, 8]
+
+      Row {
+        fill: width
+        align: center
+        gap: 8
+        Px { label: "SELECT APP"; size: 7; tint: heroMint }
+        Spacer { weight: 1 }
+        Text {
+          text: "ALL"
+          font: press
+          fontSize: 6
+          color: bugCyan
+          padding: [8, 4]
+          background: bgCard
+          border: 1.5
+          borderColor: bugCyan
+          radius: 3 * corners
+          maxLines: 1
+          onTap: { launcher("drawer"); haptic("light") }
+        }
+        Text {
+          text: "TERM"
+          font: press
+          fontSize: 6
+          color: heroMint
+          padding: [8, 4]
+          background: bgCard
+          border: 1.5
+          borderColor: heroMint
+          radius: 3 * corners
+          maxLines: 1
+          onTap: { terminal("btop"); haptic("light") }
+        }
+      }
+
+      Grid {
+        columns: wide ? 3 : 4
+        gap: 6
+        for a in topApps key a.key {
+          Column {
+            align: center
+            gap: 4
+            padding: [4, 7]
+            background: bgCard
+            border: 1.5
+            borderColor: alpha(wallGlow, 0.65)
+            radius: 4 * corners
+            onTap: { open(a.key); haptic("light") }
+
+            Image {
+              src: a.icon
+              size: 28
+              fit: contain
+            }
+            Text {
+              text: upper(a.name)
+              font: press
+              fontSize: 6
+              color: inkLight
+              align: center
+              maxLines: 1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Retro Arcade D-Pad & Play Controls (shown while playing == true)
+  component ArcadeControls() {
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      padding: [12, 8, 12, 10]
+
+      // Lives + Status + Exit on the left
+      Column {
+        weight: 1
+        gap: 8
+        align: start
+
+        Row {
+          gap: 6
+          align: center
+          Px { label: "LIVES"; size: 7; tint: inkDim }
+          Canvas {
+            width: 66
+            height: 16
+            for i in range(max(lives, 0)) {
+              sprite(heroRightB, 2 + i * 20, 2, 1.5, palette: {m: heroMint, a: heroGold, w: #ffffff, k: #050712})
+            }
+          }
+        }
+
+        Px { label: "SHARDS ${pad(dotsLeft, 2, "0")}"; size: 7; tint: shardIce }
+
+        Box {
+          padding: [10, 7]
+          background: bgCard
+          border: 2
+          borderColor: zapperRed
+          radius: 4 * corners
+          onTap: {
+            playing = false
+            gameOver = false
+            haptic("light")
+          }
+          Px { label: "✕ EXIT"; size: 7; tint: zapperRed }
+        }
+      }
+
+      // Classic Arcade D-Pad on the right
+      Column {
+        align: center
+        gap: 4
+        Box {
+          width: 48
+          height: 36
+          align: center
+          background: bgCard
+          border: 2
+          borderColor: wantDir == 3 ? heroMint : wallGlow
+          radius: 4 * corners
+          onPress: { wantDir = 3; haptic("light") }
+          Px { label: "▲"; size: 11; tint: wantDir == 3 ? heroMint : inkLight; alignText: "center" }
+        }
+        Row {
+          gap: 6
+          Box {
+            width: 48
+            height: 36
+            align: center
+            background: bgCard
+            border: 2
+            borderColor: wantDir == 2 ? heroMint : wallGlow
+            radius: 4 * corners
+            onPress: { wantDir = 2; haptic("light") }
+            Px { label: "◀"; size: 11; tint: wantDir == 2 ? heroMint : inkLight; alignText: "center" }
+          }
+          Box {
+            width: 48
+            height: 36
+            align: center
+            background: bgCard
+            border: 2
+            borderColor: wantDir == 1 ? heroMint : wallGlow
+            radius: 4 * corners
+            onPress: { wantDir = 1; haptic("light") }
+            Px { label: "▼"; size: 11; tint: wantDir == 1 ? heroMint : inkLight; alignText: "center" }
+          }
+          Box {
+            width: 48
+            height: 36
+            align: center
+            background: bgCard
+            border: 2
+            borderColor: wantDir == 0 ? heroMint : wallGlow
+            radius: 4 * corners
+            onPress: { wantDir = 0; haptic("light") }
+            Px { label: "▶"; size: 11; tint: wantDir == 0 ? heroMint : inkLight; alignText: "center" }
+          }
+        }
+      }
+    }
+  }
+
+  // Root responsive layout (portrait vs landscape/unfolded)
+  if wide {
+    Row {
+      fill: true
+      gap: 0
+      Column {
+        weight: 1
+        fill: height
+        gap: 4
+        ClockHeader {}
+        Box {
+          weight: 1
+          fill: width
+          MazeArena {}
+        }
+        Spacer { height: screenInset }
+      }
+      Column {
+        weight: 1
+        fill: height
+        gap: 6
+        padding: [0, 12, 0, 0]
+        Dashboard {}
+        if playing {
+          ArcadeControls {}
+        } else {
+          AppsDock {}
+        }
+        Spacer { weight: 1 }
+        Spacer { height: screenInset }
+      }
+    }
+  } else {
+    Column {
+      fill: true
+      gap: 2
+      ClockHeader {}
+      Box {
+        weight: 1
+        fill: width
+        MazeArena {}
+      }
+      Dashboard {}
+      if playing {
+        ArcadeControls {}
+      } else {
+        AppsDock {}
+      }
+      Spacer { height: screenInset }
+    }
+  }
+}

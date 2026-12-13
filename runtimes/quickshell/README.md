@@ -164,6 +164,12 @@ Where it differs, because Android is not here:
   Text's `align`, `padding`'s first number is the right side's, a Popup lines up
   with its anchor's right edge and a scrolling Row starts at its right end;
   a Canvas, `offset`, a drag's x and a Slider stay as they are.
+- **Animated images** (owl 31): an `Image` plays a GIF or WebP whose `src` is an
+  asset or names it `.gif` or `.webp`; one from a URL without the ending, and
+  any in a Canvas, shows its first frame.
+- **radius: screen** and **screenRadius** (owl 31) are 0, a desktop's screen
+  being square, and **pickImage()** and `x = pickImages()` report that there are
+  no phone photos to pick, leaving the state as it was.
 - **match** and **matchAll** take java's flags at the start of a pattern,
   `(?i)`, `(?s)`, `(?m)`, as the launcher's regular expressions do.
 - **Input**'s `lines` wraps and grows up to that many lines, then scrolls;

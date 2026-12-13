@@ -1,0 +1,370 @@
+face "agent deck" {
+  meta {
+    owl: 26
+    description: "A home-screen hub for managing AI agents and processes, with shortcuts to recent AI apps."
+    version: "1.0.2"
+    license: "MIT"
+    category: "dev"
+  }
+  page: -1
+  edge: true
+
+  requires { pacman: ["coreutils", "procps-ng", "btop"] }
+
+  source ag = android.agents
+  source recent = android.recent
+  source ps = cmd("ps -eo pid=,pcpu=,rss=,comm=,args= --sort=-pcpu 2>/dev/null | head -80") every 15s
+  state q = ""
+  state processSearch = ""
+  state pick = "" persist
+  state confirmKill = 0
+  state notice = ""
+
+  let agent = find(ag.installed, a => a.bin == pick) ?? ag.default
+  let allProcs = lines(ps).map(l => {
+    pid: num(words(trim(l))[0]),
+    cpu: num(words(trim(l))[1]),
+    rss: num(words(trim(l))[2]) * 1024,
+    comm: words(trim(l))[3] ?? "",
+    exe: words(trim(l))[4] ?? "",
+    script: words(trim(l))[5] ?? "",
+    args: drop(words(trim(l)), 4).join(" ")
+  }).filter(p => p.pid > 1 && p.comm != "ps" && p.comm != "")
+
+  let running = allProcs.map(p => {
+    pid: p.pid,
+    cpu: p.cpu,
+    rss: p.rss,
+    comm: p.comm,
+    exe: p.exe,
+    script: p.script,
+    args: p.args,
+    agent: find(ag.installed, a =>
+      lower(p.comm) == lower(a.bin)
+      || any([p.exe, p.script], token =>
+        lower(token) == lower(a.bin)
+        || endsWith(lower(token), "/" + lower(a.bin))
+      )
+    )
+  }).filter(p => p.agent != null
+    && !contains(lower(p.args), "ps -eo")
+    && !contains(lower(p.args), "owl-check")
+  )
+
+  let agents = ag.installed.map(a => {
+    bin: a.bin,
+    name: a.name,
+    key: a.key,
+    icon: a.icon,
+    description: a.description ?? "",
+    command: a.command ?? "",
+    count: count(running, p => p.agent.bin == a.bin),
+    cpu: sum(running.filter(p => p.agent.bin == a.bin), x => x.cpu),
+    rss: sum(running.filter(p => p.agent.bin == a.bin), x => x.rss)
+  })
+
+  let runningAgents = agents.filter(a => a.count > 0)
+  let idleAgents = agents.filter(a => a.count == 0)
+  let totalCount = len(running)
+  let bins = ag.installed.map(a => a.bin)
+  let processQuery = lower(trim(processSearch))
+  let matchingRunning = running.filter(p =>
+    processQuery == ""
+    || contains(lower(p.comm), processQuery)
+    || contains(lower(p.args), processQuery)
+  )
+
+  let aiApps = recent.filter(app => any(bins, b => contains(lower(app.name ?? ""), lower(b))))
+
+  let prompt = trim(q)
+
+  Column {
+    gap: 10
+    padding: [screenLeft + 14, screenTop + 10, screenRight + 14, 10]
+    scroll: true
+
+    Row {
+      align: center
+      gap: 10
+      Column {
+        weight: 1
+        gap: 2
+        Text { text: "agent deck"; style: title }
+        Text { text: totalCount > 0 ? "${totalCount} AI process${totalCount == 1 ? "" : "es"} running" : "no AI agents running"; style: muted }
+      }
+      Button { text: "manage"; color: muted; onTap: launcher("agents") }
+    }
+
+    Box {
+      fill: width
+      padding: [12, 12]
+      radius: 16
+      border: 1
+      borderColor: border
+      background: alpha(background, 0.92)
+      frost: tileFrost
+      Column {
+        gap: 8
+        Text { text: "start / ask"; style: muted }
+        Row {
+          align: center
+          gap: 10
+          Image { src: agent.icon; size: 28; visible: agent != null }
+          Text {
+            text: agent == null ? "no agent installed" : agent.bin;
+            color: agent == null ? muted : accent
+            onTap: launcher("agents")
+          }
+          Input {
+            weight: 1
+            text: q
+            clear: true
+            underline: false
+            placeholder: agent == null ? "install an agent first" : "ask ${agent.bin} something…"
+            onChange: q = value
+            onSubmit: {
+              if prompt != "" {
+                if agent != null {
+                  ask(prompt, agent.bin)
+                  q = ""
+                  notice = "sent to " + agent.bin
+                } else {
+                  notice = "install an agent first"
+                }
+              }
+            }
+          }
+          Button {
+            text: "send"
+            color: accent
+            visible: agent != null
+            onTap: {
+              if prompt != "" {
+                ask(prompt, agent.bin)
+                q = ""
+                notice = "sent to " + agent.bin
+              }
+            }
+          }
+        }
+        if len(ag.installed) > 1 {
+          Flow {
+            gap: 6
+            for a in ag.installed key a.bin {
+              Button {
+                text: a.bin
+                color: a.bin == (agent == null ? "" : agent.bin) ? accent : muted
+                onTap: pick = a.bin
+              }
+            }
+          }
+        }
+        Text { text: notice; style: small; color: green; visible: notice != "" }
+      }
+    }
+
+    if totalCount > 0 {
+      Box {
+        fill: width
+        padding: [12, 12]
+        radius: 16
+        border: 1
+        borderColor: border
+        background: alpha(background, 0.92)
+        frost: tileFrost
+        Column {
+          gap: 8
+          Row {
+            align: center
+            Text { text: "running now"; style: muted; weight: 1 }
+            Button {
+              text: confirmKill == -1 ? "tap again: stop all" : "stop all"
+              color: red
+              onTap: {
+                if confirmKill == -1 {
+                  run("for p in $(echo ${sh(join(running.map(p => str(int(p.pid))), " "))}); do kill -TERM \"$p\"; done")
+                  notice = "stop signal sent to ${totalCount} agent processes"
+                  confirmKill = 0
+                } else {
+                  confirmKill = -1
+                  notice = "tap stop all again to confirm"
+                }
+              }
+            }
+          }
+
+          Input {
+            fill: width
+            text: processSearch
+            clear: true
+            underline: false
+            placeholder: "filter processes"
+            onChange: processSearch = value
+          }
+          if len(matchingRunning) == 0 {
+            Text { text: "No matching processes."; style: small; color: muted }
+          }
+          for p in matchingRunning key p.pid {
+            Box {
+              fill: width
+              padding: [10, 10]
+              radius: 12
+              background: alpha(foreground, 0.05)
+              Column {
+                gap: 6
+                Row {
+                  align: center
+                  gap: 8
+                  Text { text: p.comm; weight: 1; maxLines: 1 }
+                  Text { text: "pid ${p.pid}"; style: small; color: muted }
+                }
+                Text { text: p.args; style: small; color: muted; maxLines: 2 }
+                Row {
+                  align: center
+                  gap: 8
+                  Text { text: "cpu ${round(p.cpu)}% · ${fmtBytes(p.rss)}"; style: small; color: muted; weight: 1 }
+                  Button {
+                    text: "open"
+                    color: accent
+                    onTap: {
+                      open(p.agent.key)
+                    }
+                  }
+                  Button {
+                    text: confirmKill == p.pid ? "confirm stop" : "stop"
+                    color: red
+                    onTap: {
+                      if confirmKill == p.pid {
+                        run("kill -TERM ${int(p.pid)} 2>/dev/null || true")
+                        notice = "stop signal sent to pid " + p.pid
+                        confirmKill = 0
+                      } else {
+                        confirmKill = p.pid
+                        notice = "tap confirm stop for pid " + p.pid
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    Box {
+      fill: width
+      padding: [12, 12]
+      radius: 16
+      border: 1
+      borderColor: border
+      background: alpha(background, 0.92)
+      frost: tileFrost
+      Column {
+        gap: 8
+        Text { text: "installed agents"; style: muted }
+        if len(ag.installed) == 0 {
+          Text { text: "No coding agents installed in Linux."; style: small; color: muted }
+          Button { text: "open agent settings"; onTap: launcher("agents") }
+        }
+        for a in agents key a.bin {
+          Box {
+            fill: width
+            padding: [10, 10]
+            radius: 12
+            background: alpha(foreground, 0.04)
+            Row {
+              align: center
+              gap: 10
+              Image { src: a.icon; size: 36 }
+              Column {
+                weight: 1
+                gap: 2
+                Row {
+                  gap: 8
+                  align: center
+                  Text { text: a.name; maxLines: 1 }
+                  Text { text: a.count > 0 ? "running" : "idle"; style: small; color: a.count > 0 ? green : muted }
+                }
+                Text { text: a.description != "" ? a.description : a.bin; style: small; color: muted; maxLines: 1 }
+                Text { text: a.count > 0 ? "${a.count} process${a.count == 1 ? "" : "es"} · cpu ${round(a.cpu)}% · ${fmtBytes(a.rss)}" : "ready to start"; style: small; color: muted }
+              }
+              Column {
+                let pids = running.filter(p => p.agent.bin == a.bin).map(p => str(int(p.pid))).join(" ")
+                gap: 6
+                Button { text: "start"; color: accent; onTap: { open(a.key); notice = "starting " + a.bin } }
+                Button {
+                  text: "stop"
+                  color: red
+                  visible: a.count > 0
+                  onTap: {
+                    run("for p in $(echo ${sh(pids)}); do kill -TERM \"$p\"; done")
+                    notice = "stop signal sent to ${a.count} ${a.bin} processes"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if len(aiApps) > 0 {
+      Box {
+        fill: width
+        padding: [12, 12]
+        radius: 16
+        border: 1
+        borderColor: border
+        background: alpha(background, 0.92)
+        frost: tileFrost
+        Column {
+          gap: 8
+          Text { text: "recent AI apps"; style: muted }
+          for app in aiApps key app.key {
+            Row {
+              align: center
+              gap: 10
+              fill: width
+              padding: [8, 6]
+              radius: 10
+              background: alpha(foreground, 0.04)
+              onTap: open(app.key)
+              Image { src: app.icon; size: 28 }
+              Column {
+                weight: 1
+                gap: 0
+                Text { text: app.name != "" ? app.name : "AI app"; maxLines: 1 }
+              }
+              Text { text: "open"; color: accent }
+            }
+          }
+        }
+      }
+    }
+
+    Box {
+      fill: width
+      padding: [12, 12]
+      radius: 16
+      border: 1
+      borderColor: border
+      background: alpha(background, 0.92)
+      frost: tileFrost
+      Column {
+        gap: 8
+        Text { text: "quick actions"; style: muted }
+        Flow {
+          gap: 8
+          Button { text: "agent settings"; onTap: launcher("agents") }
+          Button { text: "terminal"; onTap: terminal("bash", "terminal") }
+          Button { text: "process monitor"; onTap: terminal("btop 2>/dev/null || top") }
+        }
+        Text { text: "Process list refreshes every 15 seconds."; style: small; color: muted }
+        Text { text: "Start opens an agent. Open jumps to an agent or recent app. Stop sends TERM (confirm for individual processes)."; style: small; color: muted }
+      }
+    }
+
+    Spacer { height: screenInset }
+  }
+}

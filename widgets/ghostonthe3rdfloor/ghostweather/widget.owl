@@ -1,0 +1,1208 @@
+widget "ghostweather" {
+  page: 1
+  order: 30
+  size: 3x4
+  minSize: 3x3
+  // The backdrop drifts and falls only on days that have something moving; 6 frames
+  // a second keeps that calm and easy on the battery. Static effects need no motion.
+  fps: weatherEffects && weatherAnimations ? 6 : 1
+  // A light tint over home's own tile glass (which follows [widgets] opacity), so the
+  // dot-matrix text keeps its contrast without hiding the wallpaper.
+  background: alpha(background, 0.15)
+
+  meta {
+    owl: 29
+    description: "Dot-matrix weather: current conditions, a four-hour outlook, radar, 24 hours and settings, with subtle animated weather effects. Open-Meteo, OpenWeatherMap, Google Weather, wttr.in."
+    version: "1.5.1"
+    license: "MIT"
+    category: "world"
+  }
+
+  // The dot-matrix face. Doto is a dotted, variable-weight font under the SIL Open Font License.
+  let lcd = "https://raw.githubusercontent.com/google/fonts/main/ofl/doto/Doto%5BROND%2Cwght%5D.ttf"
+
+  state provider = "open-meteo" persist
+  state unitChoice = "C" persist
+  state updateHours = 3 persist
+  state weatherEffects = true persist
+  state weatherAnimations = true persist
+  state owmKey = null secret
+  state googleKey = null secret
+  state tab = "today"
+  state nextUpdate = 0 persist
+  state lastUpdated = 0 persist
+
+  source now = clock every 1m
+  source here = android.location
+
+  // A readable place name for the phone's approximate coordinates.
+  source place = http(
+    here.lat == null ? null
+      : "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${fixed(here.lat, 4)}&longitude=${fixed(here.lon, 4)}&localityLanguage=${enc(lang())}"
+  ) every 24h timeout 10s json
+
+  // Open-Meteo: no key, true hourly data, and the units requested up front.
+  source om = http(
+    provider == "open-meteo" && here.lat != null
+      ? "https://api.open-meteo.com/v1/forecast?latitude=${fixed(here.lat, 4)}&longitude=${fixed(here.lon, 4)}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,uv_index&hourly=temperature_2m,weather_code,precipitation_probability,precipitation,wind_speed_10m,relative_humidity_2m,apparent_temperature,visibility,uv_index,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,wind_speed_10m_max,precipitation_probability_max&timezone=auto&forecast_days=2&temperature_unit=${unitChoice == "F" ? "fahrenheit" : "celsius"}&wind_speed_unit=${unitChoice == "F" ? "mph" : "kmh"}"
+      : null
+  ) every 24h timeout 15s json status
+
+  // wttr.in: one request, with its forecast in three-hour steps.
+  source wttr = http(
+    provider == "wttr" && here.lat != null
+      ? "https://wttr.in/${fixed(here.lat, 4)},${fixed(here.lon, 4)}?format=j1&lang=${enc(lang())}"
+      : null
+  ) every 24h timeout 15s json status
+
+  // OpenWeatherMap's key-friendly current and five-day/three-hour endpoints.
+  source owm = http(
+    provider == "openweathermap" && owmKey != null && here.lat != null
+      ? "https://api.openweathermap.org/data/2.5/weather?lat=${fixed(here.lat, 4)}&lon=${fixed(here.lon, 4)}&appid=${enc(owmKey)}&units=${unitChoice == "F" ? "imperial" : "metric"}&lang=${enc(lang())}"
+      : null
+  ) every 24h timeout 15s json status
+
+  source owmForecast = http(
+    provider == "openweathermap" && owmKey != null && here.lat != null
+      ? "https://api.openweathermap.org/data/2.5/forecast?lat=${fixed(here.lat, 4)}&lon=${fixed(here.lon, 4)}&appid=${enc(owmKey)}&units=${unitChoice == "F" ? "imperial" : "metric"}&lang=${enc(lang())}"
+      : null
+  ) every 24h timeout 15s json status
+
+  // Google Maps Platform Weather API: current conditions, 24 hourly rows and today.
+  source googleCurrent = http(
+    provider == "google" && googleKey != null && here.lat != null
+      ? "https://weather.googleapis.com/v1/currentConditions:lookup?key=${enc(googleKey)}&location.latitude=${fixed(here.lat, 4)}&location.longitude=${fixed(here.lon, 4)}&unitsSystem=${unitChoice == "F" ? "IMPERIAL" : "METRIC"}&languageCode=${enc(lang())}"
+      : null
+  ) every 24h timeout 15s json status
+
+  source googleHours = http(
+    provider == "google" && googleKey != null && here.lat != null
+      ? "https://weather.googleapis.com/v1/forecast/hours:lookup?key=${enc(googleKey)}&location.latitude=${fixed(here.lat, 4)}&location.longitude=${fixed(here.lon, 4)}&unitsSystem=${unitChoice == "F" ? "IMPERIAL" : "METRIC"}&languageCode=${enc(lang())}&hours=24&pageSize=24"
+      : null
+  ) every 24h timeout 15s json status
+
+  source googleDays = http(
+    provider == "google" && googleKey != null && here.lat != null
+      ? "https://weather.googleapis.com/v1/forecast/days:lookup?key=${enc(googleKey)}&location.latitude=${fixed(here.lat, 4)}&location.longitude=${fixed(here.lon, 4)}&unitsSystem=${unitChoice == "F" ? "IMPERIAL" : "METRIC"}&languageCode=${enc(lang())}&days=1&pageSize=1"
+      : null
+  ) every 24h timeout 15s json status
+
+  // RainViewer's frame list is only read while the radar tab is open.
+  source radar = http(
+    tab == "radar" && here.lat != null ? "https://api.rainviewer.com/public/weather-maps.json" : null
+  ) every 10m timeout 10s json status
+
+  let providerName = get({
+    "open-meteo": "Open-Meteo",
+    "openweathermap": "OpenWeatherMap",
+    "google": "Google Weather",
+    "wttr": "wttr.in"
+  }, provider, provider)
+
+  let placeName = place.locality ?? place.city ?? place.principalSubdivision ?? "current location"
+  let missingKey = provider == "openweathermap" ? owmKey == null : (provider == "google" ? googleKey == null : false)
+
+  let oc = om.out.current
+  let od = om.out.daily
+  let oh = om.out.hourly
+  let wc = wttr.out.current_condition[0]
+  let wd = wttr.out.weather[0]
+  let owc = owm.out
+  let owf = owmForecast.out
+  let gc = googleCurrent.out
+  let gh = googleHours.out.forecastHours ?? []
+  let gd = googleDays.out.forecastDays ?? []
+  let googleDay = gd[0]
+
+  // WMO weather codes as wttr codes, for one shared Nerd Font weather glyph.
+  let wmoCode = {
+    "0": "113", "1": "116", "2": "116", "3": "122", "45": "248", "48": "260", "51": "266", "53": "266", "55": "266",
+    "56": "281", "57": "284", "61": "296", "63": "302", "65": "308", "66": "311", "67": "314", "71": "326", "73": "332",
+    "75": "338", "77": "326", "80": "353", "81": "356", "82": "359", "85": "368", "86": "371", "95": "389", "96": "389", "99": "389"
+  }
+  let wmoText = {
+    "0": "clear", "1": "mainly clear", "2": "partly cloudy", "3": "overcast", "45": "fog", "48": "freezing fog",
+    "51": "light drizzle", "53": "drizzle", "55": "heavy drizzle", "56": "freezing drizzle", "57": "heavy freezing drizzle",
+    "61": "light rain", "63": "moderate rain", "65": "heavy rain", "66": "light freezing rain", "67": "heavy freezing rain",
+    "71": "light snow", "73": "moderate snow", "75": "heavy snow", "77": "snow grains", "80": "light rain shower",
+    "81": "rain shower", "82": "torrential rain shower", "85": "light snow showers", "86": "heavy snow showers",
+    "95": "thunderstorm", "96": "thunderstorm with hail", "99": "thunderstorm with hail"
+  }
+  let owmCode = {
+    "200": "386", "201": "389", "202": "389", "210": "389", "211": "386", "212": "389", "221": "386", "230": "389", "231": "389", "232": "389",
+    "300": "266", "301": "266", "302": "281", "311": "284", "312": "284", "313": "284", "314": "284", "321": "266",
+    "500": "296", "501": "302", "502": "308", "503": "308", "504": "359", "511": "311", "521": "293", "522": "308", "531": "308",
+    "600": "326", "601": "332", "602": "338", "611": "314", "612": "314", "613": "314", "615": "311", "616": "311", "620": "368", "621": "371", "622": "374",
+    "701": "248", "711": "248", "721": "248", "731": "260", "741": "248", "751": "248", "761": "248", "762": "233", "771": "233", "781": "389",
+    "800": "113", "801": "116", "802": "116", "803": "122", "804": "122"
+  }
+  let googleCode = {
+    "TYPE_UNSPECIFIED": "122", "CLEAR": "113", "MOSTLY_CLEAR": "116", "PARTLY_CLOUDY": "116", "MOSTLY_CLOUDY": "119", "CLOUDY": "122",
+    "WINDY": "122", "WIND_AND_RAIN": "296", "LIGHT_RAIN_SHOWERS": "353", "CHANCE_OF_SHOWERS": "293", "SCATTERED_SHOWERS": "293",
+    "RAIN_SHOWERS": "296", "HEAVY_RAIN_SHOWERS": "308", "LIGHT_TO_MODERATE_RAIN": "296", "MODERATE_TO_HEAVY_RAIN": "308",
+    "RAIN": "296", "LIGHT_RAIN": "296", "HEAVY_RAIN": "308", "RAIN_PERIODICALLY_HEAVY": "308",
+    "LIGHT_SNOW_SHOWERS": "368", "CHANCE_OF_SNOW_SHOWERS": "326", "SCATTERED_SNOW_SHOWERS": "326", "SNOW_SHOWERS": "368",
+    "HEAVY_SNOW_SHOWERS": "371", "LIGHT_TO_MODERATE_SNOW": "326", "MODERATE_TO_HEAVY_SNOW": "338", "SNOW": "332", "LIGHT_SNOW": "326",
+    "HEAVY_SNOW": "338", "SNOWSTORM": "392", "SNOW_PERIODICALLY_HEAVY": "338", "HEAVY_SNOW_STORM": "395", "BLOWING_SNOW": "338",
+    "RAIN_AND_SNOW": "314", "HAIL": "374", "HAIL_SHOWERS": "374", "THUNDERSTORM": "389", "THUNDERSHOWER": "386",
+    "LIGHT_THUNDERSTORM_RAIN": "386", "SCATTERED_THUNDERSTORMS": "386", "HEAVY_THUNDERSTORM": "389", "FOG": "248", "SLEET": "314"
+  }
+  let shortConditions = {
+    "113": "clr", "116": "pcl", "119": "cld", "122": "ovc", "233": "hail", "248": "fog", "260": "fog",
+    "266": "drz", "281": "ice", "284": "ice", "293": "rain", "296": "rain",
+    "302": "rain", "308": "hvy", "311": "slt", "314": "slt", "326": "snw", "332": "snow",
+    "338": "hvy", "350": "hail", "353": "shwr", "356": "rain", "359": "hvy", "368": "snw",
+    "371": "hvy", "374": "hail", "386": "strm", "389": "strm", "392": "snwm", "395": "snwm"
+  }
+
+  let omIndex = max(indexOf(oh.time, sub(oc.time ?? "", 0, 13) + ":00"), 0)
+  let owToday = (owf.list ?? []).filter(f => startsWith(f.dt_txt, fmtTime(now, "yyyy-MM-dd")))
+  let wSun = [wd.astronomy[0].sunrise, wd.astronomy[0].sunset]
+    .map(s => match(s ?? "", "(\\d+):(\\d+) (AM|PM)"))
+    .map(m => m == null ? "" : pad(int(num(m[0]) % 12 + (m[2] == "PM" ? 12 : 0)), 2, "0") + ":" + m[1])
+
+  let code = provider == "open-meteo" ? get(wmoCode, str(int(oc.weather_code)), "122")
+    : provider == "wttr" ? wc.weatherCode
+    : provider == "openweathermap" ? get(owmCode, str(int(owc.weather[0].id)), "122")
+    : get(googleCode, gc.weatherCondition.type, "122")
+  let condition = provider == "open-meteo" ? get(wmoText, str(int(oc.weather_code)), "overcast")
+    : provider == "wttr" ? trim(wc.weatherDesc[0].value)
+    : provider == "openweathermap" ? capitalize(owc.weather[0].description)
+    : gc.weatherCondition.description.text
+  let temp = provider == "open-meteo" ? round(oc.temperature_2m)
+    : provider == "wttr" ? round(num(get(wc, "temp_" + unitChoice)))
+    : provider == "openweathermap" ? round(owc.main.temp)
+    : round(gc.temperature.degrees)
+  let feels = provider == "open-meteo" ? round(oc.apparent_temperature)
+    : provider == "wttr" ? round(num(get(wc, "FeelsLike" + unitChoice)))
+    : provider == "openweathermap" ? round(owc.main.feels_like)
+    : round(gc.feelsLikeTemperature.degrees)
+  let high = provider == "open-meteo" ? round(od.temperature_2m_max[0])
+    : provider == "wttr" ? round(num(get(wd, "maxtemp" + unitChoice)))
+    : provider == "openweathermap" ? round(max(owToday.map(f => f.main.temp)) ?? owc.main.temp_max)
+    : round(googleDay.maxTemperature.degrees)
+  let low = provider == "open-meteo" ? round(od.temperature_2m_min[0])
+    : provider == "wttr" ? round(num(get(wd, "mintemp" + unitChoice)))
+    : provider == "openweathermap" ? round(min(owToday.map(f => f.main.temp)) ?? owc.main.temp_min)
+    : round(googleDay.minTemperature.degrees)
+  let humidity = provider == "open-meteo" ? oc.relative_humidity_2m
+    : provider == "wttr" ? num(wc.humidity)
+    : provider == "openweathermap" ? owc.main.humidity
+    : gc.relativeHumidity
+  let windDir = provider == "open-meteo"
+    ? get(["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"], int((num(oc.wind_direction_10m, 0) + 11.25) / 22.5) % 16)
+    : provider == "wttr" ? wc.winddir16Point
+    : provider == "openweathermap" ? get(["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"], int((num(owc.wind.deg, 0) + 11.25) / 22.5) % 16)
+    : gc.wind.direction.cardinal
+  let wind = provider == "open-meteo" ? "${round(oc.wind_speed_10m)} ${unitChoice == "F" ? "mph" : "km/h"}"
+    : provider == "wttr" ? "${unitChoice == "F" ? wc.windspeedMiles : wc.windspeedKmph} ${unitChoice == "F" ? "mph" : "km/h"}"
+    : provider == "openweathermap" ? "${round(owc.wind.speed)} ${unitChoice == "F" ? "mph" : "m/s"}"
+    : "${round(gc.wind.speed.value)} ${unitChoice == "F" ? "mph" : "km/h"}"
+  let pressure = provider == "open-meteo" ? round(oc.pressure_msl)
+    : provider == "wttr" ? round(num(wc.pressure))
+    : provider == "openweathermap" ? round(owc.main.pressure)
+    : round(gc.airPressure.meanSeaLevelMillibars)
+  let visibility = provider == "open-meteo" ? "${round(oc.visibility / (unitChoice == "F" ? 1609 : 1000))} ${unitChoice == "F" ? "mi" : "km"}"
+    : provider == "wttr" ? "${unitChoice == "F" ? wc.visibilityMiles : wc.visibility} ${unitChoice == "F" ? "mi" : "km"}"
+    : provider == "openweathermap" ? "${round(owc.visibility / (unitChoice == "F" ? 1609 : 1000))} ${unitChoice == "F" ? "mi" : "km"}"
+    : "${round(gc.visibility.distance)} ${unitChoice == "F" ? "mi" : "km"}"
+  let uv = provider == "open-meteo" ? round(oc.uv_index)
+    : provider == "wttr" ? round(num(wc.uvIndex))
+    : provider == "openweathermap" ? null
+    : round(gc.uvIndex)
+  let pop = provider == "open-meteo" ? num(oh.precipitation_probability[omIndex], 0)
+    : provider == "wttr" ? num(wc.chanceofrain ?? wd.hourly[0].chanceofrain, 0)
+    : provider == "openweathermap" ? round(num(owf.list[0].pop, 0) * 100)
+    : num(gc.precipitation.probability.percent, 0)
+  let sunrise = provider == "open-meteo" ? sub(od.sunrise[0] ?? "", 11, 16)
+    : provider == "wttr" ? wSun[0]
+    : provider == "openweathermap" ? fmtTime(owc.sys.sunrise, "HH:mm")
+    : fmtTime(parseTime(googleDay.sunEvents.sunriseTime), "HH:mm")
+  let sunset = provider == "open-meteo" ? sub(od.sunset[0] ?? "", 11, 16)
+    : provider == "wttr" ? wSun[1]
+    : provider == "openweathermap" ? fmtTime(owc.sys.sunset, "HH:mm")
+    : fmtTime(parseTime(googleDay.sunEvents.sunsetTime), "HH:mm")
+  let night = provider == "open-meteo" ? oc.is_day == 0
+    : provider == "wttr" ? contains(wc.weatherIconUrl[0].value, "night")
+    : provider == "openweathermap" ? endsWith(owc.weather[0].icon, "n")
+    : gc.isDaytime == false
+  let sky = contains(["113", "116"], code) ? (night ? blue : yellow) : accent
+
+  // Every provider in one hourly shape. OpenWeatherMap and wttr publish three-hour steps.
+  let omHours = drop(range(len(oh.time ?? [])).map(i => ({
+    at: parseTime(oh.time[i], null, om.out.timezone),
+    temp: round(oh.temperature_2m[i]),
+    code: get(wmoCode, str(int(oh.weather_code[i])), "122"),
+    condition: get(wmoText, str(int(oh.weather_code[i])), "overcast"),
+    pop: num(oh.precipitation_probability[i], 0),
+    night: oh.is_day[i] == 0
+  })), omIndex + 1).take(24)
+
+  let wttrHoursAll = flatten((wttr.out.weather ?? []).map(d => (d.hourly ?? []).map(h => ({
+    at: parseTime("${d.date}T${pad(int(num(h.time) / 100), 2, "0")}:${pad(int(num(h.time) % 100), 2, "0")}:00"),
+    temp: round(num(get(h, "temp" + unitChoice))),
+    code: h.weatherCode,
+    condition: trim(h.weatherDesc[0].value),
+    pop: num(h.chanceofrain),
+    night: contains(h.weatherIconUrl[0].value, "night")
+  }))))
+  let wttrHours = wttrHoursAll.filter(h => h.at != null && h.at >= (now ?? 0)).take(24)
+
+  let owmHours = (owf.list ?? []).map(f => ({
+    at: parseTime(f.dt_txt, null, owf.city.timezone),
+    temp: round(f.main.temp),
+    code: get(owmCode, str(int(f.weather[0].id)), "122"),
+    condition: capitalize(f.weather[0].description),
+    pop: round(num(f.pop, 0) * 100),
+    night: endsWith(f.weather[0].icon, "n")
+  })).take(24)
+
+  let googleHoursList = drop(gh.map(h => ({
+    at: parseTime(h.interval.startTime),
+    temp: round(h.temperature.degrees),
+    code: get(googleCode, h.weatherCondition.type, "122"),
+    condition: h.weatherCondition.description.text,
+    pop: num(h.precipitation.probability.percent, 0),
+    night: h.isDaytime == false
+  })), 1).take(24)
+
+  let hours = provider == "open-meteo" ? omHours
+    : provider == "wttr" ? wttrHours
+    : provider == "openweathermap" ? owmHours
+    : googleHoursList
+  let next4 = take(hours, 4)
+
+  let selected = provider == "open-meteo" ? om
+    : provider == "wttr" ? wttr
+    : provider == "openweathermap" ? owm
+    : googleCurrent
+  let ready = provider == "open-meteo" ? oc != null
+    : provider == "wttr" ? wc != null
+    : provider == "openweathermap" ? owc != null
+    : gc != null
+  let statusText = here == null ? "locating…"
+    : !here.granted ? "location needed"
+    : missingKey ? "API key needed"
+    : ready ? (selected.ok ? "updated ${fmtAgo(lastUpdated, now)}" : "offline")
+    : (selected == null ? "loading…" : "offline")
+
+  let tw = tileWidth ?? 220
+  let th = tileHeight ?? 280
+  let tempFont = clamp(min(th * 0.19, tw * 0.16), 30, 52)
+  let iconFont = clamp(min(th * 0.12, tw * 0.10), 23, 42)
+  let smallFont = clamp(min(tw / 24, th / 28), 9, 13)
+  let dateFont = clamp(min(th * 0.065, tw * 0.065), 15, 23)
+  let hourFont = clamp(min(tw / 32, th / 40), 9, 13)
+  let hourIconFont = clamp(hourFont * 1.5, 12, 18)
+  let tileGlass = alpha(surface, tileOpacity * 0.34)
+
+  // The big current-weather glyph is drawn as a lit dot matrix, so it matches the LCD digits
+  // instead of the smooth icon font. One letter per pixel, "." dark; matrixPalette names them.
+  let matrixArt = {
+    "clear": [
+      "......s......",
+      "..s.......s..",
+      ".............",
+      ".....sss.....",
+      "....sssss....",
+      ".s..sssss..s.",
+      "....sssss....",
+      ".....sss.....",
+      ".............",
+      "..s.......s..",
+      "......s......"
+    ],
+    "moon": [
+      ".............",
+      ".....mm......",
+      "...mmm.......",
+      "...mmm.......",
+      "..mmmm.......",
+      "..mmmm.......",
+      "..mmmmm......",
+      "..mmmmmm.....",
+      "...mmmmmmm...",
+      "....mmmmm....",
+      "............."
+    ],
+    "cloud": [
+      ".............",
+      ".............",
+      ".....ccc.....",
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      "............."
+    ],
+    "partly": [
+      ".........s...",
+      "........sss..",
+      ".......sssss.",
+      "........sss..",
+      ".....ccc.s...",
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc."
+    ],
+    "partly-night": [
+      "..........mm.",
+      ".........mm..",
+      "........mm...",
+      "........mmm..",
+      ".....ccc.mmm.",
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc."
+    ],
+    "drizzle": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      ".............",
+      "..d...d...d..",
+      ".............",
+      "....d...d...."
+    ],
+    "rain": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      "..d...d...d..",
+      "..d...d...d..",
+      "..d...d...d..",
+      "............."
+    ],
+    "heavy": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      ".d..d..d..d..",
+      ".d..d..d..d..",
+      ".d..d..d..d..",
+      ".d..d..d..d.."
+    ],
+    "snow": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      "...f.....f...",
+      "..fff...fff..",
+      "...f.....f...",
+      ".f.........f."
+    ],
+    "sleet": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      "..d...f...d..",
+      "..d..fff..d..",
+      "......f......",
+      ".d.........d."
+    ],
+    "hail": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      ".hh....hh....",
+      ".............",
+      "...hh....hh..",
+      "......h.....h"
+    ],
+    "thunder": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      "........bb...",
+      ".d.....bbb.d.",
+      "..d..bbbbbd..",
+      ".......bb....",
+      "......bb....."
+    ],
+    "fog": [
+      "....ccccc....",
+      "..ccccccccc..",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".ccccccccccc.",
+      ".............",
+      ".l.l.l.l.l.l.",
+      ".............",
+      "..l.l.l.l.l..",
+      "...l.l.l.l..."
+    ]
+  }
+  let matrixPalette = {
+    c: alpha(foreground, 0.86),
+    s: yellow,
+    m: mix(foreground, cyan, 0.30),
+    d: blue,
+    f: cyan,
+    h: mix(cyan, foreground, 0.45),
+    b: yellow,
+    l: alpha(foreground, 0.58)
+  }
+  // wttr codes, as `code` holds them, mapped to a matrix drawing; night changes clear and cloudy.
+  let matrixKindByCode = {
+    "113": "clear", "116": "partly", "119": "partly", "122": "cloud", "143": "fog",
+    "176": "drizzle", "185": "sleet", "200": "thunder", "227": "snow", "230": "snow", "233": "hail",
+    "248": "fog", "260": "fog", "263": "drizzle", "266": "drizzle", "269": "drizzle", "272": "rain",
+    "275": "drizzle", "278": "sleet", "281": "sleet", "284": "sleet", "293": "drizzle", "296": "rain",
+    "299": "rain", "302": "rain", "305": "rain", "308": "heavy", "311": "sleet", "314": "sleet",
+    "317": "sleet", "320": "sleet", "323": "snow", "326": "snow", "329": "snow", "332": "snow",
+    "335": "snow", "338": "snow", "350": "hail", "353": "rain", "356": "rain", "359": "heavy",
+    "362": "sleet", "365": "sleet", "368": "snow", "371": "snow", "374": "hail", "377": "hail",
+    "386": "thunder", "389": "thunder", "392": "thunder", "395": "thunder"
+  }
+  // Clear and cloudy read differently at night; every other code looks the same either way.
+  let matrixNight = { "113": "moon", "116": "partly-night", "119": "partly-night" }
+  let glyphSize = clamp(iconFont * 1.55, 30, 52)
+  // The LCD font's letters are 0.6 of its size wide. The condition shrinks until its longest word fits beside
+  // the temperature, and a tile too narrow for "sunrise 08:21" shows the times with their icons alone.
+  let conditionRoom = tw - 57 - glyphSize - len("${temp}°") * tempFont * 0.6
+  let longestWord = max(1, max(split(condition ?? "", " ").map(w => len(w))))
+  let conditionFont = clamp(conditionRoom / (longestWord * 0.62), 7, smallFont + 3)
+  let sunWords = (tw - 42) / 2 >= smallFont * 8.8 + 6
+
+  // A faint backdrop matching the weather: sun columns from the corner on a clear day,
+  // stars at night, drifting clouds, falling rain, snow or hail, and haze in fog.
+  component WeatherBackdrop() {
+    let kind = get(matrixKindByCode, code, "cloud")
+    let drops = kind == "drizzle" ? 9 : kind == "heavy" ? 22 : kind == "thunder" ? 18 : 14
+    // With animations off this stays at zero, so every effect holds a still frame.
+    let t = weatherAnimations ? time : 0
+    Canvas {
+      fill: true
+      if kind == "clear" || kind == "partly" {
+        if night {
+          circle(width - 30, 28, 18, fill: alpha(foreground, 0.10))
+          circle(width - 30, 28, 9, fill: alpha(foreground, 0.16))
+          for i in range(8) {
+            circle((i * 71 + 23) % width, (i * 43 + 15) % (height * 0.55), i % 2 == 0 ? 1.1 : 0.7,
+              fill: alpha(foreground, 0.30))
+          }
+        } else {
+          circle(width - 12, 12, 22, fill: alpha(yellow, 0.10))
+          circle(width - 12, 12, 46, fill: alpha(yellow, 0.05))
+          circle(width - 12, 12, 78, fill: alpha(yellow, 0.025))
+          // The columns sway by a few dp and breathe by a few percent, slowly enough
+          // to read as changing light rather than moving graphics.
+          let sway = sin(t * 0.18) * 7
+          let breathe = sin(t * 0.24) * 0.012
+          for i in range(4) {
+            let lean = sway * (1 + i * 0.16)
+            path([[width, 0], [width - 190 - i * 40 + lean, 22 + i * 46], [width - 160 - i * 40 + lean * 0.7, 70 + i * 46]],
+              closed: true, fill: alpha(yellow, 0.065 + breathe * (i + 1)))
+          }
+        }
+      }
+      if kind == "cloud" || kind == "partly" {
+        for i in range(3) {
+          let s = 1 + i * 0.3
+          let cx = (i * 83 + 45 + t * (2 + i)) % (width + 140) - 70
+          let cy = 26 + i * 30
+          circle(cx, cy, 18 * s, fill: alpha(foreground, 0.06))
+          circle(cx - 16 * s, cy + 5, 11 * s, fill: alpha(foreground, 0.05))
+          circle(cx + 17 * s, cy + 6, 13 * s, fill: alpha(foreground, 0.045))
+          circle(cx + 3, cy - 7, 12 * s, fill: alpha(foreground, 0.065))
+        }
+      }
+      if kind == "fog" {
+        for i in range(3) {
+          rect(0, height * 0.3 + i * 26, width, 7, radius: 4, fill: alpha(foreground, 0.08))
+        }
+      }
+      if contains(["drizzle", "rain", "heavy", "thunder", "sleet"], kind) {
+        let speed = kind == "drizzle" ? 55 : kind == "heavy" ? 150 : 95
+        for i in range(drops) {
+          let x = (i * 47 + 13) % width
+          let y = (t * speed + i * 37) % (height + 30) - 15
+          line(x, y, x - 3, y + 11, stroke: alpha(blue, kind == "heavy" ? 0.34 : 0.25), width: 1.3)
+        }
+      }
+      if kind == "snow" || kind == "sleet" {
+        for i in range(kind == "snow" ? 14 : 6) {
+          let x = (i * 41 + 9) % width + sin(t * 0.6 + i) * 5
+          let y = (t * 14 + i * 43) % (height + 20) - 10
+          circle(x, y, 1.3, fill: alpha(foreground, 0.45))
+        }
+      }
+      if kind == "hail" {
+        for i in range(10) {
+          let y = (t * 130 + i * 41) % (height + 20) - 10
+          circle((i * 53 + 7) % width, y, 1.8, fill: alpha(cyan, 0.40))
+        }
+      }
+      if kind == "thunder" {
+        if t % 7 < 0.12 {
+          rect(0, 0, width, height, fill: alpha(foreground, 0.07))
+        }
+      }
+    }
+  }
+
+  let radarFrame = radar.ok ? last(radar.out.radar.past) : null
+  // Web-Mercator tile coordinates at zoom 7. A short atanh series stands in for ln(),
+  // so the map and radar tiles line up without needing a helper process.
+  let mapZoom = 7
+  let mapScale = pow(2, mapZoom)
+  let mapLat = rad(clamp(here.lat ?? 0, -85, 85))
+  let mercArg = tan(mapLat) + 1 / cos(mapLat)
+  let mercZ = (mercArg - 1) / (mercArg + 1)
+  let mercLog = 2 * sum(range(24).map(k => pow(mercZ, 2 * k + 1) / (2 * k + 1)))
+  let mercX = ((here.lon ?? 0) + 180) / 360 * mapScale
+  let mercY = (1 - mercLog / pi) / 2 * mapScale
+  let tileX = floor(mercX)
+  let tileY = floor(mercY)
+  let fracX = mercX - tileX
+  let fracY = mercY - tileY
+
+  on om first { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on om { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on wttr first { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on wttr { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on owm first { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on owm { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on googleCurrent first { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+  on googleCurrent { if value.ok { lastUpdated = now ?? 0; nextUpdate = (now ?? 0) + updateHours * 3600 } }
+
+  // The HTTP sources have a long safety interval; this trigger is the configurable 1–12 hour refresh.
+  every 1m {
+    if now != null && ready && (nextUpdate == 0 || now >= nextUpdate) {
+      nextUpdate = now + updateHours * 3600
+      refresh()
+    }
+  }
+
+  onTap: { tab = "today"; screen() }
+
+  component RefreshIcon(size) {
+    Text {
+      text: "↻"
+      font: sans
+      fontSize: size
+      color: muted
+      padding: [7, 3]
+      onTap: { nextUpdate = (now ?? 0) + updateHours * 3600; refresh() }
+    }
+  }
+
+  component Tab(id, label) {
+    Text {
+      text: label
+      font: lcd
+      fontSize: 10
+      fontWeight: tab == id ? 800 : 500
+      align: center
+      maxLines: 1
+      weight: 1
+      padding: [4, 7]
+      radius: 5 * corners
+      color: tab == id ? accent : muted
+      background: tab == id ? alpha(accent, 0.16) : alpha(foreground, 0.04)
+      onTap: tab = id
+    }
+  }
+
+  component ProviderChip(id, label) {
+    Text {
+      text: label
+      font: lcd
+      fontSize: 10
+      align: center
+      maxLines: 1
+      padding: [9, 7]
+      radius: 5 * corners
+      color: provider == id ? accent : muted
+      border: 1
+      borderColor: provider == id ? alpha(accent, 0.65) : alpha(foreground, 0.12)
+      background: provider == id ? alpha(accent, 0.14) : alpha(foreground, 0.03)
+      onTap: { provider = id; nextUpdate = 0; refresh() }
+    }
+  }
+
+  component ToggleRow(id, label, detail) {
+    let active = id == "effects" ? weatherEffects : weatherAnimations
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      padding: [10, 8]
+      radius: 7 * corners
+      background: alpha(foreground, 0.035)
+      onTap: {
+        if id == "effects" { weatherEffects = !weatherEffects }
+        else { weatherAnimations = !weatherAnimations }
+      }
+      Column {
+        gap: 2
+        weight: 1
+        Text { text: label; font: lcd; fontSize: 13; fontWeight: 700; color: foreground; maxLines: 1 }
+        Text { text: detail; style: label; color: muted; maxLines: 2 }
+      }
+      Text {
+        text: active ? "ON" : "OFF"
+        font: lcd
+        fontSize: 12
+        fontWeight: 800
+        align: center
+        width: 44
+        padding: [6, 4]
+        radius: 5 * corners
+        color: active ? accent : muted
+        background: active ? alpha(accent, 0.14) : alpha(foreground, 0.05)
+      }
+    }
+  }
+
+  component Stat(label, value, tint = accent) {
+    Column {
+      gap: 2
+      padding: 10
+      radius: 8 * corners
+      border: 1
+      borderColor: alpha(foreground, 0.10)
+      background: alpha(foreground, 0.045)
+      Text { text: label; style: label; color: alpha(foreground, 0.72); maxLines: 1 }
+      Text { text: value; style: body; color: tint; maxLines: 2 }
+    }
+  }
+
+  component MiniStat(label, value, tint = foreground) {
+    Column {
+      weight: 1
+      align: center
+      gap: 1
+      padding: [2, 1]
+      Text { text: label; font: lcd; fontSize: clamp(smallFont - 3, 7, 9); fontWeight: 600; color: alpha(foreground, 0.70); align: center; maxLines: 1 }
+      Text { text: value; font: lcd; fontSize: clamp(smallFont - 1, 9, 12); fontWeight: 700; color: tint; align: center; maxLines: 1 }
+    }
+  }
+
+  component WeatherGlyph(code, night, size) {
+    let kind = get(night ? matrixNight : matrixKindByCode, code) ?? get(matrixKindByCode, code, "cloud")
+    let art = get(matrixArt, kind) ?? matrixArt.cloud
+    let px = size / 11
+    Canvas {
+      width: px * 13
+      height: px * 11
+      for y in range(11) {
+        let row = art[y]
+        for x in range(13) {
+          let cell = sub(row, x, x + 1)
+          if cell != "." {
+            rect(x * px + px * 0.17, y * px + px * 0.17, px * 0.66, px * 0.66,
+              radius: px * 0.18, color: get(matrixPalette, cell, foreground))
+          }
+        }
+      }
+    }
+  }
+
+  // Below this width there's no room to read a condition inside an hour cell.
+  let hourCellNarrow = tw < 220
+
+  component HourCell(h, font, narrow) {
+    Column {
+      gap: 1
+      weight: 1
+      align: center
+      padding: [1, 1]
+      Text { text: fmtTime(h.at, "HH"); font: lcd; fontSize: font; fontWeight: 600; color: alpha(foreground, 0.86); align: center; maxLines: 1 }
+      Row {
+        fill: width
+        gap: 2
+        align: center
+        justify: center
+        Text { text: weatherIcon(h.code, h.night); font: icon; fontSize: hourIconFont; color: sky; maxLines: 1 }
+        Text { text: "${h.temp}°"; font: lcd; fontSize: font + 1; fontWeight: 700; color: foreground; maxLines: 1 }
+      }
+      if !narrow {
+        Text { text: get(shortConditions, h.code, h.condition); font: lcd; fontSize: max(font - 1, 7); fontWeight: 600; color: alpha(foreground, 0.86); align: center; maxLines: 1 }
+      }
+    }
+  }
+
+  component HourPanel() {
+    Column {
+      fill: width
+      gap: 0
+      padding: [2, 0]
+      Row {
+        fill: width
+        gap: 0
+        align: top
+        for i in range(4) {
+          if next4[i] != null {
+            HourCell { h: next4[i]; font: hourFont; narrow: hourCellNarrow; weight: 1 }
+          } else {
+            Column {
+              weight: 1
+              align: center
+              gap: 1
+              padding: [1, 1]
+              Text { text: "--"; font: lcd; fontSize: hourFont; color: alpha(muted, 0.7); align: center }
+              Row {
+                gap: 2
+                align: center
+                Text { text: "·"; font: icon; fontSize: hourIconFont; color: alpha(muted, 0.6); align: center }
+                Text { text: "--°"; font: lcd; fontSize: hourFont + 1; color: alpha(muted, 0.7); align: center }
+              }
+              if !hourCellNarrow {
+                Text { text: "…"; font: lcd; fontSize: max(hourFont - 1, 7); color: alpha(muted, 0.6); align: center }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component SunTimes() {
+    Row {
+      fill: width
+      gap: 6
+      Row {
+        weight: 1
+        gap: 4
+        align: center
+        Text { text: ""; font: icon; fontSize: smallFont + 1; color: yellow; maxLines: 1 }
+        Text { text: sunWords ? "sunrise ${sunrise}" : sunrise; font: lcd; fontSize: smallFont; fontWeight: 600; color: alpha(foreground, 0.9); maxLines: 1 }
+      }
+      Row {
+        weight: 1
+        gap: 4
+        align: center
+        Text { text: ""; font: icon; fontSize: smallFont + 1; color: orange; maxLines: 1 }
+        Text { text: sunWords ? "sunset ${sunset}" : sunset; font: lcd; fontSize: smallFont; fontWeight: 600; color: alpha(foreground, 0.9); maxLines: 1 }
+      }
+    }
+  }
+
+  component HourRow(h) {
+    Row {
+      fill: width
+      align: center
+      gap: 8
+      padding: [8, 6]
+      radius: 7 * corners
+      background: alpha(foreground, 0.04)
+      Text { text: fmtTime(h.at, "HH:mm"); font: lcd; fontSize: 13; color: muted; width: 46; maxLines: 1 }
+      WeatherGlyph { code: h.code; night: h.night; size: 24 }
+      Column {
+        gap: 0
+        weight: 1
+        Text { text: h.condition; style: small; color: foreground; maxLines: 1 }
+        Text { text: "${h.pop}% rain"; style: label; color: h.pop >= 30 ? blue : muted; maxLines: 1 }
+      }
+      Text { text: "${h.temp}°"; font: lcd; fontSize: 18; fontWeight: 700; color: foreground; width: 46; align: end; maxLines: 1 }
+    }
+  }
+
+  Box {
+    fill: true
+    clip: true
+    Canvas {
+      fill: true
+      for x in range(int(width / 9)) {
+        for y in range(int(height / 9)) {
+          circle(x * 9 + 4, y * 9 + 4, 0.75, fill: alpha(foreground, 0.10))
+        }
+      }
+    }
+    if weatherEffects {
+      WeatherBackdrop {}
+    }
+    Column {
+      fill: true
+      gap: 0
+      padding: [5, 8]
+      Row {
+        fill: width
+        align: center
+        gap: 8
+        Text { text: fmtTime(now, "d"); font: lcd; fontSize: dateFont + 10; fontWeight: 800; letterSpacing: -1; color: foreground; maxLines: 1 }
+        Column {
+          gap: 1
+          weight: 1
+          Text { text: lower(fmtTime(now, "EEEE")); font: lcd; fontSize: dateFont; fontWeight: 700; color: accent; maxLines: 1 }
+          Text { text: lower(fmtTime(now, "MMMM yyyy")); font: lcd; fontSize: max(smallFont, dateFont - 6); fontWeight: 600; color: alpha(foreground, 0.90); maxLines: 1 }
+        }
+      }
+      Text { text: placeName; font: lcd; fontSize: smallFont; color: alpha(foreground, 0.76); maxLines: 1; padding: [0, 0, 0, 5] }
+      Spacer { height: 4 }
+      if ready {
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Text { text: "${temp}°"; font: lcd; fontSize: tempFont; fontWeight: 800; letterSpacing: -1; color: foreground; maxLines: 1 }
+          Text { text: condition; font: lcd; fontSize: conditionFont; fontWeight: 600; color: accent; weight: 1; align: end; maxLines: 2 }
+          WeatherGlyph { code: code; night: night; size: glyphSize }
+        }
+        Row {
+          fill: width
+          gap: 3
+          padding: [2, 3]
+          MiniStat { label: "FEELS"; value: "${feels}°"; tint: yellow }
+          MiniStat { label: "HUM"; value: "${humidity}%"; tint: cyan }
+          MiniStat { label: "WIND"; value: replace(wind, " ", ""); tint: blue }
+          MiniStat { label: "RAIN"; value: "${pop}%"; tint: blue }
+        }
+      } else {
+        Column {
+          fill: width
+          gap: 1
+          justify: center
+          weight: 1
+          Text { text: statusText; font: lcd; fontSize: smallFont + 3; color: accent; maxLines: 2 }
+          Text { text: "tap for settings"; style: small; color: muted; maxLines: 1 }
+        }
+      }
+      Spacer { height: 6 }
+      HourPanel {}
+      Spacer { weight: 1 }
+      SunTimes {}
+    }
+  }
+
+  screen {
+    title: "ghostweather"
+    Box {
+      fill: true
+      background: alpha(background, 0.96)
+      Column {
+        fill: true
+        scroll: true
+        onPull: { nextUpdate = (now ?? 0) + updateHours * 3600; refresh() }
+        padding: 16
+        gap: 12
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Column {
+            gap: 0
+            weight: 1
+            Text { text: "GHOSTWEATHER"; font: lcd; fontSize: 23; fontWeight: 800; letterSpacing: 1; color: foreground; maxLines: 1 }
+            Text { text: "${placeName} · ${statusText}"; style: small; color: muted; maxLines: 1 }
+          }
+          RefreshIcon { size: 21 }
+        }
+        Row {
+          fill: width
+          gap: 5
+          Tab { id: "today"; label: "TODAY" }
+          Tab { id: "radar"; label: "RADAR" }
+          Tab { id: "hours"; label: "24 HOURS" }
+          Tab { id: "settings"; label: "SETTINGS" }
+        }
+
+        if tab == "today" {
+          Column {
+            fill: width
+            gap: 12
+            if here == null || !here.granted {
+              Column {
+                fill: width
+                gap: 8
+                padding: 14
+                radius: 10 * corners
+                border: 1
+                borderColor: alpha(accent, 0.35)
+                background: alpha(accent, 0.08)
+                Text { text: "use this phone's location"; font: lcd; fontSize: 16; color: accent; maxLines: 1 }
+                Text { text: "The widget reads only Android's approximate location. It is used for the forecast, place name and radar."; style: small; color: muted; maxLines: 4 }
+                Button { text: "allow location"; onTap: location("request") }
+              }
+            }
+            if missingKey {
+              Column {
+                fill: width
+                gap: 6
+                padding: 14
+                radius: 10 * corners
+                background: alpha(foreground, 0.05)
+                Text { text: "${providerName} needs an API key"; style: title; color: accent; maxLines: 2 }
+                Text { text: "Open Settings to enter it, or choose Open-Meteo or wttr.in for a key-free forecast."; style: small; color: muted; maxLines: 3 }
+                Button { text: "open settings"; onTap: tab = "settings" }
+              }
+            }
+            if ready {
+              Column {
+                fill: width
+                gap: 12
+                padding: 16
+                radius: 12 * corners
+                border: 1
+                borderColor: alpha(foreground, 0.12)
+                background: alpha(surface, 0.62)
+                Row {
+                  fill: width
+                  align: center
+                  gap: 14
+                  WeatherGlyph { code: code; night: night; size: 58 }
+                  Column {
+                    gap: 0
+                    weight: 1
+                    Text { text: "${temp}°${unitChoice}"; font: lcd; fontSize: 52; fontWeight: 800; color: foreground; maxLines: 1 }
+                    Text { text: condition; font: lcd; fontSize: 15; color: accent; maxLines: 2 }
+                    Text { text: "feels like ${feels}° · H ${high}° / L ${low}°"; style: small; color: muted; maxLines: 1 }
+                  }
+                }
+                Text { text: "${fmtTime(now, "EEEE, MMMM d")} · ${placeName}"; style: small; color: muted; maxLines: 2 }
+              }
+              Grid {
+                columns: 2
+                gap: 8
+                fill: width
+                Stat { label: "HUMIDITY"; value: "${humidity}%"; tint: blue }
+                Stat { label: "WIND"; value: "${wind} ${windDir}"; tint: cyan }
+                Stat { label: "RAIN CHANCE"; value: "${pop}%"; tint: blue }
+                Stat { label: "PRESSURE"; value: "${pressure} hPa" }
+                Stat { label: "VISIBILITY"; value: visibility }
+                Stat { label: "UV INDEX"; value: uv == null ? "unavailable" : "${uv}"; tint: uv == null ? muted : (uv >= 6 ? red : (uv >= 3 ? yellow : green)) }
+              }
+              Row {
+                fill: width
+                gap: 8
+                Stat { label: "SUNRISE"; value: sunrise; tint: yellow; weight: 1 }
+                Stat { label: "SUNSET"; value: sunset; tint: orange; weight: 1 }
+              }
+              Text { text: "${providerName} · every ${updateHours}h · ${statusText}"; style: label; color: muted; maxLines: 2 }
+            } else if !missingKey && here != null && here.granted {
+              Text { text: statusText; style: body; color: muted }
+            }
+          }
+        } else if tab == "radar" {
+          Column {
+            fill: width
+            gap: 10
+            if here == null || !here.granted {
+              Text { text: "Allow location in Settings to center the radar."; style: body; color: muted }
+              Button { text: "open settings"; onTap: tab = "settings" }
+            } else {
+              Text { text: "PRECIPITATION RADAR"; font: lcd; fontSize: 16; fontWeight: 700; color: accent; maxLines: 1 }
+              Text { text: radarFrame == null ? "loading radar…" : "latest frame ${fmtTime(radarFrame.time, "HH:mm")} · zoom 7"; style: small; color: muted; maxLines: 1 }
+              Box {
+                fill: width
+                height: 270
+                clip: true
+                radius: 12 * corners
+                border: 1
+                borderColor: alpha(foreground, 0.16)
+                background: alpha(surface, 0.8)
+                Canvas {
+                  fill: true
+                  layer(0.80) {
+                    for dx in range(-1, 2) {
+                      for dy in range(-1, 2) {
+                        image("https://tile.openstreetmap.org/${int(mapZoom)}/${int(tileX + dx)}/${int(tileY + dy)}.png", (dx + 1 - fracX) * 256, (dy + 1 - fracY) * 256, 256, 256)
+                      }
+                    }
+                  }
+                  if radarFrame != null {
+                    layer(0.94) {
+                      for dx in range(-1, 2) {
+                        for dy in range(-1, 2) {
+                          image("https://tilecache.rainviewer.com${radarFrame.path}/256/${int(mapZoom)}/${int(tileX + dx)}/${int(tileY + dy)}/2/1_1.png", (dx + 1 - fracX) * 256, (dy + 1 - fracY) * 256, 256, 256)
+                        }
+                      }
+                    }
+                  }
+                  rect(0, 0, width, height, fill: alpha(background, 0.16))
+                  circle(width / 2, height / 2, 15, stroke: alpha(background, 0.85), width: 5)
+                  circle(width / 2, height / 2, 15, stroke: accent, width: 2)
+                  circle(width / 2, height / 2, 4, fill: accent)
+                  line(width / 2 - 24, height / 2, width / 2 - 10, height / 2, stroke: accent, width: 2)
+                  line(width / 2 + 10, height / 2, width / 2 + 24, height / 2, stroke: accent, width: 2)
+                  line(width / 2, height / 2 - 24, width / 2, height / 2 - 10, stroke: accent, width: 2)
+                  line(width / 2, height / 2 + 10, width / 2, height / 2 + 24, stroke: accent, width: 2)
+                  rect(8, height - 25, 190, 17, radius: 4, fill: alpha(background, 0.72))
+                  text("MAP © OPENSTREETMAP · RADAR © RAINVIEWER", 14, height - 16, size: 8, color: foreground)
+                }
+              }
+              Text { text: "Radar coverage varies by region. The marker is the phone's approximate location."; style: small; color: muted; maxLines: 3 }
+              Row {
+                gap: 8
+                Button { text: "refresh radar"; onTap: refresh() }
+                Button { text: "open live radar ↗"; color: accent; onTap: url("https://www.rainviewer.com/weather/maps/zoom=7&lat=${fixed(here.lat, 4)}&lon=${fixed(here.lon, 4)}") }
+              }
+            }
+          }
+        } else if tab == "hours" {
+          Column {
+            fill: width
+            gap: 9
+            Row {
+              fill: width
+              align: center
+              Column {
+                gap: 0
+                weight: 1
+                Text { text: "NEXT 24 HOURS"; font: lcd; fontSize: 17; fontWeight: 700; color: accent; maxLines: 1 }
+                Text { text: provider == "openweathermap" || provider == "wttr" ? "${providerName} publishes three-hour steps." : "Hourly conditions from ${providerName}."; style: small; color: muted; maxLines: 2 }
+              }
+            }
+            if len(hours) > 0 {
+              for h in hours key h.at { HourRow { h: h } }
+            } else {
+              Text { text: ready ? "No hourly forecast is available yet." : statusText; style: body; color: muted; maxLines: 3 }
+            }
+          }
+        } else {
+          Column {
+            fill: width
+            gap: 12
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 10 * corners
+              border: 1
+              borderColor: alpha(foreground, 0.10)
+              background: alpha(surface, 0.58)
+              Text { text: "WEATHER SOURCE"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+              Flow {
+                gap: 6
+                ProviderChip { id: "open-meteo"; label: "Open-Meteo" }
+                ProviderChip { id: "openweathermap"; label: "OpenWeatherMap" }
+                ProviderChip { id: "google"; label: "Google Weather" }
+                ProviderChip { id: "wttr"; label: "wttr.in" }
+              }
+              Text { text: "Open-Meteo and wttr.in need no key. OpenWeatherMap and Google Weather use their own saved keys below."; style: small; color: muted; maxLines: 4 }
+            }
+
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 10 * corners
+              border: 1
+              borderColor: alpha(foreground, 0.10)
+              background: alpha(surface, 0.58)
+              Text { text: "EFFECTS"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+              ToggleRow { id: "effects"; label: "weather effects"; detail: "Sun shafts, clouds, rain, snow and other weather backdrops." }
+              ToggleRow { id: "animations"; label: "animations"; detail: "Let the effects drift, fall and change. Off holds a still frame." }
+            }
+
+            Row {
+              fill: width
+              gap: 8
+              Column {
+                gap: 6
+                weight: 1
+                padding: 14
+                radius: 10 * corners
+                background: alpha(surface, 0.58)
+                Text { text: "UNITS"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+                Row {
+                  gap: 6
+                  Text { text: "°C"; font: lcd; fontSize: 15; align: center; weight: 1; padding: [8, 6]; radius: 5 * corners; color: unitChoice == "C" ? accent : muted; background: unitChoice == "C" ? alpha(accent, 0.15) : alpha(foreground, 0.04); onTap: { unitChoice = "C"; nextUpdate = 0; refresh() } }
+                  Text { text: "°F"; font: lcd; fontSize: 15; align: center; weight: 1; padding: [8, 6]; radius: 5 * corners; color: unitChoice == "F" ? accent : muted; background: unitChoice == "F" ? alpha(accent, 0.15) : alpha(foreground, 0.04); onTap: { unitChoice = "F"; nextUpdate = 0; refresh() } }
+                }
+              }
+              Column {
+                gap: 6
+                weight: 1.4
+                padding: 14
+                radius: 10 * corners
+                background: alpha(surface, 0.58)
+                Text { text: "REFRESH EVERY"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+                Text { text: "${updateHours} hours"; font: lcd; fontSize: 18; color: foreground; maxLines: 1 }
+                Slider { value: updateHours; min: 1; max: 12; step: 1; color: accent; track: alpha(foreground, 0.12); onChange: { updateHours = int(value); nextUpdate = (now ?? 0) + updateHours * 3600; refresh() } }
+              }
+            }
+
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 10 * corners
+              background: alpha(surface, 0.58)
+              Text { text: "LOCATION"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+              Text { text: here == null ? "reading location…" : (here.granted ? "${placeName} · ${fixed(here.lat, 3)}, ${fixed(here.lon, 3)} · ±${round(here.accuracy)} m" : "approximate location is not allowed yet"); style: small; color: muted; maxLines: 3 }
+              Row {
+                gap: 8
+                Button { text: here != null && here.granted ? "try again" : "use my location"; onTap: { if here != null && here.granted { refresh() } else { location("request") } } }
+                Button { text: "android settings"; color: muted; onTap: settings("location") }
+              }
+            }
+
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 10 * corners
+              background: alpha(surface, 0.58)
+              Text { text: "OPENWEATHERMAP API KEY"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+              Text { text: owmKey == null ? "No key saved." : "Key saved securely on this phone."; style: small; color: owmKey == null ? muted : green; maxLines: 1 }
+              Input { placeholder: "paste OpenWeatherMap key"; password: true; clear: true; font: mono; onSubmit: { owmKey = trim(value); nextUpdate = 0; refresh() } }
+              Row {
+                gap: 8
+                Button { text: "get a key ↗"; color: muted; onTap: url("https://home.openweathermap.org/api_keys") }
+                if owmKey != null { Button { text: "clear key"; color: red; onTap: { owmKey = null; nextUpdate = 0; refresh() } } }
+              }
+            }
+
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 10 * corners
+              background: alpha(surface, 0.58)
+              Text { text: "GOOGLE WEATHER API KEY"; font: lcd; fontSize: 14; fontWeight: 700; color: accent; maxLines: 1 }
+              Text { text: googleKey == null ? "No key saved." : "Key saved securely on this phone."; style: small; color: googleKey == null ? muted : green; maxLines: 1 }
+              Text { text: "Use a Google Maps Platform key with the Weather API enabled."; style: small; color: muted; maxLines: 3 }
+              Input { placeholder: "paste Google Weather key"; password: true; clear: true; font: mono; onSubmit: { googleKey = trim(value); nextUpdate = 0; refresh() } }
+              Row {
+                gap: 8
+                Button { text: "get a key ↗"; color: muted; onTap: url("https://developers.google.com/maps/documentation/weather/get-api-key") }
+                if googleKey != null { Button { text: "clear key"; color: red; onTap: { googleKey = null; nextUpdate = 0; refresh() } } }
+              }
+            }
+
+            Text { text: "Weather data: ${providerName}. Place names: BigDataCloud. Radar: RainViewer. Map: OpenStreetMap contributors. Dot-matrix font: Doto (SIL OFL)."; style: label; color: alpha(muted, 0.8); maxLines: 5 }
+          }
+        }
+      }
+    }
+  }
+}

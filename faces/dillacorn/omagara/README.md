@@ -1,4 +1,15 @@
-# Omagara v2.1.0
+# Omagara v2.2.0
+
+## v2.2.0 changes: Search destinations
+
+Type in Search, then tap the inline globe (or selected destination icon) to send the current query. Hold the globe to open Search engine settings without losing the query; hold another destination icon to manage destinations. The browser entry in **⋮** also has a Search engine button. Enter opens the first visible app/contact match; if none match, it opens the selected destination by default. Calculator expressions stay local and automatic fallback waits for results to load. Tap **⋮** to choose Android's share sheet, add up to eight installed apps, select a one-use destination or set a persistent default. Disable automatic Enter fallback or external search entirely in that menu; restore either in **Omagara Settings → Search**, alongside calculator and contact search settings. App destinations copy the text and open the app; paste manually. Choose Google (default), DuckDuckGo, Brave Search, Bing, Startpage or a custom HTTPS search URL in **Settings → Search → Search engine**. For a custom engine, paste a known HTTPS search engine's home or supported search URL (including `https://noai.duckduckgo.com/`) to resolve it automatically. The resolved URL is shown before saving. Other engines require an explicit HTTPS URL with exactly one `%s` placeholder, e.g. `https://search.example.com/?q=%s`; search text is URL-encoded. No network discovery or guessing of unknown paths or parameters. The chosen engine opens through Android's default browser or resolver, independently of the browser's own search engine setting. OWL 29 cannot target arbitrary text fields or force a particular browser. Nothing is sent while typing. Saved destinations, engine and toggles are included in settings backups. No new permissions or packages.
+
+## v2.1.1 changes
+
+- **Default shading:** MIXED, with only notification cards (48%) and the Alphabet background (35%) shaded, using Theme color. Clock/date/event, alphabet worm, media player, notification headings, app labels, and Search/buttons remain transparent. Existing explicit choices are preserved.
+
+- Alphabet app-row touch and highlight bounds stop before the right alphabet rail, retaining the existing left alignment.
+- **Shades → Alphabet background:** Wallpaper dimming while browsing A–Z, on by default (can be disabled), with 35% starting opacity and a live 0–100% slider. The shade uses the configured shade color and participates in the master shade cycle.
 
 ## v2.1.0 changes
 
@@ -74,7 +85,7 @@ No new permissions or packages required.
 ## v1.9.1 changes
 
 - **Inline shade visibility:** Home editing now offers individual eye/slashed-eye controls beside the clock, alphabet Worm, media player, notification headings and cards, pinned app labels (when present), and Search/buttons. Shades toggle immediately; Home ✓ saves changes, while × restores their previous values. Tap an individual shade eye to open its local live opacity slider beside the surface; hold the eye to toggle visibility directly. Compact header scaling defaults to on and can be toggled in Home editing. A non-interactive example notification appears in Home editing when no real card is visible. The Shades settings category also offers individual opacity, visibility, and reset controls.
-- **All Shades shortcut:** The Home editing button and Shades settings share the OFF → MIXED → ALL ON cycle across all seven shade categories, including temporarily hidden surfaces. MIXED restores the most recent individual visibility choices; if none have been saved, all except app labels are enabled. Individual opacity values are untouched. The mixed selection persists across restarts, is included in settings backups, and is restored by Home edit Cancel.
+- **All Shades shortcut:** The Home editing button and Shades settings share the OFF → MIXED → ALL ON cycle across all shade categories, including temporarily hidden surfaces. MIXED restores the most recent individual visibility choices; if none have been saved, the default mixed style (notification cards and Alphabet background) is restored. Individual opacity values are untouched. The mixed selection persists across restarts, is included in settings backups, and is restored by Home edit Cancel.
 - **Cleaner Home editor:** Relocate the Worm position handle and its shade eye beneath pinned apps, above pin-row alignment controls. Remove it from the clock area. Place the notification-card eye beside Alerts gap instead of over notification content.
 - **Clock and date:** Expand the clock shade to the full Home content width, keep the clock inside the shade at its smallest size, allow the compact date/battery row to align right, and increase spacing before the battery percentage.
 - **Media artwork:** Tapping the album art opens the current media app, like tapping the song details.

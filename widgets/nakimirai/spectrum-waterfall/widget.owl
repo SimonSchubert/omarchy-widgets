@@ -1,0 +1,199 @@
+widget "spectrum waterfall" {
+  size: 6x3
+  minSize: 3x2
+  padding: 0
+  meta {
+    description: "A continuous waterfall spectrum from VisBridge's 24 log-spaced bands: time on the x axis, 45 Hz to 14 kHz up the y axis. Tap it for the window and gain. Needs the VisBridge Android app."
+    version: "1.1.1"
+    license: "MIT"
+    category: "media"
+    owl: 22
+  }
+
+  // VisBridge streams a JSON array of 24 log-spaced bands (45 Hz - 14 kHz) about 20 times a second.
+  // `status` gives {out, open, err}; every message is handled in `on vis each`.
+  source vis = ws("ws://127.0.0.1:18765") json status
+  source m = android.media
+  source now = clock every 1s
+
+  state span = "5s" persist
+  state gain = 1.0 persist
+  state menu = false
+
+  // History: a ring of the last 300 frames, each kept as its column's 24 colors, so a frame only
+  // works out its own column and a changed gain shows from the next one on.
+  state head = 0
+  state lastAt = -100
+  state cols = range(300).map(_ => null)
+
+  // VisBridge pushes about 20 frames a second, so a window is that many columns of history.
+  let maxw = 300
+  let secs = span == "2s" ? 2 : (span == "10s" ? 10 : 5)
+  let ncols = secs * 20
+  let live = vis.open == true && (now ?? -100) - lastAt < 2.5
+  let hasMedia = m != null && m.available == true
+  let paused = hasMedia && m.playing == false
+
+  // No `time` in the waterfall: it redraws when a new frame arrives (~20 a second), so the scroll keeps
+  // pace with the audio.
+
+  let ramp = [
+    "#000000", "#00140f", "#00261b", "#003a27", "#005234", "#006c43",
+    "#008951", "#00a860", "#00c670", "#00e283", "#19f3a4", "#42f8c8",
+    "#68f6e4", "#8cffc0", "#b8ffa0", "#eaffdd"
+  ]
+  // The high bands are quieter in real audio, so lift them a little more than the low ones.
+  let tilt = range(24).map(k => k < 8 ? lerp(0.85, 1.0, k / 8) : (k < 16 ? lerp(1.0, 1.2, (k - 8) / 8) : lerp(1.2, 1.6, (k - 16) / 8)))
+
+  on vis each {
+    if value != null && len(value) >= 24 {
+      cols = set(cols, head, range(24).map(b => ramp[clamp(floor(pow(clamp(clamp(num(value[b], 0), 0, 1) * gain * tilt[b], 0, 1), 2.5) * 15), 0, 15)]))
+      head = (head + 1) % maxw
+      lastAt = now != null ? now : lastAt
+    }
+  }
+
+  let palette = { ink: "#ddfff1", dim: "#4f7d72", neon: "#7dffd0", cyan: "#6ff3ea", lime: "#c9ff8a", deep: "#03110c" }
+
+  // The tile is only the spectrum; its settings open on a tap.
+  onTap: menu = true
+
+  Box {
+    fill: true
+    background: "#000000"
+    clip: true
+
+    // One continuous spectrum: 45 Hz at the bottom, 14 kHz at the top, time running right to left.
+    // Each column is a single rect with all 24 bands as a vertical gradient, so it stays cheap to draw.
+    Canvas {
+      fill: true
+      let colW = width / ncols
+
+      for i in range(ncols) {
+        let idx = (head - ncols + i + maxw) % maxw
+        if cols[idx] != null { rect(i * colW, 0, colW + 0.6, height, fill: linear(0, height, 0, 0, cols[idx])) }
+      }
+
+      // The leading edge, where the newest column comes in.
+      line(width - 0.5, 0, width - 0.5, height, stroke: alpha(palette.ink, 0.18), width: 1)
+    }
+
+    // CRT glass: scanlines and a vignette, in black only, so the spectrum keeps its color. When no
+    // audio is live, `dim` fades the last picture instead of putting words over it.
+    Shader {
+      fill: true
+      fallback: transparent
+      uniforms: { dim: live ? 0.0 : 0.62 }
+      code: """
+        uniform float dim;
+        half4 main(float2 p) {
+          float2 uv = p / size;
+          float scan = 0.5 + 0.5 * sin(p.y * 2.0943951);
+          float vig = smoothstep(0.48, 0.98, length((uv - 0.5) * float2(0.9, 1.15)));
+          float a = 0.012 + scan * 0.035 + vig * 0.20;
+          return half4(0.0, 0.0, 0.0, min(max(a, dim), 0.72));
+        }
+      """
+    }
+
+    // Nothing to draw without VisBridge: say so, and open it on a tap.
+    if vis != null && vis.open != true && !menu {
+      Column {
+        fill: true
+        align: center
+        justify: center
+        gap: 4
+        padding: 12
+        onTap: androidApp("dev.visbridge")
+        Text { text: "no spectrum yet"; fontSize: 13; color: palette.ink; align: center }
+        Text { text: "tap to open the VisBridge app and start it"; fontSize: 11; color: alpha(palette.ink, 0.7); align: center }
+      }
+    }
+
+    // Settings: a window and a gain, and the transport. They cover the tile only while it's open,
+    // so the tile itself is nothing but the spectrum.
+    if menu {
+      Box {
+        fill: true
+        background: alpha("#000000", 0.72)
+        align: center
+        onTap: menu = false
+        Column {
+          width: min(tileWidth ?? 240, 260) - 24
+          padding: [8, 8]
+          gap: 6
+          background: "#050d0a"
+          border: 1
+          borderColor: alpha(palette.neon, 0.18)
+          radius: 6
+          onTap: menu = true
+          Row {
+            align: center
+            gap: 6
+            Text { text: "WINDOW"; font: mono; fontSize: 7.5; bold: true; letterSpacing: 1.2; color: palette.dim; weight: 1 }
+            for w in ["2s", "5s", "10s"] {
+              Text {
+                text: w
+                font: mono
+                fontSize: 9
+                bold: span == w
+                color: span == w ? palette.deep : palette.dim
+                background: span == w ? palette.neon : alpha(palette.neon, 0.07)
+                padding: [7, 4]
+                radius: 3
+                onTap: span = w
+              }
+            }
+          }
+          Row {
+            align: center
+            gap: 6
+            Text { text: "GAIN"; font: mono; fontSize: 7.5; bold: true; letterSpacing: 1.2; color: palette.dim; weight: 1 }
+            for g in [0.7, 1.0, 1.4] {
+              Text {
+                text: fixed(g, 1)
+                font: mono
+                fontSize: 9
+                bold: gain == g
+                color: gain == g ? palette.deep : palette.dim
+                background: gain == g ? palette.lime : alpha(palette.lime, 0.07)
+                padding: [7, 4]
+                radius: 3
+                onTap: gain = g
+              }
+            }
+          }
+          Row {
+            align: center
+            gap: 6
+            if hasMedia {
+              Text {
+                text: paused ? "play" : "pause"
+                font: mono
+                fontSize: 9
+                bold: true
+                color: palette.deep
+                background: alpha(palette.neon, 0.85)
+                padding: [8, 4]
+                radius: 3
+                onTap: { media("toggle"); menu = false }
+              }
+            }
+            Spacer { weight: 1 }
+            Text {
+              text: "VisBridge"
+              font: mono
+              fontSize: 9
+              bold: true
+              color: alpha(palette.ink, 0.8)
+              background: alpha(palette.neon, 0.08)
+              padding: [8, 4]
+              radius: 3
+              onTap: { androidApp("dev.visbridge"); menu = false }
+            }
+          }
+        }
+      }
+    }
+  }
+}

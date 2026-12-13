@@ -1,0 +1,679 @@
+widget "hourly weather" {
+  page: 14
+  order: 2
+  size: 6x7
+  minSize: 4x3
+  requires { pacman: ["python"] }
+  meta { description: "Today's weather hour by hour, blended from nine forecast models, with a dot map of the country. Tap an hour to see the map then, or play the day."; version: "2.1.1"; license: "MIT"; category: "world"; owl: 24 }
+
+  // Every text a person reads; the phone's language picks the set, English where it has none.
+  strings {
+    en {
+      title: "hourly weather"; here: "my location"; now: "now"; tomorrow: "tomorrow"
+      weather: "weather"; wind: "wind"; clear: "clear"; clouds: "clouds"; rain: "rain"; snow: "snow"
+      calm: "calm"; windy: "windy"; strong: "gusts over 50 km/h"
+      drawing: "drawing the map…"; loading: "loading the forecast…"; offline: "forecast unavailable, retrying soon"
+      allow: "type a place, or allow location"; waiting: "waiting for location · or type a place"
+      notFound: place => "no place called “${place}”"
+      screenTitle: "weather today"; placeholder: "a place, e.g. Ljubljana"; useHere: "my location"
+      blendName: "blend"; blendNote: n => "weighted blend of ${n} models · chance of rain = share of models with rain"
+      onlyModel: name => "${name} only"; date: "EEEE d MMMM"
+      summary: (hi, lo, rain, snow, gust) => "↑${hi}° ↓${lo}° · rain ${rain} mm${snow == null ? "" : " · snow " + snow + " cm"} · gusts up to ${gust} km/h"
+      hour: "hour"; precip: "rain"; kmh: "km/h"; credit: "forecast: open-meteo.com ↗"; mapCredit: "map: © EuroGeographics (GISCO), towns: GeoNames, CC BY 4.0"
+      sky: code => get({
+        "0": "clear", "1": "mostly clear", "2": "partly cloudy", "3": "overcast", "45": "fog",
+        "61": "light rain", "63": "rain", "65": "heavy rain", "66": "freezing rain", "67": "heavy freezing rain",
+        "71": "light snow", "73": "snow", "75": "heavy snow", "80": "light showers", "81": "showers", "82": "heavy showers",
+        "85": "snow showers", "86": "heavy snow showers", "95": "thunderstorm"
+      }, str(code), "cloudy")
+    }
+    sl {
+      title: "vreme po urah"; here: "moja lokacija"; now: "zdaj"; tomorrow: "jutri"
+      weather: "vreme"; wind: "veter"; clear: "jasno"; clouds: "oblaki"; rain: "dež"; snow: "sneg"
+      calm: "mirno"; windy: "vetrovno"; strong: "sunki nad 50 km/h"
+      drawing: "rišem karto…"; loading: "nalagam napoved…"; offline: "napoved trenutno ni dosegljiva, poskusim znova"
+      allow: "vpiši kraj ali dovoli lokacijo"; waiting: "čakam na lokacijo · lahko vpišeš kraj"
+      notFound: place => "ne najdem kraja »${place}«"
+      screenTitle: "vreme danes"; placeholder: "vpiši kraj, npr. Celje"; useHere: "moja lokacija"
+      blendName: "kombinacija"; blendNote: n => "utežena kombinacija ${n} modelov · verjetnost padavin = delež modelov z dežjem"
+      onlyModel: name => "samo model ${name}"; date: "EEEE, d. MMMM"
+      summary: (hi, lo, rain, snow, gust) => "↑${hi}° ↓${lo}° · padavine ${rain} mm${snow == null ? "" : " · sneg " + snow + " cm"} · sunki do ${gust} km/h"
+      hour: "ura"; precip: "padavine"; kmh: "km/h"; credit: "napoved: open-meteo.com ↗"; mapCredit: "karta: © EuroGeographics (GISCO), kraji: GeoNames, CC BY 4.0"
+      sky: code => get({
+        "0": "jasno", "1": "pretežno jasno", "2": "delno oblačno", "3": "oblačno", "45": "megla",
+        "61": "rahel dež", "63": "dež", "65": "močan dež", "66": "leden dež", "67": "močan leden dež",
+        "71": "rahlo sneženje", "73": "sneženje", "75": "močno sneženje", "80": "rahle plohe", "81": "plohe", "82": "močne plohe",
+        "85": "snežne plohe", "86": "močne snežne plohe", "95": "nevihta"
+      }, str(code), "oblačno")
+    }
+  }
+
+  source now = clock every 1m
+
+  // ── Where: a place typed in, or else the phone's location ──
+  source here = android.location
+  state city = "" persist
+  // Android loses the location for a moment now and then; the last one known holds meanwhile.
+  state lastHere = null persist
+  on here.time first { if here.lat != null { lastHere = {lat: here.lat, lon: here.lon} } }
+  let pos = here.lat != null ? here : lastHere
+
+  source found = http(city != "" ? "https://geocoding-api.open-meteo.com/v1/search?name=${enc(city)}&count=1&language=${enc(lang())}&format=json" : null) every 24h timeout 10s json
+  let hit = found.results[0]
+  let byCity = city != ""
+  let notFound = byCity && found != null && hit == null
+  let spot = byCity
+    ? (hit == null ? null : {lat: hit.latitude, lon: hit.longitude, name: replace(replace(hit.name, "Mestna občina ", ""), "Občina ", ""), land: hit.country, elev: hit.elevation})
+    : pos.lat == null ? null : {lat: pos.lat, lon: pos.lon, name: str.here, land: null, elev: null}
+
+  // ── The forecast ──
+  // The blend of all models, or one of the four main ones (which the map has too).
+  state model = "mix" persist
+  let modelChips = [
+    {id: "mix", name: str.blendName}, {id: "ecmwf_ifs025", name: "ECMWF"}, {id: "icon_seamless", name: "ICON"},
+    {id: "ukmo_global_deterministic_10km", name: "UKMO"}, {id: "gfs_seamless", name: "GFS"}
+  ]
+
+  // Python (the script below) does the work: the country's outline and towns from public data (GISCO,
+  // GeoNames, downloaded once to ~/.cache/vreme-po-urah), nine models for the place and four for the map's
+  // 57 points from Open-Meteo, blended into one forecast for every hour up front. A tap only looks it up.
+  let wxScript = """
+    # Hourly weather: one blended forecast for a place, and a dot map of its country.
+    #
+    # Usage: wx.py <lat> <lon> <model>   (model: "mix" for the blend, or one Open-Meteo model id)
+    # Prints one JSON object. Every hour is computed up front, so the widget only looks values up.
+    #
+    import json, math, os, sys, time, urllib.parse, urllib.request
+
+    CACHE = os.path.expanduser("~/.cache/vreme-po-urah")
+    API = "https://api.open-meteo.com/v1/forecast"
+    VARS = "temperature_2m,precipitation,snowfall,cloud_cover,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m"
+    # Weights follow each model's general skill and resolution. A model with no value for an hour (a regional
+    # model outside its domain) drops out, and the others are re-weighted.
+    MODELS = [("ecmwf_ifs025", 3), ("icon_seamless", 3), ("knmi_harmonie_arome_europe", 2.5),
+              ("ukmo_global_deterministic_10km", 2), ("meteofrance_arpege_europe", 1.5), ("ecmwf_aifs025_single", 1.5),
+              ("gfs_seamless", 1), ("jma_seamless", 1), ("gem_global", 1)]
+    # The map asks for 57 points, so only the four main models (Open-Meteo counts every point and model).
+    MAP_MODELS = {"ecmwf_ifs025", "icon_seamless", "ukmo_global_deterministic_10km", "gfs_seamless"}
+    GRID_X, GRID_Y = 8, 6          # weather points across the country's box
+    MAX_CITIES = 9
+
+
+    def cached_json(name, url, ttl):
+        # Open-Meteo's answer, kept for ttl seconds; on any failure (offline, rate limit) the last one kept.
+        path = os.path.join(CACHE, name)
+        if os.path.exists(path) and time.time() - os.path.getmtime(path) < ttl:
+            return json.load(open(path))
+        try:
+            data = urllib.request.urlopen(url, timeout=40).read()
+            json.loads(data)
+            with open(path + ".part", "wb") as f:
+                f.write(data)
+            os.replace(path + ".part", path)
+            return json.loads(data)
+        except Exception:
+            return json.load(open(path)) if os.path.exists(path) else None
+
+
+    def download(name, url):
+        # A static data file, downloaded once.
+        path = os.path.join(CACHE, name)
+        if not os.path.exists(path):
+            urllib.request.urlretrieve(url, path + ".part")
+            os.replace(path + ".part", path)
+        return path
+
+
+    def prune():
+        # Forecasts and maps of places not looked at for three days.
+        for name in os.listdir(CACHE):
+            path = os.path.join(CACHE, name)
+            if name.startswith(("point-", "grid-", "geo-")) and time.time() - os.path.getmtime(path) > 3 * 86400:
+                os.remove(path)
+
+
+    # ── The country: its outline as dots, and its largest towns ──
+
+    def polygons(geometry):
+        return geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+
+
+    def inside(rings, x, y):
+        # Even-odd rule over all rings, so lakes and enclaves stay out.
+        hit = False
+        for ring in rings:
+            for (a, b), (c, d) in zip(ring, ring[1:] + ring[:1]):
+                if (b > y) != (d > y) and x < (c - a) * (y - b) / (d - b) + a:
+                    hit = not hit
+        return hit
+
+
+    def bbox(ring):
+        xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+        return min(xs), max(xs), min(ys), max(ys)
+
+
+    def country(lat, lon):
+        path = os.path.join(CACHE, "geo-%.1f-%.1f.json" % (lat, lon))
+        if os.path.exists(path):
+            return json.load(open(path))
+        borders = json.load(open(download("countries.geojson", "https://gisco-services.ec.europa.eu/distribution/v2/countries/geojson/CNTR_RG_10M_2020_4326.geojson")))
+        hit = next((f for f in borders["features"] for poly in polygons(f["geometry"])
+                    if (lambda b: b[0] <= lon <= b[1] and b[2] <= lat <= b[3])(bbox(poly[0])) and inside(poly, lon, lat)), None)
+        if hit is None:  # at sea
+            json.dump({}, open(path, "w"))
+            return {}
+        # The part of the country around the place and what lies close to it (islands off the coast),
+        # not territories overseas.
+        parts = polygons(hit["geometry"])
+        home = next(p for p in parts if inside(p, lon, lat))
+        hw, he, hs, hn = bbox(home[0])
+        mx, my = (he - hw) * 0.35 + 0.2, (hn - hs) * 0.35 + 0.2
+        keep = [p for p in parts if (lambda b: b[1] > hw - mx and b[0] < he + mx and b[3] > hs - my and b[2] < hn + my)(bbox(p[0]))]
+        boxes = [bbox(p[0]) for p in keep]
+        W, E = min(b[0] for b in boxes), max(b[1] for b in boxes)
+        S, N = min(b[2] for b in boxes), max(b[3] for b in boxes)
+        k = math.cos(math.radians((N + S) / 2))
+        pad = max(E - W, (N - S) / k) * 0.015
+        W, E, S, N = W - pad, E + pad, S - pad * k, N + pad * k
+        aspect = (E - W) * k / (N - S)
+        cols, rows = (40, max(4, round(40 / aspect))) if aspect >= 40 / 27 else (max(4, round(27 * aspect)), 27)
+        rings = [r for p in keep for r in p]
+        # A dot where most of nine samples in its cell are land.
+        dots = [[c, r] for r in range(rows) for c in range(cols)
+                if sum(inside(rings, W + (c + .5 + dx) / cols * (E - W), N - (r + .5 + dy) / rows * (N - S))
+                       for dx in (-.3, 0, .3) for dy in (-.3, 0, .3)) >= 4]
+        cc = hit["properties"]["CNTR_ID"]
+        iso = {"EL": "GR", "UK": "GB"}.get(cc, cc)   # Eurostat's codes to ISO's
+        towns = os.path.join(CACHE, "cities5000.txt")
+        if not os.path.exists(towns):
+            import io, zipfile
+            archive = urllib.request.urlopen("https://download.geonames.org/export/dump/cities5000.zip", timeout=60).read()
+            with open(towns + ".part", "wb") as f:
+                f.write(zipfile.ZipFile(io.BytesIO(archive)).read("cities5000.txt"))
+            os.replace(towns + ".part", towns)
+        # The capital first, then by population, leaving out towns whose label would overlap one already in.
+        candidates = sorted((f[7] != "PPLC", -int(f[14] or 0), float(f[4]), float(f[5]))
+                            for f in (row.split("\t") for row in open(towns, encoding="utf-8")) if f[8] == iso)
+        cities = []
+        for _, _, tlat, tlon in candidates:
+            x, y = (tlon - W) / (E - W), (N - tlat) / (N - S)
+            if 0 <= x <= 1 and 0 <= y <= 1 and not any(abs(x - q["x"]) * cols < 7 and abs(y - q["y"]) * rows < 3.2 for q in cities):
+                cities.append({"lat": round(tlat, 2), "lon": round(tlon, 2), "x": round(x, 3), "y": round(y, 3)})
+                if len(cities) == MAX_CITIES:
+                    break
+        geo = {"cc": cc, "name": hit["properties"].get("NAME_ENGL"), "W": W, "E": E, "S": S, "N": N,
+               "cols": cols, "rows": rows, "dots": dots, "cities": cities}
+        json.dump(geo, open(path, "w"))
+        return geo
+
+
+    # ── Blending the models ──
+
+    def value(hourly, var, model, i):
+        series = hourly.get(var + "_" + model)
+        return series[i] if series and i < len(series) else None
+
+
+    def blend(hourly, i, models):
+        # The weighted blend of the models that have hour i: means for amounts, shares of weight for chances.
+        ms = []
+        for m, w in models:
+            t, rain = value(hourly, "temperature_2m", m, i), value(hourly, "precipitation", m, i)
+            if t is None or rain is None:
+                continue
+            ms.append({"w": w, "t": t, "rain": rain, "snow": value(hourly, "snowfall", m, i) or 0,
+                       "cloud": value(hourly, "cloud_cover", m, i), "code": value(hourly, "weather_code", m, i) or 0,
+                       "wind": value(hourly, "wind_speed_10m", m, i) or 0, "gust": value(hourly, "wind_gusts_10m", m, i) or 0,
+                       "dir": value(hourly, "wind_direction_10m", m, i) or 0})
+        if not ms:
+            return None
+        total = sum(v["w"] for v in ms)
+        mean = lambda key: sum(v["w"] * v[key] for v in ms) / total
+        share = lambda test: sum(v["w"] for v in ms if test(v)) / total
+        wet_weight = sum(v["w"] for v in ms if v["rain"] >= 0.1)
+        x = {"temp": mean("t"), "p": wet_weight / total, "rain": mean("rain"), "snow": mean("snow"),
+             "cloud": sum(v["w"] * (50 if v["cloud"] is None else v["cloud"]) for v in ms) / total,
+             "wind": mean("wind"), "gust": mean("gust"), "n": len(ms),
+             # Directions as vectors: 350° and 10° average to 0°, not 180°.
+             "dir": math.degrees(math.atan2(sum(v["w"] * math.sin(math.radians(v["dir"])) for v in ms),
+                                            sum(v["w"] * math.cos(math.radians(v["dir"])) for v in ms))) % 360}
+        storm = share(lambda v: v["code"] >= 95)
+        fog = share(lambda v: v["code"] in (45, 48))
+        freeze = share(lambda v: v["code"] in (56, 57, 66, 67))
+        shower = sum(v["w"] for v in ms if 80 <= v["code"] <= 86) / wet_weight if wet_weight else 0
+        # The weather follows from the blended values, not from averaging codes. Rain or snow only when models
+        # with at least half the weight have it; a storm when a third of it does.
+        r, s = x["rain"], x["snow"]
+        if storm >= 0.3 and x["p"] >= 0.3:
+            code = 95
+        elif x["p"] >= 0.5:
+            if s > 0 and s * 0.7 >= r * 0.5:            # 1 cm of snow is about 0.7 mm of water
+                code = (86 if s >= 1 else 85) if shower >= 0.5 else 71 if s < 0.5 else 73 if s < 2 else 75
+            elif freeze >= 0.3:
+                code = 67 if r >= 1 else 66
+            elif shower >= 0.5:
+                code = 80 if r < 1 else 81 if r < 4 else 82
+            else:
+                code = 61 if r < 0.5 else 63 if r < 2.5 else 65
+        elif fog >= 0.5:
+            code = 45
+        else:
+            c = x["cloud"]
+            code = 0 if c < 20 else 1 if c < 45 else 2 if c < 75 else 3
+        x["code"] = code
+        if x["p"] < 0.5:
+            x["rain"] = x["snow"] = 0
+        return x
+
+
+    def coords(points):
+        return ("latitude=" + urllib.parse.quote(",".join("%.2f" % p[0] for p in points)) +
+                "&longitude=" + urllib.parse.quote(",".join("%.2f" % p[1] for p in points)))
+
+
+    def map_frames(geo, grid, models, wanted):
+        # For every hour: one letter per dot for each layer, and the towns' weather.
+        frames = {}
+        cols, rows = geo["cols"], geo["rows"]
+        blank = {"cloud": 50, "rain": 0, "snow": 0, "gust": 0}
+        for i, t in enumerate(grid[0]["hourly"]["time"]):
+            if t not in wanted:
+                continue
+            b = [blend(p["hourly"], i, models) for p in grid]
+            g = [v or blank for v in b[:GRID_X * GRID_Y]]
+            weather, wind = [], []
+            for c, r in geo["dots"]:
+                # Bilinear between the four grid points around the dot.
+                gx, gy = (c + .5) / cols * (GRID_X - 1), (r + .5) / rows * (GRID_Y - 1)
+                ix, iy = min(int(gx), GRID_X - 2), min(int(gy), GRID_Y - 2)
+                fx, fy = gx - ix, gy - iy
+                q = [g[iy * GRID_X + ix], g[iy * GRID_X + ix + 1], g[(iy + 1) * GRID_X + ix], g[(iy + 1) * GRID_X + ix + 1]]
+                at = lambda key: (q[0][key] * (1 - fx) + q[1][key] * fx) * (1 - fy) + (q[2][key] * (1 - fx) + q[3][key] * fx) * fy
+                rain, snow = at("rain"), at("snow")
+                # a–e clear to overcast, r/s/t light/moderate/heavy rain, n snow.
+                weather.append("n" if snow >= 0.05 else ("r" if rain < 1 else "s" if rain < 4 else "t") if rain >= 0.1
+                               else "abcde"[min(int(at("cloud") / 20), 4)])
+                # 0–4 by gusts: under 20, 30, 40, 50 and over 50 km/h.
+                wind.append(str(min(int(max(at("gust") - 10, 0) / 10), 4)))
+            towns = [[round(v["temp"]), v["code"], round(v["wind"]), round(v["gust"]), round(v["dir"])] if v else None
+                     for v in b[GRID_X * GRID_Y:]]
+            frames[str(t)] = {"w": "".join(weather), "v": "".join(wind), "c": towns}
+        return frames
+
+
+    def main():
+        lat, lon, choice = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+        # The place's own height, when the geocoder knows it. Without it Open-Meteo takes the terrain's at the
+        # point, and the middle of an island or a district can be a mountain: Tenerife's is 1866 m, 10° colder
+        # than its towns.
+        elev = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] not in ("", "null") else None
+        height = "" if elev is None else "&elevation=%.0f" % float(elev)
+        os.makedirs(CACHE, exist_ok=True)
+        prune()
+        chosen = lambda models: [(m, w) for m, w in models if choice in ("mix", m)] or models
+        point = cached_json("point-%.2f-%.2f%s.json" % (lat, lon, "" if elev is None else "-%.0fm" % float(elev)),
+                            API + "?" + coords([(lat, lon)]) + "&hourly=" + VARS + ",is_day&models=" + ",".join(m for m, _ in MODELS)
+                            + height + "&timezone=auto&timeformat=unixtime&forecast_days=2", 1800)
+        if point is None:
+            print(json.dumps({"error": "offline", "lat": lat, "lon": lon, "model": choice}))
+            return
+        ph = point["hourly"]
+        day = next((k for k in ph if k.startswith("is_day")), None)
+        hours = []
+        for i, t in enumerate(ph["time"]):
+            x = blend(ph, i, chosen(MODELS))
+            if x:
+                hours.append({"t": t, "temp": round(x["temp"]), "code": x["code"], "prob": round(x["p"] * 100),
+                              "rain": round(x["rain"], 1), "snow": round(x["snow"], 1), "wind": round(x["wind"]),
+                              "gust": round(x["gust"]), "dir": round(x["dir"]), "n": x["n"],
+                              "night": bool(day) and ph[day][i] == 0})
+        result = {"lat": lat, "lon": lon, "model": choice, "zone": point.get("timezone"), "hours": hours}
+        try:
+            geo = country(lat, lon)
+        except Exception:
+            geo = {}   # borders or towns not downloadable now: the hours still show, the map comes next time
+        if geo:
+            points = [(geo["N"] - (geo["N"] - geo["S"]) * j / (GRID_Y - 1), geo["W"] + (geo["E"] - geo["W"]) * i / (GRID_X - 1))
+                      for j in range(GRID_Y) for i in range(GRID_X)] + [(c["lat"], c["lon"]) for c in geo["cities"]]
+            grid = cached_json("grid-%s-%.1f-%.1f.json" % (geo["cc"], geo["W"], geo["N"]),
+                               API + "?" + coords(points) + "&hourly=" + VARS + "&models=" + ",".join(sorted(MAP_MODELS))
+                               + "&timezone=auto&timeformat=unixtime&forecast_days=2", 3600)
+            if grid and len(grid) == len(points):
+                models = chosen([(m, w) for m, w in MODELS if m in MAP_MODELS])
+                result["map"] = {k: geo[k] for k in ("cc", "W", "E", "S", "N", "cols", "rows", "dots")}
+                result["map"]["cities"] = [{"x": c["x"], "y": c["y"]} for c in geo["cities"]]
+                result["map"]["frames"] = map_frames(geo, grid, models, {h["t"] for h in hours})
+        print(json.dumps(result, separators=(",", ":")))
+
+
+    main()
+  """
+  source fc = cmd(spot == null ? "echo {}" : "python3 -I -c ${sh(wxScript)} ${fixed(spot.lat, 2)} ${fixed(spot.lon, 2)} ${sh(model)} ${spot.elev == null ? "" : fixed(spot.elev, 0)}") every 10m timeout 150s json
+  // After a change of place or model the source still holds the previous answer until the new one comes.
+  let fits = spot != null && fc.lat != null && abs(fc.lat - num(fixed(spot.lat, 2))) < 0.01 && abs(fc.lon - num(fixed(spot.lon, 2))) < 0.01 && fc.model == model
+  let zone = fits ? fc.zone : null
+  let geo = fits ? fc.map : null
+  let inMap = geo != null && geo.cols != null
+
+  let today = fmtTime(now, "yyyyMMdd", zone)
+  let hours = !fits ? [] : (fc.hours ?? []).map(h => merge(h, {hour: fmtTime(h.t, "HH", zone), day: fmtTime(h.t, "yyyyMMdd", zone)}))
+  let ready = len(hours) > 0
+  let todays = hours.filter(h => h.day == today)
+  // From this hour to midnight; late in the evening the row goes on into tomorrow, so it's never short.
+  let ahead = hours.filter(h => h.t + 3600 > now)
+  let shown = ahead.take(max(8, count(ahead, h => h.day == today)))
+
+  // ── The hour shown: a tapped one, or now; ▶ plays through them ──
+  state picked = null
+  state playing = false
+  state layer = "weather"
+  // Anything but "wind" is the weather layer, so an old or unknown value still shows a map.
+  let windLayer = layer == "wind"
+  let at = any(shown, h => h.t == picked) ? picked : shown[0].t
+  let sel = find(shown, h => h.t == at)
+  let isNow = at == shown[0].t
+  let frame = inMap ? get(geo.frames, str(at)) : null
+  let mapReady = frame != null
+  let spots = !mapReady ? [] : frame.c.map((q, i) => q == null ? null : {x: geo.cities[i].x, y: geo.cities[i].y, temp: q[0], code: q[1], wind: q[2], gust: q[3], dir: q[4]}).filter(q => q != null)
+
+  // Hours in pages, as many to a page as fit the tile's width (a row that scrolls would take the taps).
+  state hourPage = 0
+  let perPage = clamp(floor(((tileWidth ?? 380) - 56) / 40), 4, 8)
+  let pages = max(1, ceil(len(shown) / perPage))
+  let page = min(hourPage, pages - 1)
+  let pageHours = shown.drop(page * perPage).take(perPage)
+
+  every 1s {
+    if playing {
+      let next = indexOf(shown.map(h => h.t), at) + 1
+      if next >= len(shown) { playing = false; picked = null; hourPage = 0 } else { picked = shown[next].t; hourPage = floor(next / perPage) }
+    }
+  }
+
+  let low = min(todays.map(h => h.temp))
+  let high = max(todays.map(h => h.temp))
+  let rainSum = sum(todays, h => h.rain)
+  let snowSum = sum(todays, h => h.snow)
+  let gustMax = max(todays.map(h => h.gust))
+  let message = notFound ? str.notFound(city)
+    : !byCity && here != null && !here.granted ? str.allow
+    : !byCity && pos.lat == null ? str.waiting
+    : fc.error != null ? str.offline
+    : str.loading
+
+  // ── Look ──
+  // Fixed colours: in many themes "blue" isn't blue and "yellow" isn't yellow, and sun and rain must differ.
+  let sunny = #f2b632
+  let moonlit = #93a9d6
+  let rainy = #4fa3e8
+  let heavy = #2a62d8
+  let snowy = mix(#a9dcff, foreground, 0.35)
+  let stormy = #b88af0
+  let breezy = #5fc9b8
+  let gale = #f08a4b
+  let soft = alpha(foreground, 0.6)
+  let cloudy = mix(foreground, background, 0.55)
+  // Open-Meteo sends WMO codes; weatherIcon knows wttr.in's.
+  let iconCode = {
+    "0": "113", "1": "116", "2": "116", "3": "122", "45": "248", "48": "248",
+    "61": "296", "63": "302", "65": "308", "66": "311", "67": "314", "71": "326", "73": "332", "75": "338",
+    "80": "353", "81": "356", "82": "359", "85": "368", "86": "371", "95": "389"
+  }
+
+  component Sky(code, night, size) {
+    Text {
+      text: weatherIcon(get(iconCode, str(code), "122"), night)
+      font: icon
+      fontSize: size
+      align: center
+      maxLines: 1
+      color: code <= 2 ? (night ? moonlit : sunny) : code >= 95 ? stormy : code >= 71 && code != 80 && code != 81 && code != 82 ? snowy : code >= 51 ? rainy : soft
+    }
+  }
+
+  component Key(tint, label) {
+    Row {
+      gap: 4
+      align: center
+      Box { width: 7; height: 7; radius: 3.5 * corners; background: tint }
+      Text { text: label; fontSize: 10; color: soft; maxLines: 1 }
+    }
+  }
+
+  // Snow in cm, rain in mm; without an amount, the chance when it's worth a mention.
+  component Wet(h, size) {
+    Text {
+      text: h.snow >= 0.1 ? "${fmtNum(h.snow, 1)} cm" : h.rain >= 0.1 ? "${fmtNum(h.rain, 1)} mm" : h.prob >= 20 ? "${h.prob}%" : "–"
+      fontSize: size
+      align: center
+      maxLines: 1
+      color: h.snow >= 0.1 ? snowy : h.rain >= 0.1 || h.prob >= 20 ? rainy : alpha(foreground, 0.3)
+    }
+  }
+
+  // The arrow points where the wind blows to; orange when the gusts are strong.
+  component Wind(h, size) {
+    Row {
+      gap: 2
+      fill: width
+      align: center
+      justify: center
+      Text { text: "↓"; fontSize: size; rotation: h.dir; color: h.gust >= 50 ? gale : soft }
+      Text { text: "${h.wind}"; fontSize: size; maxLines: 1; color: h.gust >= 50 ? gale : foreground }
+    }
+  }
+
+  component Map() {
+    Canvas {
+      let c = min(width / geo.cols, height / geo.rows)
+      let ox = (width - geo.cols * c) / 2
+      let oy = (height - geo.rows * c) / 2
+      let clear = sel.night ? mix(moonlit, background, 0.25) : sunny
+      // One letter a dot from Python: a–e clear to overcast, r/s/t rain, n snow; 0–4 for the wind.
+      let palette = {
+        a: clear, b: mix(clear, cloudy, 0.3), c: mix(clear, cloudy, 0.55), d: mix(clear, cloudy, 0.8), e: cloudy,
+        r: rainy, s: mix(rainy, heavy, 0.5), t: heavy, n: snowy,
+        "0": mix(cloudy, background, 0.3), "1": mix(cloudy, breezy, 0.4), "2": breezy, "3": mix(breezy, gale, 0.5), "4": gale
+      }
+      let sizes = {r: 0.76, s: 0.86, t: 0.95, n: 0.8, "0": 0.3, "1": 0.45, "2": 0.6, "3": 0.78, "4": 0.95}
+      let letters = windLayer ? frame.v : frame.w
+      for d, k in geo.dots {
+        let ch = sub(letters, k, k + 1)
+        let size = c * get(sizes, ch, 0.66)
+        rect(ox + d[0] * c + (c - size) / 2, oy + d[1] * c + (c - size) / 2, size, size, radius: size / 2 * corners, fill: get(palette, ch, cloudy))
+      }
+      let pinX = ox + (spot.lon - geo.W) / (geo.E - geo.W) * geo.cols * c
+      let pinY = oy + (geo.N - spot.lat) / (geo.N - geo.S) * geo.rows * c
+      // The town under the orange dot is the place itself, whose weather is at the top already.
+      for s in spots.filter(q => abs(clamp(ox + q.x * geo.cols * c, 24, width - 24) - pinX) > 30 || abs(clamp(oy + q.y * geo.rows * c, 10, height - 10) - pinY) > 14) {
+        let x = clamp(ox + s.x * geo.cols * c, 24, width - 24)
+        let y = clamp(oy + s.y * geo.rows * c, 10, height - 10)
+        rect(x - 24, y - 10, 48, 20, radius: 10 * corners, fill: alpha(background, 0.88))
+        if windLayer {
+          rotate(s.dir, x - 13, y) { path([[x - 13, y + 6], [x - 17, y - 5], [x - 13, y - 2], [x - 9, y - 5]], closed: true, fill: s.gust >= 50 ? gale : soft) }
+          text("${s.wind}", x + 7, y, size: 12, align: center, bold: true, color: s.gust >= 50 ? gale : foreground)
+        } else {
+          text(weatherIcon(get(iconCode, str(s.code), "122"), sel.night), x - 11, y, size: 14, font: icon, align: center,
+            color: s.code <= 2 ? (sel.night ? moonlit : sunny) : s.code >= 95 ? stormy : s.code >= 71 && s.code != 80 && s.code != 81 && s.code != 82 ? snowy : s.code >= 51 ? rainy : soft)
+          text("${s.temp}°", x + 11, y, size: 12, align: center, bold: true, color: foreground)
+        }
+      }
+      circle(pinX, pinY, 5, fill: accent)
+      circle(pinX, pinY, 5, stroke: background, width: 2)
+    }
+  }
+
+  onTap: screen()
+
+  Column {
+    gap: 0
+    if ready {
+      Row {
+        gap: 10
+        align: center
+        Sky { code: sel.code; night: sel.night; size: 36; width: 46 }
+        Text { text: "${sel.temp}°"; fontSize: 30; maxLines: 1 }
+        Column {
+          gap: 0
+          weight: 1
+          Text { text: str.sky(sel.code); style: body; align: end; maxLines: 1 }
+          Text { text: "${spot.name} · ↑${high}° ↓${low}°"; style: small; color: soft; align: end; maxLines: 1 }
+        }
+      }
+      if inMap && (tileHeight ?? 999) >= 400 {
+        Spacer { height: 6 }
+        Row {
+          gap: 6
+          align: center
+          Row {
+            gap: 6
+            align: center
+            onTap: { haptic("light"); playing = !playing; if playing && shown[-1].t == at { picked = null; hourPage = 0 } }
+            Text { text: playing ? "❚❚" : "▶"; fontSize: 13; color: accent; width: 18 }
+            Text { text: isNow ? str.now : fmtTime(at, "HH:mm", zone); fontSize: 16; bold: true; color: foreground }
+          }
+          Text { text: lower(spot.land ?? ""); style: small; color: soft; weight: 1; align: center; maxLines: 1 }
+          for l in [{id: "weather", name: str.weather}, {id: "wind", name: str.wind}] {
+            Text { text: l.name; fontSize: 12; bold: (l.id == "wind") == windLayer; color: (l.id == "wind") == windLayer ? accent : soft; padding: [4, 4]; onTap: layer = l.id }
+          }
+        }
+        Box {
+          fill: width
+          weight: 1
+          if mapReady { Map { fill: true } } else { Text { text: str.drawing; style: small; color: soft; align: center } }
+        }
+        Row {
+          gap: 12
+          justify: center
+          fill: width
+          if !windLayer {
+            Key { tint: sel.night ? moonlit : sunny; label: str.clear }
+            Key { tint: cloudy; label: str.clouds }
+            Key { tint: rainy; label: str.rain }
+            Key { tint: snowy; label: str.snow }
+          } else {
+            Key { tint: cloudy; label: str.calm }
+            Key { tint: breezy; label: str.windy }
+            Key { tint: gale; label: str.strong }
+          }
+        }
+        Spacer { height: 6 }
+      } else {
+        Spacer { weight: 1 }
+        Spacer { height: 1; fill: width; background: alpha(muted, 0.25) }
+        Spacer { weight: 1 }
+      }
+      Row {
+        gap: 0
+        align: center
+        Box {
+          width: 22
+          height: 96
+          align: center
+          onTap: { haptic("light"); if page > 0 { hourPage = page - 1 } }
+          Text { text: "‹"; fontSize: 22; align: center; color: page > 0 ? accent : alpha(foreground, 0.15) }
+        }
+        // Not `x`: inside onTap, x and y are where the finger touched.
+        for hr in pageHours key hr.t {
+          Column {
+            gap: 3
+            weight: 1
+            align: center
+            padding: [0, 4]
+            radius: 8 * corners
+            background: hr.t == at ? alpha(accent, 0.16) : transparent
+            onTap: { haptic("light"); playing = false; picked = hr.t == shown[0].t ? null : hr.t }
+            Text {
+              text: hr.t == shown[0].t ? str.now : hr.day != today && hr.hour == "00" ? str.tomorrow : hr.hour
+              style: small; align: center; maxLines: 1
+              color: hr.t == shown[0].t || (hr.day != today && hr.hour == "00") ? accent : soft
+            }
+            Sky { code: hr.code; night: hr.night; size: 26 }
+            Text { text: "${hr.temp}°"; align: center; bold: true; maxLines: 1 }
+            Wet { h: hr; size: 10 }
+            Wind { h: hr; size: 12 }
+          }
+        }
+        // Empty places on the last page keep the hours the same width.
+        for k in range(perPage - len(pageHours)) { Spacer { weight: 1 } }
+        Box {
+          width: 22
+          height: 96
+          align: center
+          onTap: { haptic("light"); if page < pages - 1 { hourPage = page + 1 } }
+          Text { text: "›"; fontSize: 22; align: center; color: page < pages - 1 ? accent : alpha(foreground, 0.15) }
+        }
+      }
+    } else {
+      Text { text: str.title; style: muted }
+      Spacer { weight: 1 }
+      Text { text: message; style: body; align: center; color: notFound ? orange : foreground }
+      Spacer { weight: 1 }
+    }
+  }
+
+  screen {
+    title: str.screenTitle
+    Column {
+      gap: 8
+      padding: [4, 8]
+      fill: true
+      Row {
+        gap: 8
+        align: center
+        Input { text: city; placeholder: str.placeholder; weight: 1; onSubmit: city = trim(value) }
+        if byCity || (here != null && !here.granted) {
+          Button { text: str.useHere; onTap: { city = ""; location("request") } }
+        }
+      }
+      Flow {
+        gap: 6
+        for m in modelChips {
+          Text {
+            text: m.name; fontSize: 12; bold: model == m.id; color: model == m.id ? accent : soft
+            padding: [8, 4]; radius: 6 * corners; border: 1; borderColor: model == m.id ? accent : alpha(foreground, 0.2)
+            onTap: model = m.id
+          }
+        }
+      }
+      if ready {
+        Text { text: model == "mix" ? str.blendNote(sel.n) : str.onlyModel(find(modelChips, m => m.id == model).name); style: small; color: soft; maxLines: 2 }
+        Text { text: "${spot.name}${spot.land == null ? "" : ", " + spot.land} · ${fmtTime(now, str.date, zone)}"; style: small; color: accent; maxLines: 1 }
+        Text { text: str.summary(high, low, fmtNum(rainSum, 1), snowSum >= 0.1 ? fmtNum(snowSum, 1) : null, gustMax); style: small; color: soft; maxLines: 2 }
+        Row {
+          gap: 6
+          Text { text: str.hour; style: small; color: soft; width: 40 }
+          Text { text: str.weather; style: small; color: soft; weight: 1 }
+          Text { text: str.precip; style: small; color: soft; width: 56; align: center; maxLines: 1 }
+          Text { text: str.kmh; style: small; color: soft; width: 42; align: center }
+        }
+        Column {
+          scroll: true
+          weight: 1
+          gap: 0
+          for hr in todays key hr.t {
+            Row {
+              gap: 6
+              align: center
+              padding: [0, 3]
+              opacity: hr.t + 3600 <= now ? 0.45 : 1
+              background: hr.t <= now && hr.t + 3600 > now ? alpha(accent, 0.15) : transparent
+              Text { text: hr.hour; width: 24; color: soft; align: center }
+              Sky { code: hr.code; night: hr.night; size: 18; width: 30 }
+              Text { text: "${hr.temp}°"; bold: true; width: 34; align: center; maxLines: 1 }
+              Text { text: str.sky(hr.code); style: small; weight: 1; maxLines: 1 }
+              Wet { h: hr; size: 12; width: 56 }
+              Wind { h: hr; size: 12; width: 42 }
+            }
+          }
+          Spacer { height: 8 }
+          Text { text: str.credit; style: small; color: soft; align: center; onTap: url("https://open-meteo.com") }
+          Text { text: str.mapCredit; style: small; color: soft; align: center; onTap: url("https://www.geonames.org") }
+        }
+      } else {
+        Text { text: message; color: notFound ? orange : foreground }
+      }
+    }
+  }
+}

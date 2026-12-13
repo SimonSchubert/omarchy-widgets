@@ -1,0 +1,621 @@
+widget "wisp" {
+  meta { owl: 13; description: "WISP: an LCD-matrix RAM and swap monitor with PSI, ZRAM, process attribution and export"; version: "1.2"; license: "MIT"; category: "system" }
+  page: 1
+  order: 4
+  size: 3x3
+  minSize: 2x2
+  requires { pacman: ["procps-ng"] }
+
+  source stats = cmd("""
+read -r total available free buffers cached shmem activeAnon inactiveAnon slab reclaimable swapTotal swapFree < <(
+  awk '
+    $1=="MemTotal:"      {total=$2}
+    $1=="MemAvailable:" {available=$2}
+    $1=="MemFree:"      {free=$2}
+    $1=="Buffers:"      {buffers=$2}
+    $1=="Cached:"       {cached=$2}
+    $1=="Shmem:"        {shmem=$2}
+    $1=="Active(anon):" {activeAnon=$2}
+    $1=="Inactive(anon):" {inactiveAnon=$2}
+    $1=="Slab:"         {slab=$2}
+    $1=="SReclaimable:" {reclaimable=$2}
+    $1=="SwapTotal:"    {swapTotal=$2}
+    $1=="SwapFree:"     {swapFree=$2}
+    END {printf "%d %d %d %d %d %d %d %d %d %d %d %d\n",
+      total,available,free,buffers,cached,shmem,activeAnon,inactiveAnon,
+      slab,reclaimable,swapTotal,swapFree}
+  ' /proc/meminfo
+)
+read -r psin psout pgmaj < <(
+  awk '$1=="pswpin" {i=$2} $1=="pswpout" {o=$2} $1=="pgmajfault" {m=$2}
+    END {printf "%d %d %d\n",i,o,m}' /proc/vmstat
+)
+page=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+psiSome=$(awk '/^some / {for(i=1;i<=NF;i++) if($i ~ /^avg10=/) {sub(/^avg10=/,"",$i); print $i; exit}}' /proc/pressure/memory 2>/dev/null)
+psiFull=$(awk '/^full / {for(i=1;i<=NF;i++) if($i ~ /^avg10=/) {sub(/^avg10=/,"",$i); print $i; exit}}' /proc/pressure/memory 2>/dev/null)
+: "${psiSome:=0}"
+: "${psiFull:=0}"
+psiOk=0
+[ -r /proc/pressure/memory ] && psiOk=1
+zorig=0
+zcomp=0
+zused=0
+for f in /sys/block/zram*/mm_stat; do
+  [ -r "$f" ] || continue
+  read -r original compressed used rest < "$f"
+  zorig=$((zorig + original))
+  zcomp=$((zcomp + compressed))
+  zused=$((zused + used))
+done
+printf '{"total":%s,"available":%s,"free":%s,"buffers":%s,"cached":%s,"shmem":%s,"activeAnon":%s,"inactiveAnon":%s,"slab":%s,"reclaimable":%s,"swapTotal":%s,"swapFree":%s,"psin":%s,"psout":%s,"pgmaj":%s,"page":%s,"psiSome":%s,"psiFull":%s,"psiOk":%s,"zorig":%s,"zcomp":%s,"zused":%s}\n' \
+  "$((total*1024))" "$((available*1024))" "$((free*1024))" "$((buffers*1024))" \
+  "$((cached*1024))" "$((shmem*1024))" "$((activeAnon*1024))" "$((inactiveAnon*1024))" \
+  "$((slab*1024))" "$((reclaimable*1024))" "$((swapTotal*1024))" "$((swapFree*1024))" \
+  "$psin" "$psout" "$pgmaj" "$page" "$psiSome" "$psiFull" "$psiOk" "$zorig" "$zcomp" "$zused"
+""") every 15s json timeout 10s
+
+  // Attribute only the four largest RSS processes; smaps_rollup is read at a relaxed interval.
+  source top = cmd("""
+for pid in $(ps -eo pid=,rss= --sort=-rss | head -4 | awk '{print $1}'); do
+  [ -r "/proc/$pid/status" ] || continue
+  name=$(cat "/proc/$pid/comm" 2>/dev/null)
+  rss=$(awk '$1=="VmRSS:" {print $2}' "/proc/$pid/status" 2>/dev/null)
+  pss=$(awk '$1=="Pss:" {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null)
+  dirty=$(awk '$1=="Private_Dirty:" {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null)
+  oom=$(cat "/proc/$pid/oom_score" 2>/dev/null)
+  adj=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$pid" "$name" "${rss:-0}" "${pss:-0}" "${dirty:-0}" "${oom:-0}" "${adj:-0}"
+done
+""") every 30s timeout 10s
+
+  source now = clock every 5s
+  state ramLimit = 90 persist
+  state alertsOn = true persist
+  state anonSamples = [] persist
+  state thrashLimit = 4 persist
+  state faultLimit = 50 persist
+  state killPid = null
+  state killName = ""
+  state killConfirmed = false
+
+  let total = stats.total ?? 0
+  let available = stats.available ?? 0
+  let used = max(0, total - available)
+  let usedPct = total > 0 ? used / total * 100 : 0
+  let anon = (stats.activeAnon ?? 0) + (stats.inactiveAnon ?? 0)
+  let pageCache = max(0, (stats.cached ?? 0) - (stats.shmem ?? 0))
+  let swapUsed = max(0, (stats.swapTotal ?? 0) - (stats.swapFree ?? 0))
+  let swapPct = (stats.swapTotal ?? 0) > 0 ? swapUsed / stats.swapTotal * 100 : 0
+  let previousStats = prev(stats)
+  let inRate = stats == null || previousStats == null ? 0 : max(0, (stats.psin - previousStats.psin) * stats.page / 15)
+  let outRate = stats == null || previousStats == null ? 0 : max(0, (stats.psout - previousStats.psout) * stats.page / 15)
+  let faultRate = stats == null || previousStats == null ? 0 : max(0, (stats.pgmaj - previousStats.pgmaj) / 15)
+  let zRatio = (stats.zcomp ?? 0) > 0 ? stats.zorig / stats.zcomp : 0
+  let ramHistory = history(usedPct, 36) persist
+  let growthReady = len(anonSamples) >= 12 && last(anonSamples).at > first(anonSamples).at && now - last(anonSamples).at < 45
+  let anonGrowth = growthReady ? (last(anonSamples).bytes - first(anonSamples).bytes) * 60 / (last(anonSamples).at - first(anonSamples).at) / 1048576 : 0
+  let processes = lines(top).map(line => split(line, "|"))
+  // PSI is the ground truth when readable; this proot hides it, so swap I/O and
+  // major faults are the fallback thrash signal. Both are rates over fifteen seconds.
+  let swapRate = inRate + outRate
+  let thrashing = (stats.psiOk ?? 0) == 1
+    ? (stats.psiSome ?? 0) >= 5 || (stats.psiFull ?? 0) >= 1
+    : swapRate >= thrashLimit * 1048576 || faultRate >= faultLimit
+  let pressure = thrashing
+  let critical = usedPct >= ramLimit || (stats.psiFull ?? 0) >= 5
+  let pressureLabel = critical ? "CRITICAL" : thrashing ? "THRASHING" : "NOMINAL"
+  let pressureTint = critical ? red : thrashing ? yellow : accent
+  let pressureSource = (stats.psiOk ?? 0) == 1 ? "PSI" : "SWAP/FAULT"
+  let tw = tileWidth ?? 360
+  let th = tileHeight ?? 420
+  let uiScale = clamp(min(tw / 360, th / 420), 0.72, 1.18)
+  let smallFont = clamp(10 * uiScale, 8, 12)
+  let tinyFont = clamp(9 * uiScale, 7, 10)
+  let titleFont = clamp(25 * uiScale, 18, 30)
+  let readoutWidth = len("${round(usedPct)}%") * titleFont * 0.78
+  let screenScale = clamp(min((screenWidth ?? 360) / 360, (screenHeight ?? 800) / 800), 0.9, 2)
+  let screenFont = clamp(10 * screenScale, 10, 18)
+
+  on stats first {
+    anonSamples = [{at: now, bytes: anon}]
+  }
+  on stats {
+    let updated = anonSamples + [{at: now, bytes: anon}]
+    anonSamples = drop(updated, max(0, len(updated) - 12))
+  }
+
+  when alertsOn && usedPct >= ramLimit {
+    notify("Memory threshold", "RAM used ${round(usedPct)}%; available ${fmtBytes(available)}")
+  }
+  when alertsOn && (stats.psiFull ?? 0) >= 5 {
+    notify("Memory pressure", "Full PSI is ${fixed(stats.psiFull, 1)}%")
+  }
+  when alertsOn && (stats.psiOk ?? 0) == 0 && thrashing {
+    notify("Memory thrashing", "${pressureSource}: swap ${fmtBytes(swapRate)}/s, ${round(faultRate)} major faults/s")
+  }
+
+  // The same lit-dot motif is used by the large readout and every gauge.
+  component MatrixGlyph(value, tint, boxWidth, boxHeight) {
+    let digits = [
+      ["111", "101", "101", "101", "111"],
+      ["010", "110", "010", "010", "111"],
+      ["111", "001", "111", "100", "111"],
+      ["111", "001", "111", "001", "111"],
+      ["101", "101", "111", "001", "001"],
+      ["111", "100", "111", "001", "111"],
+      ["111", "100", "111", "101", "111"],
+      ["111", "001", "010", "010", "010"],
+      ["111", "101", "111", "101", "111"],
+      ["111", "101", "111", "001", "111"]
+    ]
+    let extra = {
+      "%": ["101", "001", "010", "100", "101"],
+      ".": ["000", "000", "000", "000", "010"],
+      "/": ["001", "001", "010", "100", "100"],
+      "-": ["000", "000", "111", "000", "000"],
+      "G": ["111", "100", "111", "101", "111"],
+      "M": ["101", "111", "111", "101", "101"],
+      "K": ["101", "101", "110", "101", "101"],
+      "T": ["111", "010", "010", "010", "010"],
+      "B": ["110", "101", "110", "101", "110"],
+      "+": ["000", "010", "111", "010", "000"]
+    }
+    let textValue = value
+    Canvas {
+      width: boxWidth
+      height: boxHeight
+      let dot = min(boxWidth / (len(textValue) * 4), boxHeight / 5)
+      let originX = (boxWidth - len(textValue) * 4 * dot) / 2
+      let originY = (boxHeight - 5 * dot) / 2
+      for i in range(len(textValue)) {
+        let ch = sub(textValue, i, i + 1)
+        let glyph = get(extra, ch, digits[num(ch)])
+        for r in range(5) {
+          for c in range(3) {
+            let x = originX + (i * 4 + c) * dot
+            let y = originY + r * dot
+            let lit = sub(glyph[r], c, c + 1) == "1"
+            rect(x, y, dot * 0.78, dot * 0.78, radius: dot * 0.16, fill: lit ? tint : alpha(tint, 0.1))
+          }
+        }
+      }
+    }
+  }
+
+  component MatrixReadout(value, tint) {
+    MatrixGlyph { value: "${round(value)}%"; tint: tint; boxWidth: len("${round(value)}%") * titleFont * 0.78; boxHeight: titleFont * 1.4 }
+  }
+
+  // A segmented gauge with a soft active dot, so the matrix never reads as a flat block.
+  component Meter(value, tint) {
+    Canvas {
+      fill: width
+      height: clamp(6 * uiScale, 4, 8)
+      let lit = round(clamp(value ?? 0, 0, 100) / 100 * 24)
+      let dot = min((width - 23) / 24, height)
+      for i in range(24) {
+        let x = i * (dot + 1)
+        if i == lit - 1 && lit > 0 {
+          circle(x + dot / 2, height / 2, dot * 0.9, fill: alpha(tint, 0.18))
+        }
+        rect(x, (height - dot) / 2, dot, dot, radius: dot * 0.3, fill: i < lit ? tint : alpha(accent, 0.13))
+      }
+    }
+  }
+
+  component StatusPill() {
+    Row {
+      width: max(84, len(pressureLabel) * 7.5 * max(tinyFont, screenFont * 0.8) / 9 + 18)
+      gap: 5
+      padding: [7, 3]
+      align: center
+      background: alpha(pressureTint, 0.12)
+      radius: 99
+      Canvas { width: 5; height: 5; circle(2.5, 2.5, 2.5, fill: pressureTint) }
+      Text { text: pressureLabel; font: mono; fontSize: tinyFont * 0.86; fontWeight: 700; letterSpacing: 0.7; color: pressureTint }
+    }
+  }
+
+  component Section(title, detail = "") {
+    Row {
+      align: center
+      Text { text: title; font: mono; fontSize: screenFont * 0.9; fontWeight: 700; letterSpacing: 1.1; color: accent; weight: 1 }
+      Text { text: detail; font: mono; fontSize: screenFont * 0.8; color: muted; align: end }
+    }
+  }
+
+  component StatLine(label, value, tint = foreground) {
+    Row {
+      Text { text: label; font: mono; fontSize: max(smallFont, screenFont); color: muted; weight: 1; maxLines: 1 }
+      Text { text: value; font: mono; fontSize: max(smallFont, screenFont); fontWeight: 600; color: tint; align: end; maxLines: 1 }
+    }
+  }
+
+  component TileStat(label, value, tint) {
+    Column {
+      gap: 3
+      weight: 1
+      Text { text: label; font: mono; fontSize: tinyFont * 0.8; fontWeight: 700; letterSpacing: 0.8; color: muted; maxLines: 1 }
+      MatrixGlyph { value: value; tint: tint; boxWidth: (len(value) - 1) * max(4.5, smallFont * 0.5); boxHeight: max(7, smallFont * 0.9) }
+    }
+  }
+
+  let cardGlass = alpha(surface, tileOpacity * 0.72)
+  let cardRadius = 12 * corners
+
+  onTap: screen()
+  background: transparent
+  padding: 0
+
+  Column {
+    fill: true
+    gap: clamp(th / 75, 4, 8)
+    padding: clamp(tw / 33, 7, 13)
+    background: linear(0, 0, 1, 1, [alpha(mix(background, accent, 0.06), tileOpacity), alpha(background, tileOpacity)])
+    frost: tileFrost
+    radius: 12 * corners
+    clip: true
+    border: 1
+    borderColor: alpha(accent, 0.12)
+
+    Row {
+      align: center
+      Canvas { width: clamp(18 * uiScale, 13, 22); height: clamp(18 * uiScale, 13, 22)
+        let d = min(width, height) / 3
+        rect(0, 0, d, d, radius: 1, fill: accent)
+        rect(d + 1.5, 0, d, d, radius: 1, fill: accent)
+        rect(0, d + 1.5, d, d, radius: 1, fill: accent)
+        rect(d + 1.5, d + 1.5, d, d, radius: 1, fill: accent)
+      }
+      Text { text: "WISP"; font: mono; fontSize: smallFont * 0.92; fontWeight: 700; letterSpacing: 1.6 * uiScale; color: foreground; weight: 1 }
+      StatusPill { }
+    }
+
+    Row {
+      align: center
+      MatrixReadout { value: usedPct; tint: pressureTint; width: readoutWidth; height: titleFont * 1.4 }
+      Spacer { weight: 1 }
+      Column {
+        align: end
+        width: clamp(tw * 0.25, 66, 96)
+        gap: clamp(1 * uiScale, 1, 3)
+        Text { text: "IN USE"; font: mono; fontSize: tinyFont * 0.8; letterSpacing: 1; color: muted; align: end }
+        Text { text: fmtBytes(used); font: mono; fontSize: smallFont * 1.1; fontWeight: 700; color: foreground; align: end }
+        Text { text: "of ${fmtBytes(total)}"; font: mono; fontSize: tinyFont; color: muted; align: end; maxLines: 1 }
+      }
+    }
+    Row {
+      align: center
+      Text { text: "available"; font: mono; fontSize: tinyFont; color: muted; weight: 1 }
+      Text { text: fmtBytes(available); font: mono; fontSize: smallFont; fontWeight: 600; color: accent; align: end }
+    }
+    Meter { value: usedPct; tint: pressureTint }
+
+    if th >= 400 {
+      Row {
+        fill: width
+        gap: 0
+        padding: clamp(7 * uiScale, 5, 10)
+        background: cardGlass
+        radius: cardRadius
+        TileStat { label: "ANON"; value: fmtBytes(anon); tint: foreground }
+        TileStat { label: "CACHE"; value: fmtBytes(pageCache); tint: foreground }
+        TileStat { label: "SWAP"; value: "${round(swapPct)}%"; tint: swapPct > 80 ? red : foreground }
+      }
+      Row {
+        Text { text: pressureSource; font: mono; fontSize: tinyFont * 0.82; fontWeight: 700; letterSpacing: 0.7; color: pressureTint; weight: 1 }
+        Text { text: "${round(faultRate)}/s faults"; font: mono; fontSize: tinyFont; color: muted; align: end }
+      }
+      if th >= 500 {
+        Row {
+          Text { text: "ANON GROWTH"; font: mono; fontSize: tinyFont; color: muted; weight: 1 }
+          Text { text: growthReady ? "${fmtNum(anonGrowth, {digits: 1, sign: true})} MB/min" : "SAMPLING"; font: mono; fontSize: tinyFont; color: anonGrowth > 50 ? red : foreground; align: end }
+        }
+        Sparkline { values: ramHistory; min: 0; max: 100; color: accent; area: true; height: clamp(th / 25, 18, 34) }
+      }
+    } else {
+      Row {
+        Text { text: "ANON/CACHE"; font: mono; fontSize: tinyFont * 0.86; color: muted; weight: 1; maxLines: 1 }
+        Text { text: "${fmtBytes(anon)} / ${fmtBytes(pageCache)}"; font: mono; fontSize: smallFont * 0.92; fontWeight: 600; color: foreground; align: end; maxLines: 1 }
+      }
+      Row {
+        Text { text: "SWAP"; font: mono; fontSize: tinyFont; color: muted; weight: 1 }
+        Text { text: "${round(swapPct)}%  ${fmtBytes(swapUsed)}"; font: mono; fontSize: smallFont * 0.92; fontWeight: 600; color: swapPct > 80 ? red : foreground; align: end; maxLines: 1 }
+      }
+      Row {
+        Text { text: "THRASH SIGNAL"; font: mono; fontSize: tinyFont; color: muted; weight: 1 }
+        Text { text: "${fmtBytes(swapRate)}/s"; font: mono; fontSize: smallFont * 0.92; fontWeight: 600; color: pressureTint; align: end; maxLines: 1 }
+      }
+    }
+
+    Row {
+      Text { text: "DIAGNOSTICS"; font: mono; fontSize: tinyFont * 0.82; fontWeight: 700; letterSpacing: 1; color: alpha(accent, 0.8); weight: 1 }
+      Text { text: "›"; font: mono; fontSize: smallFont * 1.2; color: alpha(accent, 0.8); align: end }
+    }
+  }
+
+  screen {
+    title: "WISP diagnostics"
+    Column {
+      scroll: true
+      gap: 12 * screenScale
+      padding: clamp(14 * screenScale, 10, 20)
+      background: alpha(background, tileOpacity)
+      frost: tileFrost
+      radius: 0
+
+      Row {
+        align: center
+        Canvas { width: 26 * screenScale; height: 26 * screenScale
+          let d = min(width, height) / 3
+          rect(0, 0, d, d, radius: 1.5, fill: accent)
+          rect(d + 2, 0, d, d, radius: 1.5, fill: accent)
+          rect(0, d + 2, d, d, radius: 1.5, fill: accent)
+          rect(d + 2, d + 2, d, d, radius: 1.5, fill: accent)
+        }
+        Text { text: "WISP diagnostics"; font: mono; fontSize: screenFont * 1.55; fontWeight: 700; color: foreground; weight: 1 }
+      }
+
+      Column {
+        fill: width
+        gap: 9 * screenScale
+        padding: 12 * screenScale
+        background: alpha(surface, tileOpacity)
+        frost: tileFrost
+        radius: 12 * corners
+        Column {
+          gap: 4
+          Row {
+            align: center
+            Box {
+              weight: 1
+              align: start
+              Text { text: "${round(usedPct)}%"; font: mono; fontSize: 48; fontWeight: 700; color: pressureTint; width: 126; maxLines: 1 }
+            }
+            Column {
+              align: end
+              gap: 4
+              StatusPill { }
+              Text { text: "${fmtBytes(available)} free"; font: mono; fontSize: screenFont; color: accent; align: end; maxLines: 1; width: screenFont * 6 }
+            }
+          }
+          Row {
+            Text { text: "IN USE"; font: mono; fontSize: screenFont * 0.78; letterSpacing: 1; color: muted; weight: 1 }
+            Text { text: fmtBytes(used); font: mono; fontSize: screenFont * 1.3; fontWeight: 700; color: foreground; maxLines: 1 }
+            Text { text: "/ ${fmtBytes(total)}"; font: mono; fontSize: screenFont * 0.86; color: muted; align: end; maxLines: 1 }
+          }
+          Meter { value: usedPct; tint: pressureTint }
+        }
+      }
+
+      Column {
+        fill: width
+        gap: 9 * screenScale
+        padding: 12 * screenScale
+        background: alpha(surface, tileOpacity)
+        frost: tileFrost
+        radius: 12 * corners
+        Column {
+          Section { title: "ALLOCATIONS"; detail: "LIVE" }
+          StatLine { label: "Active anonymous"; value: fmtBytes(stats.activeAnon) }
+          StatLine { label: "Inactive anonymous"; value: fmtBytes(stats.inactiveAnon) }
+          StatLine { label: "File page cache*"; value: fmtBytes(pageCache) }
+          StatLine { label: "Buffers"; value: fmtBytes(stats.buffers) }
+          StatLine { label: "Slab (kernel)"; value: fmtBytes(stats.slab) }
+          StatLine { label: "Reclaimable slab"; value: fmtBytes(stats.reclaimable); tint: accent }
+          StatLine { label: "Shared / Shmem"; value: fmtBytes(stats.shmem) }
+          Text { text: "* Cached minus Shmem; shared memory is separate, not additive."; font: mono; fontSize: screenFont * 0.78; color: muted }
+        }
+      }
+
+      Column {
+        fill: width
+        gap: 9 * screenScale
+        padding: 12 * screenScale
+        background: alpha(surface, tileOpacity)
+        frost: tileFrost
+        radius: 12 * corners
+        Column {
+          Section { title: "SWAP & PRESSURE"; detail: pressureSource }
+          StatLine { label: "Swap used / total"; value: "${fmtBytes(swapUsed)} / ${fmtBytes(stats.swapTotal)}"; tint: swapPct > 80 ? red : foreground }
+          Row {
+            Row {
+              Text { text: "Swap in/out rate"; font: mono; fontSize: max(smallFont, screenFont); color: muted; weight: 1; maxLines: 1 }
+              Text { text: "${fmtBytes(inRate)}/s / ${fmtBytes(outRate)}/s"; font: mono; fontSize: max(smallFont, screenFont); color: thrashing ? pressureTint : foreground; align: end; maxLines: 1 }
+            }
+          }
+          Row {
+            Text { text: "ZRAM ratio / memory"; font: mono; fontSize: max(smallFont, screenFont); color: muted; weight: 1; maxLines: 1 }
+            Text { text: (stats.zorig ?? 0) > 0 ? "${fixed(zRatio, 2)}× / ${fmtBytes(stats.zused)}" : "not present"; font: mono; fontSize: max(smallFont, screenFont); color: foreground; align: end; maxLines: 1 }
+          }
+          Row {
+            Text { text: "PSI avg10 some / full"; font: mono; fontSize: max(smallFont, screenFont); color: muted; weight: 1; maxLines: 1 }
+            Text { text: stats.psiOk ? "${fixed(stats.psiSome, 2)}% / ${fixed(stats.psiFull, 2)}%" : "blocked · fallback"; font: mono; fontSize: max(smallFont, screenFont); color: thrashing ? pressureTint : muted; align: end; maxLines: 1 }
+          }
+          Row {
+            Text { text: "Major faults"; font: mono; fontSize: max(smallFont, screenFont); color: muted; weight: 1; maxLines: 1 }
+            Text { text: "${round(faultRate)} / sec"; font: mono; fontSize: max(smallFont, screenFont); color: faultRate >= faultLimit ? pressureTint : foreground; align: end; maxLines: 1 }
+          }
+          Row {
+            Text { text: "RAM trend"; font: mono; fontSize: screenFont * 0.78; color: muted; weight: 1; maxLines: 1 }
+            Text { text: "${round(usedPct)}%"; font: mono; fontSize: screenFont; fontWeight: 700; color: pressureTint; align: end; maxLines: 1 }
+          }
+          Row {
+            Text { text: "Anonymous growth"; font: mono; fontSize: max(smallFont, screenFont); color: muted; weight: 1; maxLines: 1 }
+            Text { text: growthReady ? "${fmtNum(anonGrowth, {digits: 1, sign: true})} MB/min" : "sampling ${len(anonSamples)}/12"; font: mono; fontSize: max(smallFont, screenFont); color: anonGrowth > 50 ? red : foreground; align: end; maxLines: 1 }
+          }
+          Canvas { fill: width; height: 48 * screenScale
+            let points = ramHistory.map((v, i) => {
+              x: i / 35 * width,
+              y: height - v / 100 * height
+            })
+            path(points, stroke: alpha(accent, 0.75), width: 1.5 * screenScale, cap: round)
+            line(0, height, width, height, stroke: alpha(accent, 0.12), width: 1)
+          }
+        }
+      }
+
+      Column {
+        fill: width
+        gap: 9 * screenScale
+        padding: 12 * screenScale
+        background: alpha(surface, tileOpacity)
+        frost: tileFrost
+        radius: 12 * corners
+        Column {
+          Section { title: "TOP PROCESSES"; detail: "RSS RANKED" }
+          if len(processes) == 0 {
+            Text { text: "Process details unavailable"; font: mono; fontSize: screenFont; color: muted }
+          }
+          for p, i in processes key p[0] {
+            Box {
+            onTap: { killPid = p[0]; killName = p[1]; killConfirmed = false }
+            Row {
+              gap: 10 * screenScale
+              padding: [3 * screenScale, 4 * screenScale]
+              border: i > 0 ? 1 : 0
+              borderColor: alpha(accent, 0.07)
+              Column {
+                gap: 2
+                weight: 1
+                Row {
+                  Text { text: p[1]; font: mono; fontSize: screenFont; fontWeight: 700; color: foreground; weight: 1; maxLines: 1 }
+                  Text { text: fmtBytes(num(p[2]) * 1024); font: mono; fontSize: screenFont; color: accent; align: end }
+                }
+                Text { text: "pid ${p[0]}  ·  PSS ${fmtBytes(num(p[3]) * 1024)}  ·  dirty ${fmtBytes(num(p[4]) * 1024)}"; font: mono; fontSize: screenFont * 0.78; color: muted; maxLines: 1 }
+              }
+              Column {
+                align: end
+                gap: 2
+                Text { text: "OOM"; font: mono; fontSize: screenFont * 0.68; letterSpacing: 0.8; color: muted; align: end }
+                Text { text: "${p[5]} / ${p[6]}"; font: mono; fontSize: screenFont * 0.82; color: foreground; align: end }
+              }
+            }
+            if killPid == p[0] {
+              Popup {
+                visible: true
+                position: above
+                width: 260
+                onDismiss: killPid = null
+                Column {
+                  fill: width
+                  gap: 10
+                  Text { text: "END ${upper(p[1])}?"; font: mono; fontSize: screenFont; fontWeight: 700; color: red }
+                  Text { text: killConfirmed ? "Sends SIGTERM to pid ${p[0]}. It may ignore the signal and keep running." : "Tap below once to arm, then again to send SIGTERM. Unsaved work can be lost."; font: mono; fontSize: screenFont * 0.82; color: muted }
+                  Row {
+                    gap: 8
+                    Button { text: "cancel"; onTap: killPid = null }
+                    Button {
+                      text: killConfirmed ? "confirm kill" : "arm kill"
+                      color: red
+                      onTap: {
+                        if killConfirmed {
+                          run("kill -TERM ${int(p[0])}")
+                          killPid = null
+                          refresh()
+                        } else {
+                          killConfirmed = true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            }
+          }
+          Text { text: "Per-process attribution. PSS and dirty pages may be unavailable when procfs restricts smaps; Android cgroups and profiles are not exposed here."; font: mono; fontSize: screenFont * 0.78; color: muted }
+        }
+      }
+
+      Text { text: "THRASH LIMITS & CONTROLS"; font: mono; fontSize: screenFont * 0.88; fontWeight: 700; letterSpacing: 1.2; color: accent }
+
+      Row {
+        gap: 8
+        Button { text: "refresh"; onTap: refresh() }
+        Button { text: "live top"; onTap: terminal("top") }
+      }
+      Row {
+        gap: 8
+        Button { text: "RAM alert ${ramLimit}%"; onTap: ramLimit = ramLimit == 90 ? 95 : 90 }
+        Button { text: alertsOn ? "alerts on" : "alerts off"; onTap: alertsOn = !alertsOn }
+      }
+      Row {
+        gap: 8
+        Button { text: "swap ${thrashLimit} MB/s"; onTap: thrashLimit = thrashLimit == 4 ? 8 : thrashLimit == 8 ? 16 : 4 }
+        Button { text: "faults ${faultLimit}/s"; onTap: faultLimit = faultLimit == 50 ? 100 : faultLimit == 100 ? 20 : 50 }
+      }
+      Row {
+        gap: 8
+        Button {
+          text: "share JSON"
+          onTap: share(toJson({
+            timestamp: now,
+            total_bytes: total,
+            available_bytes: available,
+            used_bytes: used,
+            active_anon_bytes: stats.activeAnon,
+            inactive_anon_bytes: stats.inactiveAnon,
+            page_cache_bytes: pageCache,
+            buffers_bytes: stats.buffers,
+            slab_bytes: stats.slab,
+            reclaimable_bytes: stats.reclaimable,
+            shmem_bytes: stats.shmem,
+            swap_used_bytes: swapUsed,
+            swap_in_bytes_per_sec: inRate,
+            swap_out_bytes_per_sec: outRate,
+            psi_some_avg10: stats.psiSome,
+            psi_full_avg10: stats.psiFull,
+            pressure_source: pressureSource,
+            thrashing: thrashing,
+            swap_rate_bytes_per_sec: swapRate,
+            major_faults_per_sec: faultRate,
+            thrash_limit_bytes_per_sec: thrashLimit * 1048576,
+            fault_limit_per_sec: faultLimit,
+            zram_ratio: zRatio,
+            processes: processes.map(p => ({
+              pid: num(p[0]),
+              name: p[1],
+              rss_kb: num(p[2]),
+              pss_kb: num(p[3]),
+              private_dirty_kb: num(p[4]),
+              oom_score: num(p[5]),
+              oom_score_adj: num(p[6])
+            }))
+          }))
+        }
+        Button {
+          text: "share CSV"
+          onTap: share(join(flatten([
+            ["kind,pid,name,rss_kb,pss_kb,private_dirty_kb,oom_score,oom_score_adj,value"],
+            [
+              "metric,,,,,,,,total_bytes=${total}",
+              "metric,,,,,,,,available_bytes=${available}",
+              "metric,,,,,,,,used_bytes=${used}",
+              "metric,,,,,,,,active_anon_bytes=${stats.activeAnon}",
+              "metric,,,,,,,,inactive_anon_bytes=${stats.inactiveAnon}",
+              "metric,,,,,,,,page_cache_bytes=${pageCache}",
+              "metric,,,,,,,,buffers_bytes=${stats.buffers}",
+              "metric,,,,,,,,slab_bytes=${stats.slab}",
+              "metric,,,,,,,,reclaimable_bytes=${stats.reclaimable}",
+              "metric,,,,,,,,shmem_bytes=${stats.shmem}",
+              "metric,,,,,,,,swap_used_bytes=${swapUsed}",
+              "metric,,,,,,,,swap_in_bytes_per_sec=${inRate}",
+              "metric,,,,,,,,swap_out_bytes_per_sec=${outRate}",
+              "metric,,,,,,,,psi_some_avg10=${stats.psiSome}",
+              "metric,,,,,,,,psi_full_avg10=${stats.psiFull}",
+              "metric,,,,,,,,pressure_source=${pressureSource}",
+              "metric,,,,,,,,thrashing=${thrashing}",
+              "metric,,,,,,,,swap_rate_bytes_per_sec=${swapRate}",
+              "metric,,,,,,,,major_faults_per_sec=${faultRate}",
+              "metric,,,,,,,,zram_ratio=${zRatio}"
+            ],
+            processes.map(p => "process,${p[0]},${p[1]},${p[2]},${p[3]},${p[4]},${p[5]},${p[6]},")
+          ]), "\n"))
+        }
+      }
+      Text { text: "Drop-caches is intentionally not offered: it can stall the system and discards useful kernel cache."; font: mono; fontSize: screenFont * 0.9; color: muted }
+      Text { text: "Tap a process to end it. Kill sends SIGTERM only to Linux PIDs visible in proot. Drop-caches is not offered: it can stall the system and discard useful cache."; font: mono; fontSize: screenFont * 0.78; color: muted }
+    }
+  }
+}

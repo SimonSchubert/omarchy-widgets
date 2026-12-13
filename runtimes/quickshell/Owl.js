@@ -1076,7 +1076,7 @@ var ACTIONS = {
   media: [1, 2], androidApp: [1, 1], copy: [1, 1], notify: [1, 2], volume: [1, 2],
   notification: [1, 3], screen: [0, 0], close: [0, 0], torch: [1, 1], dnd: [1, 1], share: [1, 1], haptic: [0, 1], sound: [1, 1],
   open: [1, 1], ask: [1, 2], appAction: [2, 2], workApps: [1, 1], shortcuts: [1, 1], send: [2, 2],
-  pressKey: [1, 1], typeText: [1, 1], latch: [1, 2], settings: [1, 1], pickImages: [0, 0], speech: [1, 1],
+  pressKey: [1, 1], typeText: [1, 1], latch: [1, 2], settings: [1, 1], pickImages: [0, 0], pickImage: [0, 0], speech: [1, 1],
   web: [1, 1], location: [1, 1], airpods: [1, 2], calendar: [1, 2], calls: [1, 2], paste: [0, 0], sms: [1, 3]
 }
 
@@ -3692,7 +3692,7 @@ Scene3d.prototype = {
 
 // ---------------------------------------------------------------- compiler
 
-var LEVEL = 30
+var LEVEL = 31
 var MAX_NODES = 500
 var MAX_SCREEN_NODES = 1000
 var MAX_ASSET_BYTES = 2097152
@@ -3744,7 +3744,9 @@ var ENUMS = {
   cap: ["round", "butt", "square"],
   position: ["above", "below"],
   // The one direction onDrag follows (owl 13); without it, any.
-  drag: ["horizontal", "vertical"]
+  drag: ["horizontal", "vertical"],
+  // The screen's own rounded corners (owl 31), square here.
+  radius: ["screen"]
 }
 
 var DRAW = {
@@ -3889,6 +3891,11 @@ var RTL_LEVEL = 27
 ;["Input.font", "android.calls", "calls", "paste", "android.sms", "sms"].forEach(function(k) { SINCE[k] = 29 })
 // owl 30: launcher("lock") locks the screen on the phone; the desktop does nothing with it.
 SINCE["launcher(\"lock\")"] = 30
+// owl 31: a node's outline following the screen's rounded corners, and their radius; photos picked on the phone
+// put into a state. A desktop's screen is square, and there are no phone photos to pick.
+var RADIUS_SCREEN = "radius: screen"
+var PICK_INTO_STATE = "x = pickImages()"
+;["screenRadius", RADIUS_SCREEN, "pickImage", PICK_INTO_STATE].forEach(function(k) { SINCE[k] = 31 })
 // The handlers where reading the clipboard, placing a call, sending a text or deleting calls can come from.
 var PASTE_HANDLERS = ["onTap", "onLongPress"]
 var CALL_HANDLERS = ["onTap", "onLongPress"]
@@ -4086,7 +4093,7 @@ function javaSetOrder(names) {
     .sort(function(a, b) { return a[0] - b[0] || a[1] - b[1] }).map(function(x) { return x[2] })
 }
 var TILE = ["cols", "rows", "tileWidth", "tileHeight", "screenWidth", "screenHeight", "screenInset", "screenTop", "screenLeft", "screenRight",
-  "corners", "gapsIn", "gapsOut", "borderWidth", "tileOpacity", "tileFrost"]
+  "screenRadius", "corners", "gapsIn", "gapsOut", "borderWidth", "tileOpacity", "tileFrost"]
 var WIDGET_PROPS = ["size", "minSize", "page", "order", "padding", "background", "lock", "fps"]
 // A face has no tile's size; it says where it goes and whether the status bar stays over it.
 var FACE_PROPS = ["page", "order", "padding", "background", "statusBar", "edge", "lock", "fps"]
@@ -5149,7 +5156,11 @@ Compiler.prototype = {
     return null
   },
 
-  prop: function(p, scope) { return this.enumOrNull(p.name, p.value, scope) || this.ex(p.value, scope) },
+  prop: function(p, scope) {
+    var word = this.enumOrNull(p.name, p.value, scope)
+    if (word && p.name === "radius") this.since(RADIUS_SCREEN, p.pos)
+    return word || this.ex(p.value, scope)
+  },
 
   handler: function(h, scope, paramsIn) {
     var self = this
@@ -5248,6 +5259,15 @@ Compiler.prototype = {
         this.commands.push("read the clipboard when you tap or long-press")
         return function(env) { env.host.pasteInto(slot) }
       }
+      if (call && (call.name === "pickImage" || call.name === "pickImages")) {
+        var many = call.name === "pickImages"
+        if (call.args.length || call.named.length) this.fail(call.name + " takes no values: " + st.name + " = " + call.name + "()", call.pos)
+        this.since(many ? PICK_INTO_STATE : "pickImage", call.pos)
+        if (this.handlerName !== "onTap")
+          this.fail(call.name + "() opens Android's photo picker over the widget, so it works only in onTap", call.pos)
+        this.commands.push("show photos you pick on Android")
+        return function(env) { env.host.pickImagesInto(slot, many) }
+      }
       var v = this.ex(st.value, scope)
       return function(env) { env.host.write(slot, run(v, env)) }
     }
@@ -5255,6 +5275,7 @@ Compiler.prototype = {
     if (c.name === "post") return this.post(c, scope, null)
     if (c.name === "send") return this.send(c, scope)
     if (c.name === "paste") this.fail("paste() puts the clipboard's text into a state: pasted = paste()", c.pos)
+    if (c.name === "pickImage") this.fail("pickImage() puts the photo picked into a state, once it's picked: photo = pickImage()", c.pos)
     if (c.name === "shortcuts")
       this.fail("shortcuts(...) puts an app's shortcuts into a state, when they've loaded: menuShortcuts = shortcuts(a.key)", c.pos)
     var arity = ACTIONS[c.name]
@@ -5823,6 +5844,7 @@ Compiler.prototype = {
     if (e.args.length && this.isTexts(e.args[0], s) && (this.texts.hasOwnProperty(e.name) || !BUILTINS.hasOwnProperty(e.name)))
       return this.textCall(e, s)
     if (e.name === "paste") this.fail("paste() puts the clipboard's text into a state, in onTap or onLongPress: pasted = paste()", e.pos)
+    if (e.name === "pickImage") this.fail("pickImage() puts the photo picked into a state, in onTap: photo = pickImage()", e.pos)
     if (e.name === "speech")
       this.fail("speech(...) is an action and gives nothing back: tap with onTap: speech(\"toggle\"), and read what's heard from source said = android.speech", e.pos)
     if (ACTIONS.hasOwnProperty(e.name)) this.fail(e.name + "(...) is an action; use it in a handler like onTap", e.pos)
@@ -5920,6 +5942,7 @@ function formatError(src, e) {
 //   shortcutsInto(key, slot) an app's shortcuts, later through setState(slot, list);
 //                     without it, the slot gets an empty list
 //   pasteInto(slot)   the clipboard's text, later through setState(slot, text); without it, nothing
+//   pickImagesInto(slot, many) photos picked, later through setState(slot, photo or list); without it, nothing
 //   report(message)   a runtime error, for the widget's error log
 //   changed()         something a render reads has changed
 //
@@ -6012,6 +6035,7 @@ Instance.prototype = {
       // A message on a ws(...) source's connection; a host without one drops it.
       send: function(slot, message) { if (self.host.send) self.host.send(slot, message) },
       pasteInto: function(slot) { if (self.host.pasteInto) self.host.pasteInto(slot) },
+      pickImagesInto: function(slot, many) { if (self.host.pickImagesInto) self.host.pickImagesInto(slot, many) },
       shortcutsInto: function(key, slot) {
         if (self.host.shortcutsInto) self.host.shortcutsInto(key, slot)
         else self.setState(slot, [])

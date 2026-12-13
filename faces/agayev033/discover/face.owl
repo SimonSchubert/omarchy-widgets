@@ -1,0 +1,921 @@
+face "discover" {
+  page: 0
+
+  meta {
+    owl: 29
+    description: "Daily dashboard with a live news feed, weather, web search, and a Linux system and coding agent monitor"
+    version: "1.0.2"
+    license: "MIT"
+    category: "news"
+  }
+
+  requires { pacman: ["python", "procps-ng", "btop"] }
+
+  source now = clock every 1m
+  source wx = http("https://wttr.in/?format=j1") every 30m timeout 10s json
+  source bat = android.battery
+  source alarm = android.alarm
+  source m = android.media
+  source n = android.notifications
+  source ag = android.agents
+
+  source feed = cmd("""
+    python3 -c '
+import json, urllib.request, xml.etree.ElementTree as ET, email.utils, datetime, re, html, concurrent.futures
+
+def clean(s):
+    if not s: return ""
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    return re.sub(r"\s+", " ", s).strip()
+
+def clip(s, n=145):
+    if len(s) <= n: return s
+    cut = s[:n].rsplit(" ", 1)[0]
+    return (cut if len(cut) > 40 else s[:n]) + "…"
+
+def parse_dt(s):
+    if not s: return 0
+    try:
+        return int(email.utils.parsedate_to_datetime(s).timestamp())
+    except Exception:
+        try:
+            return int(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+        except Exception:
+            return 0
+
+def fetch(url, timeout=4.5):
+    req = urllib.request.Request(url, headers={"User-Agent": "omalauncher-discover/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def parse_rss(data, source_name, cat):
+    out = []
+    root = ET.fromstring(data)
+    ns = {"media": "http://search.yahoo.com/mrss/", "atom": "http://www.w3.org/2005/Atom"}
+    if root.tag.endswith("feed"):
+        for e in root.findall("atom:entry", ns)[:8]:
+            title = clean(e.findtext("atom:title", "", ns))
+            link_el = e.find("atom:link[@rel=\"alternate\"]", ns)
+            if link_el is None:
+                link_el = e.find("atom:link", ns)
+            url = link_el.attrib.get("href", "") if link_el is not None else ""
+            raw = e.findtext("atom:content", "", ns)
+            if not raw:
+                raw = e.findtext("atom:summary", "", ns)
+            m = re.search(r"<img[^>]+src=[\x27\"](https://[^\x27\"]+)", raw)
+            img = html.unescape(m.group(1)) if m else None
+            dt_txt = e.findtext("atom:published", "", ns)
+            if not dt_txt:
+                dt_txt = e.findtext("atom:updated", "", ns)
+            ts = parse_dt(dt_txt)
+            summ_raw = e.findtext("atom:summary", "", ns)
+            summ = clip(clean(summ_raw if summ_raw else raw))
+            if title and url:
+                out.append({"title": title, "url": url, "source": source_name, "cat": cat, "image": img, "ts": ts, "summary": summ})
+    else:
+        for it in root.findall("./channel/item")[:8]:
+            title = clean(it.findtext("title", ""))
+            url = (it.findtext("link", "") or "").strip()
+            img = None
+            thumbs = it.findall("media:thumbnail", ns) + it.findall("media:content", ns)
+            best_w = -1
+            for t in thumbs:
+                u = t.attrib.get("url", "")
+                w = int(t.attrib.get("width", "0") or 0)
+                if u.startswith("https://") and w >= best_w:
+                    best_w = w
+                    img = u
+            if not img:
+                enc = it.find("enclosure")
+                if enc is not None and (enc.attrib.get("type", "").startswith("image/")):
+                    u = enc.attrib.get("url", "")
+                    if u.startswith("https://"):
+                        img = u
+            if img and "ichef.bbci.co.uk/ace/standard/240/" in img:
+                img = img.replace("/240/", "/480/")
+            ts = parse_dt(it.findtext("pubDate", ""))
+            summ = clip(clean(it.findtext("description", "")))
+            if title and url:
+                out.append({"title": title, "url": url, "source": source_name, "cat": cat, "image": img, "ts": ts, "summary": summ})
+    return out
+
+def fetch_hn():
+    d = json.loads(fetch("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=10"))
+    out = []
+    for h in d.get("hits", []):
+        u = h.get("url") or ("https://news.ycombinator.com/item?id=" + str(h.get("objectID", "")))
+        pts = h.get("points", 0)
+        cmts = h.get("num_comments", 0)
+        out.append({
+            "title": h.get("title", ""),
+            "url": u,
+            "source": "Hacker News",
+            "cat": "hn",
+            "image": None,
+            "ts": parse_dt(h.get("created_at", "")),
+            "summary": str(pts) + " pts · " + str(cmts) + " comments"
+        })
+    return out
+
+def fetch_space():
+    d = json.loads(fetch("https://api.spaceflightnewsapi.net/v4/articles/?limit=6"))
+    out = []
+    for a in d.get("results", []):
+        img = a.get("image_url")
+        if img and not img.startswith("https://"):
+            img = None
+        out.append({
+            "title": a.get("title", ""),
+            "url": a.get("url", ""),
+            "source": a.get("news_site", "Spaceflight"),
+            "cat": "science",
+            "image": img,
+            "ts": parse_dt(a.get("published_at", "")),
+            "summary": clip(clean(a.get("summary", "")))
+        })
+    return out
+
+jobs = [
+    lambda: parse_rss(fetch("https://feeds.bbci.co.uk/news/world/rss.xml"), "BBC World", "world"),
+    lambda: parse_rss(fetch("https://www.theguardian.com/world/rss"), "The Guardian", "world"),
+    lambda: parse_rss(fetch("https://feeds.bbci.co.uk/news/technology/rss.xml"), "BBC Tech", "tech"),
+    lambda: parse_rss(fetch("https://www.theverge.com/rss/index.xml"), "The Verge", "tech"),
+    lambda: parse_rss(fetch("https://feeds.arstechnica.com/arstechnica/index"), "Ars Technica", "tech"),
+    lambda: parse_rss(fetch("https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"), "BBC Science", "science"),
+    fetch_space,
+    fetch_hn,
+]
+
+items = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    for f in [ex.submit(fn) for fn in jobs]:
+        try:
+            items.extend(f.result())
+        except Exception:
+            pass
+
+seen = set()
+dedup = []
+for x in sorted(items, key=lambda i: i.get("ts", 0), reverse=True):
+    k = x.get("title", "").lower()
+    if k and k not in seen:
+        seen.add(k)
+        dedup.append(x)
+
+print(json.dumps({"items": dedup[:40]}))
+'
+  """) every 15m json timeout 20s status
+
+  source sys = cmd("""
+    python3 -c '
+import json, subprocess, os, re
+
+mem = {}
+with open("/proc/meminfo") as f:
+    for line in f:
+        k, v = line.split(":", 1)
+        mem[k] = int(v.strip().split()[0]) * 1024
+mem_total = mem.get("MemTotal", 0)
+mem_avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+mem_used = max(0, mem_total - mem_avail)
+mem_pct = round(mem_used / mem_total * 100, 1) if mem_total else 0.0
+
+st = os.statvfs("/")
+disk_total = st.f_blocks * st.f_frsize
+disk_free = st.f_bavail * st.f_frsize
+disk_used = max(0, disk_total - disk_free)
+disk_pct = round(disk_used / disk_total * 100, 1) if disk_total else 0.0
+
+with open("/proc/uptime") as f:
+    up_sec = int(float(f.read().split()[0]))
+
+cores = os.cpu_count() or 1
+ps_out = subprocess.check_output(["ps", "-eo", "pid,ppid,pcpu,pmem,etimes,comm,args", "--no-headers", "--sort=-pcpu"], text=True)
+agent_names = {"agy", "claude", "codex", "opencode", "gemini", "aider", "goose"}
+skip_comms = {"ps", "libproot.so"}
+my_pid = str(os.getpid())
+
+procs = []
+agents = []
+seen_ppid = set()
+total_cpu = 0.0
+
+for line in ps_out.splitlines():
+    parts = line.strip().split(None, 6)
+    if len(parts) < 6: continue
+    pid, ppid, pcpu, pmem, etimes, comm = parts[0], parts[1], float(parts[2]), float(parts[3]), int(parts[4]), parts[5]
+    args = parts[6] if len(parts) > 6 else comm
+    if pid == my_pid or comm in skip_comms:
+        continue
+    total_cpu += pcpu
+    if len(procs) < 4:
+        procs.append({"pid": pid, "name": comm, "cpu": pcpu, "mem": pmem})
+    if comm in agent_names:
+        if pid in seen_ppid and "/latest/" in args:
+            continue
+        seen_ppid.add(ppid)
+        note = ""
+        m = re.search(r"(?:^|\s)-i\s+(.+)$", args)
+        if m:
+            note = m.group(1).strip()
+        elif "serve" in args:
+            note = "serve"
+        elif "/latest/" in args:
+            note = "session"
+        else:
+            tail = args.split(comm, 1)[-1].strip()
+            note = tail if tail else "interactive"
+        if len(note) > 44:
+            note = note[:43] + "…"
+        agents.append({"pid": pid, "name": comm, "cpu": pcpu, "mem": pmem, "up": etimes, "note": note})
+
+cpu_pct = round(min(100.0, total_cpu / cores), 1)
+print(json.dumps({
+    "cpu": cpu_pct,
+    "cores": cores,
+    "memUsed": mem_used,
+    "memTotal": mem_total,
+    "memPct": mem_pct,
+    "diskUsed": disk_used,
+    "diskTotal": disk_total,
+    "diskPct": disk_pct,
+    "uptime": up_sec,
+    "procs": procs,
+    "agents": agents
+}))
+'
+  """) every 15s json timeout 5s
+
+  source pending = cmd("""
+    t=/tmp/owl-discover-updates
+    mkdir -p "$t"
+    ln -sfn /var/lib/pacman/local "$t/local"
+    pacman -Sy --dbpath "$t" --logfile /dev/null >/dev/null 2>&1 || { echo error; exit; }
+    pacman -Qu --dbpath "$t"
+  """) every 6h timeout 60s
+
+  state tab = "all"
+  state showAll = false
+  state showForecast = false
+
+  let hour = num(fmtTime(now, "H"))
+  let minute = hour * 60 + num(fmtTime(now, "m"))
+  let greeting = hour < 5 ? "good night" : hour < 12 ? "good morning" : hour < 18 ? "good afternoon" : "good evening"
+  let cur = wx.current_condition[0]
+  let day = wx.weather[0]
+  let place = wx.nearest_area[0].areaName[0].value
+  let sun = [day.astronomy[0].sunrise, day.astronomy[0].sunset]
+    .map(s => match(s ?? "", "(\\d+):(\\d+) (AM|PM)"))
+    .map(t => t == null ? null : (num(t[0]) % 12 + (t[2] == "PM" ? 12 : 0)) * 60 + num(t[1]))
+  let night = sun[0] != null && (minute < sun[0] || minute >= sun[1])
+  let sky = contains(["113", "116"], cur.weatherCode) ? (night ? blue : yellow) : foreground
+  let steps = flatten(range(2).map(i => (wx.weather[i].hourly ?? []).map(h => {
+    hr: i * 24 + num(h.time) / 100,
+    t: num(h.tempC),
+    rain: num(h.chanceofrain),
+    code: h.weatherCode
+  }))).filter(s => s.hr > hour - 3).take(5)
+
+  let playing = m != null && m.available != false && m.title != null
+  let cpuHist = history(sys.cpu, 36) persist
+
+  let allStories = feed != null && feed.ok ? (feed.out.items ?? []) : []
+  let filtered = tab == "all" ? allStories : allStories.filter(s => s.cat == tab)
+  let limit = showAll ? 16 : 7
+  let visibleStories = filtered.take(limit)
+  let hero = first(visibleStories)
+  let restStories = drop(visibleStories, 1)
+
+  let updList = pending == null || pending == "error" ? null : lines(pending).filter(l => l != "").map(l => words(l)[0])
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+
+  let cardBg = alpha(surface, 0.58)
+  let cardBorder = alpha(foreground, 0.09)
+  let pillBg = alpha(surface, 0.65)
+
+  background: linear(0, 0, 0, 1, [alpha(background, 0.90), alpha(background, 0.62), alpha(background, 0.88)])
+  padding: 0
+
+  component TabPill(label, id) {
+    let active = tab == id
+    Text {
+      text: label
+      style: small
+      bold: active
+      color: active ? background : foreground
+      padding: [11, 6]
+      background: active ? accent : pillBg
+      radius: 16 * corners
+      border: active ? 0 : 1
+      borderColor: cardBorder
+      onTap: { haptic("light"); tab = id; showAll = false }
+    }
+  }
+
+  component StatusChip(label, tint = foreground) {
+    Text {
+      text: label
+      style: label
+      color: tint
+      maxLines: 1
+      padding: [10, 5]
+      background: pillBg
+      radius: 14 * corners
+      border: 1
+      borderColor: cardBorder
+    }
+  }
+
+  component Header() {
+    Column {
+      gap: 12
+
+      // At a Glance row: greeting + time/date on left, weather pill on right
+      Row {
+        gap: 12
+        align: center
+        Column {
+          gap: 2
+          weight: 1
+          Text { text: greeting; style: label; color: accent }
+          Row {
+            gap: 8
+            align: bottom
+            Text { spans: [fmtTime(now, "HH"), {text: ":", color: accent}, fmtTime(now, "mm")]; fontSize: 34; fontWeight: 300; letterSpacing: -1 }
+            Text { text: fmtTime(now, "EEE, MMM d"); style: body; color: muted; maxLines: 1 }
+          }
+        }
+        if cur != null {
+          Row {
+            gap: 8
+            align: center
+            padding: [12, 8]
+            frost: 20
+            background: cardBg
+            radius: 16 * corners
+            border: 1
+            borderColor: cardBorder
+            onTap: { haptic("light"); showForecast = !showForecast }
+            Text { text: weatherIcon(cur.weatherCode, night); font: icon; fontSize: 24; color: sky }
+            Column {
+              gap: 0
+              Text { text: "${cur.temp_C}°"; style: title; maxLines: 1 }
+              Text { text: lower(place ?? ""); style: label; color: muted; maxLines: 1 }
+            }
+          }
+        }
+      }
+
+      if showForecast && cur != null {
+        Column {
+          gap: 10
+          padding: 14
+          frost: 20
+          background: cardBg
+          radius: 16 * corners
+          border: 1
+          borderColor: cardBorder
+          onTap: url("https://www.yr.no/en/forecast/daily-table/${wx.nearest_area[0].latitude},${wx.nearest_area[0].longitude}")
+          Row {
+            align: center
+            Text { text: "${lower(trim(cur.weatherDesc[0].value))} · feels ${cur.FeelsLikeC}°"; style: small; weight: 1; maxLines: 1 }
+            Text { text: "↑${day.maxtempC}° ↓${day.mintempC}°"; style: small; color: muted; maxLines: 1 }
+          }
+          Row {
+            gap: 4
+            for s in steps key s.hr {
+              Column {
+                gap: 2
+                weight: 1
+                align: center
+                Text { text: s.hr <= hour ? "now" : pad(s.hr % 24, 2, "0"); style: label; color: muted; align: center }
+                Text { text: weatherIcon(s.code, sun[0] != null && (s.hr % 24 * 60 < sun[0] || s.hr % 24 * 60 >= sun[1])); font: icon; fontSize: 18; align: center }
+                Text { text: "${s.t}°"; style: small; align: center }
+              }
+            }
+          }
+        }
+      }
+
+      // Web search bar pill
+      Row {
+        gap: 6
+        align: center
+        padding: [14, 6]
+        frost: 24
+        background: cardBg
+        radius: 26 * corners
+        border: 1
+        borderColor: cardBorder
+        Box {
+          size: 28
+          padding: 3
+          onTap: url("https://www.google.com")
+          Canvas {
+            circle(9.5, 9.5, 6, stroke: accent, width: 2)
+            line(14, 14, 19.5, 19.5, stroke: accent, width: 2.2, cap: round)
+          }
+        }
+        Input {
+          placeholder: "Search the web…"
+          clear: true
+          underline: false
+          weight: 1
+          fontSize: 14
+          onSubmit: url("https://www.google.com/search?q=${replace(value, " ", "+")}")
+        }
+        Box {
+          size: 28
+          padding: 3
+          onTap: url("https://www.google.com/?voice=1")
+          Canvas {
+            rect(8, 2, 6, 10, radius: 3, fill: foreground)
+            arc(11, 10, 5.5, 90, 180, stroke: foreground, width: 1.6, cap: round)
+            line(11, 15.5, 11, 19, stroke: foreground, width: 1.6, cap: round)
+            line(8, 19, 14, 19, stroke: foreground, width: 1.6, cap: round)
+          }
+        }
+        Box {
+          size: 28
+          padding: 3
+          onTap: url("https://lens.google.com")
+          Canvas {
+            rect(2.5, 4.5, 17, 13, radius: 4, stroke: blue, width: 1.6)
+            circle(11, 11, 3, stroke: blue, width: 1.6)
+            circle(16, 14.5, 1.3, fill: blue)
+          }
+        }
+        Text { text: "✦"; fontSize: 16; color: magenta; padding: [6, 4]; onTap: url("https://gemini.google.com") }
+      }
+
+      // Compact quick-glance chips + media bar
+      Flow {
+        gap: 6
+        StatusChip {
+          label: bat.charging ? "⚡ ${bat.level}%" : "bat ${bat.level}%"
+          tint: bat.level < 20 && !bat.charging ? red : bat.charging ? green : foreground
+        }
+        if alarm.set {
+          Text {
+            text: "alarm ${fmtTime(alarm.time, "HH:mm")}"
+            style: label
+            color: accent
+            maxLines: 1
+            padding: [10, 5]
+            background: pillBg
+            radius: 14 * corners
+            border: 1
+            borderColor: cardBorder
+            onTap: androidApp(alarm.app)
+          }
+        }
+        if n.available && n.count > 0 {
+          Text {
+            text: "${n.count} alerts"
+            style: label
+            color: yellow
+            maxLines: 1
+            padding: [10, 5]
+            background: pillBg
+            radius: 14 * corners
+            border: 1
+            borderColor: cardBorder
+            onTap: notification("open", n.items[0].key)
+          }
+        }
+        Text {
+          text: "apps"
+          style: label
+          color: muted
+          maxLines: 1
+          padding: [10, 5]
+          background: pillBg
+          radius: 14 * corners
+          border: 1
+          borderColor: cardBorder
+          onTap: launcher("drawer")
+        }
+      }
+
+      if playing {
+        Row {
+          gap: 10
+          align: center
+          padding: [12, 9]
+          frost: 20
+          background: cardBg
+          radius: 16 * corners
+          border: 1
+          borderColor: cardBorder
+          onTap: media("open")
+          Box {
+            size: 40
+            radius: 8 * corners
+            clip: true
+            if m.art != null {
+              Image { src: m.art; fit: cover; fill: true }
+            } else {
+              Canvas { rect(0, 0, width, height, fill: linear(0, 0, width, height, [alpha(accent, 0.6), alpha(blue, 0.35)])) }
+            }
+          }
+          Column {
+            gap: 0
+            weight: 1
+            Text { text: m.title; style: small; bold: true; maxLines: 1 }
+            Text { text: m.artist ?? lower(m.app ?? ""); style: label; color: muted; maxLines: 1 }
+          }
+          Text {
+            text: m.playing == true ? "❚❚" : "▶"
+            style: small
+            bold: true
+            color: accent
+            padding: [10, 6]
+            onTap: media("toggle")
+          }
+        }
+      }
+    }
+  }
+
+  component DiscoverFeed() {
+    Column {
+      gap: 12
+
+      // Discover header + category filter tabs
+      Row {
+        align: center
+        Text { text: "DISCOVER"; style: label; color: accent; letterSpacing: 1.2; weight: 1 }
+        Text {
+          text: feed == null ? "loading…" : "refresh"
+          style: label
+          color: muted
+          padding: [6, 4]
+          onTap: { haptic("light"); refresh() }
+        }
+      }
+
+      Row {
+        gap: 6
+        scroll: true
+        TabPill { label: "For You"; id: "all" }
+        TabPill { label: "World"; id: "world" }
+        TabPill { label: "Tech"; id: "tech" }
+        TabPill { label: "Science"; id: "science" }
+        TabPill { label: "HN"; id: "hn" }
+      }
+
+      if feed == null {
+        Column {
+          gap: 6
+          padding: 18
+          frost: 20
+          background: cardBg
+          radius: 18 * corners
+          border: 1
+          borderColor: cardBorder
+          Text { text: "Loading your daily feed…"; style: body; color: muted }
+          Text { text: "Fetching BBC, The Guardian, Ars Technica, The Verge, Spaceflight & HN"; style: small; color: muted }
+        }
+      } else if len(visibleStories) == 0 {
+        Column {
+          gap: 8
+          padding: 18
+          frost: 20
+          background: cardBg
+          radius: 18 * corners
+          border: 1
+          borderColor: cardBorder
+          Text { text: "No stories loaded right now"; style: body; color: muted }
+          Button { text: "Retry"; onTap: refresh() }
+        }
+      } else {
+        // Hero Discover story card
+        if hero != null {
+          Column {
+            gap: 0
+            frost: 24
+            background: cardBg
+            radius: 20 * corners
+            border: 1
+            borderColor: cardBorder
+            clip: true
+            onTap: url(hero.url)
+            onLongPress: { haptic(); share(hero.url) }
+            if hero.image != null {
+              Box {
+                height: 162
+                fill: width
+                clip: true
+                Image { src: hero.image; fit: cover; fill: true }
+              }
+            }
+            Column {
+              gap: 6
+              padding: 14
+              Row {
+                gap: 6
+                align: center
+                Text { text: hero.source; style: label; bold: true; color: accent; maxLines: 1 }
+                Text { text: hero.ts > 0 ? "· ${fmtAgo(hero.ts, now)}" : ""; style: label; color: muted; weight: 1; maxLines: 1 }
+                Text { text: "↗"; style: label; color: muted }
+              }
+              Text { text: hero.title; fontSize: 17; fontWeight: 600; maxLines: 3 }
+              if hero.summary != "" {
+                Text { text: hero.summary; style: small; color: muted; maxLines: 2 }
+              }
+            }
+          }
+        }
+
+        // Story cards
+        for item in restStories key item.url {
+          Row {
+            gap: 12
+            align: center
+            padding: 13
+            frost: 20
+            background: cardBg
+            radius: 18 * corners
+            border: 1
+            borderColor: cardBorder
+            onTap: url(item.url)
+            onLongPress: { haptic(); share(item.url) }
+            Column {
+              gap: 5
+              weight: 1
+              Row {
+                gap: 6
+                align: center
+                Text { text: item.source; style: label; bold: true; color: accent; maxLines: 1 }
+                Text { text: item.ts > 0 ? "· ${fmtAgo(item.ts, now)}" : ""; style: label; color: muted; weight: 1; maxLines: 1 }
+              }
+              Text { text: item.title; fontSize: 14; fontWeight: 600; maxLines: 3 }
+              if item.image == null && item.summary != "" {
+                Text { text: item.summary; style: label; color: muted; maxLines: 1 }
+              }
+            }
+            if item.image != null {
+              Box {
+                size: 82
+                radius: 12 * corners
+                clip: true
+                Image { src: item.image; fit: cover; fill: true }
+              }
+            }
+          }
+        }
+
+        if len(filtered) > 7 {
+          Text {
+            text: showAll ? "Show fewer stories" : "More stories (${len(filtered) - 7} more)"
+            style: small
+            bold: true
+            color: accent
+            align: center
+            fill: width
+            padding: [0, 10]
+            background: pillBg
+            radius: 14 * corners
+            border: 1
+            borderColor: cardBorder
+            onTap: { haptic("light"); showAll = !showAll }
+          }
+        }
+      }
+    }
+  }
+
+  component LinuxMonitor() {
+    Column {
+      gap: 12
+
+      Row {
+        align: center
+        Text { text: "LINUX SYSTEM & AGENTS"; style: label; color: accent; letterSpacing: 1.2; weight: 1 }
+        if sys != null {
+          Text { text: "up ${fmtDuration(sys.uptime)}"; style: label; color: muted; maxLines: 1 }
+        }
+      }
+
+      // System vitals card
+      Column {
+        gap: 12
+        padding: 14
+        frost: 24
+        background: cardBg
+        radius: 18 * corners
+        border: 1
+        borderColor: cardBorder
+
+        Row {
+          gap: 10
+          // CPU
+          Column {
+            gap: 4
+            weight: 1
+            Text { text: "CPU"; style: label; color: muted }
+            Text {
+              text: sys == null ? "…" : "${round(sys.cpu)}%"
+              style: title
+              color: sys.cpu > 80 ? red : sys.cpu > 50 ? yellow : green
+            }
+            Progress { value: sys.cpu ?? 0; fill: width; height: 4; color: sys.cpu > 80 ? red : accent; track: alpha(foreground, 0.14) }
+            Text { text: sys == null ? "…" : "${sys.cores ?? 8} cores"; style: label; color: muted; maxLines: 1 }
+          }
+          // RAM
+          Column {
+            gap: 4
+            weight: 1
+            Text { text: "MEMORY"; style: label; color: muted }
+            Text {
+              text: sys == null ? "…" : "${round(sys.memPct)}%"
+              style: title
+              color: sys.memPct > 85 ? red : foreground
+            }
+            Progress { value: sys.memPct ?? 0; fill: width; height: 4; color: sys.memPct > 85 ? red : blue; track: alpha(foreground, 0.14) }
+            Text { text: sys == null ? "…" : "${fmtBytes(sys.memUsed)} / ${fmtBytes(sys.memTotal)}"; style: label; color: muted; maxLines: 1 }
+          }
+          // DISK
+          Column {
+            gap: 4
+            weight: 1
+            Text { text: "DISK /"; style: label; color: muted }
+            Text {
+              text: sys == null ? "…" : "${round(sys.diskPct)}%"
+              style: title
+              color: sys.diskPct > 90 ? red : foreground
+            }
+            Progress { value: sys.diskPct ?? 0; fill: width; height: 4; color: sys.diskPct > 90 ? red : cyan; track: alpha(foreground, 0.14) }
+            Text { text: sys == null ? "…" : "${fmtBytes(sys.diskUsed)} / ${fmtBytes(sys.diskTotal)}"; style: label; color: muted; maxLines: 1 }
+          }
+        }
+
+        if len(cpuHist) > 1 {
+          Sparkline { values: cpuHist; min: 0; max: 100; fill: width; height: 32; color: accent; area: true }
+        }
+
+        // Top processes + quick actions
+        if sys != null && len(sys.procs) > 0 {
+          Column {
+            gap: 4
+            Text { text: "TOP PROCESSES"; style: label; color: muted }
+            for p in sys.procs key p.pid {
+              Row {
+                gap: 8
+                align: center
+                Text { text: p.name; style: small; font: mono; weight: 1; maxLines: 1 }
+                Text { text: "${p.cpu}% cpu"; style: label; font: mono; color: p.cpu > 40 ? yellow : foreground; width: 68; align: end }
+                Text { text: "${p.mem}% mem"; style: label; font: mono; color: muted; width: 68; align: end }
+              }
+            }
+          }
+        }
+
+        Row {
+          gap: 8
+          Button { text: "btop"; onTap: terminal("btop", "btop") }
+          Button { text: "shell"; color: muted; onTap: terminal("", "arch") }
+          if updList != null {
+            Button {
+              text: len(updList) == 0 ? "arch current" : "${len(updList)} updates"
+              color: len(updList) > 0 ? yellow : green
+              onTap: terminal("pacman -Syu", "updates")
+            }
+          }
+        }
+      }
+
+      // Coding Agents Monitor Card
+      Column {
+        gap: 10
+        padding: 14
+        frost: 24
+        background: cardBg
+        radius: 18 * corners
+        border: 1
+        borderColor: cardBorder
+
+        Row {
+          align: center
+          Text { text: "CODING AGENTS"; style: label; color: muted; weight: 1 }
+          let activeCount = sys != null ? len(sys.agents ?? []) : 0
+          Text {
+            text: activeCount > 0 ? "● ${activeCount} active" : "idle"
+            style: label
+            color: activeCount > 0 ? green : muted
+            maxLines: 1
+          }
+        }
+
+        // Live running agent processes
+        if sys != null && len(sys.agents ?? []) > 0 {
+          Column {
+            gap: 6
+            for a in (sys.agents ?? []).take(6) key a.pid {
+              Row {
+                gap: 8
+                align: center
+                padding: [10, 7]
+                background: alpha(background, 0.45)
+                radius: 10 * corners
+                Text { text: "●"; fontSize: 10; color: green }
+                Column {
+                  gap: 0
+                  weight: 1
+                  Text { text: a.name; style: small; bold: true; font: mono; maxLines: 1 }
+                  if a.note != "" {
+                    Text { text: a.note; style: label; color: muted; maxLines: 1 }
+                  }
+                }
+                Column {
+                  gap: 0
+                  align: end
+                  Text { text: "${a.cpu}% cpu · ${a.mem}%"; style: label; font: mono; color: a.cpu > 25 ? yellow : foreground; maxLines: 1 }
+                  Text { text: fmtDuration(a.up); style: label; color: muted; maxLines: 1 }
+                }
+              }
+            }
+          }
+        } else {
+          Text { text: "No active agent processes running right now"; style: small; color: muted }
+        }
+
+        // Installed agents quick-launch row
+        if len(ag.installed) > 0 {
+          Flow {
+            gap: 8
+            for a in ag.installed key a.bin {
+              Row {
+                gap: 6
+                align: center
+                padding: [10, 6]
+                background: pillBg
+                radius: 12 * corners
+                border: 1
+                borderColor: cardBorder
+                onTap: open(a.key)
+                Image { src: a.icon; size: 18 }
+                Text { text: a.name; style: small; maxLines: 1 }
+              }
+            }
+            Text {
+              text: "manage"
+              style: small
+              color: muted
+              padding: [10, 6]
+              background: pillBg
+              radius: 12 * corners
+              border: 1
+              borderColor: cardBorder
+              onTap: launcher("agents")
+            }
+          }
+        } else {
+          Button { text: "install coding agents"; onTap: launcher("agents") }
+        }
+      }
+    }
+  }
+
+  Box {
+    fill: true
+
+    if wide {
+      Row {
+        gap: 18
+        fill: true
+        padding: [20, 12, 20, 0]
+        Column {
+          gap: 16
+          weight: 1
+          fill: height
+          scroll: true
+          Header { }
+          LinuxMonitor { }
+          Spacer { height: screenInset + 12 }
+        }
+        Column {
+          gap: 14
+          weight: 1.25
+          fill: height
+          scroll: true
+          onPull: refresh()
+          DiscoverFeed { }
+          Spacer { height: screenInset + 12 }
+        }
+      }
+    } else {
+      Column {
+        gap: 18
+        fill: true
+        scroll: true
+        onPull: refresh()
+        padding: [16, 10, 16, 0]
+        Header { }
+        DiscoverFeed { }
+        LinuxMonitor { }
+        Spacer { height: screenInset + 12 }
+      }
+    }
+  }
+}

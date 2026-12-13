@@ -229,6 +229,8 @@ Item {
       if (name === "screenTop" || name === "screenLeft" || name === "screenRight") return 0
       // Omarchy's corners are square.
       if (name === "corners") return 0
+      // A desktop's screen has no rounded corners to follow (owl 31).
+      if (name === "screenRadius") return 0
       // The board's gaps and borders, and its tiles' glass (owl 12 and 13).
       if (name === "gapsIn" || name === "gapsOut" || name === "borderWidth" || name === "tileOpacity" || name === "tileFrost")
         return root.host[name]
@@ -237,6 +239,9 @@ Item {
     act: function(name, args) { root.act(name, args) },
     runInto: function(command, slot) { root.runInto(command, slot) },
     post: function(url, body, headers, slot, method, pin) { root.post(url, body, headers, slot, method, pin) },
+    pickImagesInto: function(slot, many) {
+      root.report((many ? "pickImages()" : "pickImage()") + " picks photos on the phone, which this shell does not have")
+    },
     report: function(message) { root.report(message) },
     changed: function() { root.changed() }
   })
@@ -351,11 +356,19 @@ Item {
     root.fontLoaders[name] = loader
     var load = function(file) {
       if (file) loader.source = file
-      else root.report("can't load the font " + url.slice(0, 80))
+      else root.report("can't load the font " + root.fontWhere(url))
       root.fontsLoaded++
     }
     if (/^https?:\/\//i.test(url)) root.fetchFile(url, load, true)
     else load(url)
+  }
+
+  // Where a font that failed came from, as its errors file says it: a web
+  // font's origin only, as a failed source's, never its path or query.
+  function fontWhere(url) {
+    if (/^https?:\/\//i.test(url)) return "from " + (root.origin(url) || "a malformed URL")
+    if (/^data:/i.test(url)) return "embedded in the widget"
+    return "from a local file"
   }
 
   Component {
@@ -363,7 +376,7 @@ Item {
     FontLoader {
       property string from: ""
       onStatusChanged: {
-        if (status === FontLoader.Error) root.report("can't load the font " + from.slice(0, 80))
+        if (status === FontLoader.Error) root.report("can't load the font " + root.fontWhere(from))
         root.fontsLoaded++
       }
     }
@@ -410,11 +423,14 @@ Item {
   // The URL goes to curl on stdin, as http()'s do; files a week old are pruned.
   // curl runs in the background so that a widget that's gone, stopping this
   // script, stops it too: a plain child would go on without it.
+  // The answers can be a signed-in user's, so the cache is readable only by
+  // its owner: a 0700 folder (one an older version made too) of 0600 files.
   readonly property string fetchScript: [
     'f=$1',
+    'umask 077',
+    'mkdir -p "${f%/*}" && chmod 700 "${f%/*}" || exit 1',
     'if [[ -f $f && -n $(find "$f" -mmin -1440) ]]; then echo "$f"; exit; fi',
-    'mkdir -p "${f%/*}"',
-    'curl -sSfLg --proto =http,https --proto-redir =http,https --max-time 30 --max-filesize "$2" -o "$f.$$" -K - <&0 &',
+    'curl -q -sSfLg --proto =http,https --proto-redir =http,https --max-time 30 --max-filesize "$2" -o "$f.$$" -K - <&0 &',
     'c=$!',
     'trap \'kill $c 2>/dev/null; rm -f "$f.$$"; exit 1\' TERM',
     'if wait $c; then',
@@ -633,7 +649,7 @@ Item {
   function post(url, body, headers, slot, method, pin) {
     if (root.frameHeld("post")) return
     var json = Array.isArray(body) || body instanceof Map
-    var where = url.replace(/\?.*/, "?…")
+    var where = root.origin(url) || "a malformed URL"
     var typed = false
     for (var k in headers) if (k.toLowerCase() === "content-type") typed = true
     var sent = Object.assign({}, headers)
@@ -708,13 +724,15 @@ Item {
         for (var k in headers) if (k[0] !== "@") config.push("header = " + root.quote((k + ": " + headers[k]).replace(/[\r\n]/g, " ")))
       if (body !== null) config.push("data-raw = " + root.quote(body))
       // -g: a URL's [1-9] and {a,b} are its own, not a list of URLs to fetch.
-      var command = ["curl", "-sS", "-g", "--proto", "=http,https",
+      // -q, first: not the user's ~/.curlrc, whose location or headers would act
+      // before the checks here (redirectRefused, the same-origin header rule).
+      var command = ["curl", "-q", "-sS", "-g", "--proto", "=http,https",
         "-X", method, "--max-time", left.toFixed(3), "--max-filesize", String(root.maxAnswer),
         "-w", "\n%{http_code}\n%{redirect_url}", "-K", "-"]
       var call = httpCall.createObject(root, { command: command, config: config.join("\n") + "\n", done: function(exit, status, next, text, err) {
         if (exit !== 0) return done(exit === 28 ? 124 : 0, "", exit === 28 ? "timed out"
           : exit === 63 ? "answer over " + (root.maxAnswer >> 20) + " MB"
-          : err.replace(/^curl: \(\d+\) /, "").trim() || "curl exited " + exit)
+          : root.curlFailure(exit))
         if ([301, 302, 303, 307, 308].indexOf(status) < 0 || next === "") return done(status, text, "")
         if (redirects >= root.maxRedirects) return done(0, "", "too many redirects")
         // 303 asks for a GET, as 301 and 302 do for a POST; the others send the same again.
@@ -737,6 +755,17 @@ Item {
     if (body !== null && body !== "" && to !== root.origin(target))
       return "redirected to another server (" + to.replace(/^https?:\/\//, "") + "), which would get the request's body: not followed"
     return ""
+  }
+
+  // What a failed request lands in the widget's errors file as: never curl's own
+  // words, which can quote the URL and so a key in its path.
+  function curlFailure(exit) {
+    return exit === 6 ? "can't resolve the host"
+      : exit === 7 ? "can't connect"
+      : exit === 35 || exit === 60 ? "TLS handshake failed"
+      : exit === 52 ? "empty answer"
+      : exit === 56 ? "connection lost"
+      : "request failed (curl exited " + exit + ")"
   }
 
   // A URL's scheme, host and port, the port written out: "https://api.example.com:443".

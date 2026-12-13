@@ -1,0 +1,1078 @@
+face "old-style newspapers" {
+  // The day's curious news, tech news and the week's best reads, set as an old newspaper: «Қазақ» (Orenburg,
+  // 1913), «Алаш» (Tashkent, 1917), a Victorian London daily, Shanghai's 申報 (1872) or Tokyo's 東京日日新聞
+  // (1872). The buttons on top pick the paper and the language of the news: English, Russian or Kazakh.
+  meta { owl: 22; description: "Curious and tech news set as an old newspaper: Kazakh, Victorian London, Shanghai or Tokyo, in English, Russian or Kazakh"; version: "5.0"; license: "MIT"; category: "news" }
+  page: 0
+  edge: true
+
+  requires { pacman: ["python"] }
+
+  // The phone's language picks the news' language until a button does.
+  strings {
+    en { lang: "en" }
+    ru { lang: "ru" }
+    kk { lang: "kk" }
+  }
+
+  source now = clock every 1m
+  // Every language's three sections in one go, fetched side by side. English: Sky News' strange news, Ars
+  // Technica and Hacker News' best. Russian: tengrinews' curious page, 3DNews and Habr's weekly top. Kazakh:
+  // tengrinews' Kazakh curious page, 3DNews and Habr. Sad stories are left out of the curious ones.
+  source news = cmd("""
+    python3 - <<'EOF'
+    import re, json, html, gzip, urllib.request
+    import xml.etree.ElementTree as ET
+    from concurrent.futures import ThreadPoolExecutor
+    from email.utils import parsedate_to_datetime
+
+    def get(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        raw = urllib.request.urlopen(req, timeout=20).read()
+        return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+
+    sad = re.compile(r"умер|умерл|скончал|погиб|ушёл из жизни|ушел из жизни|ушла из жизни|смерт|убий|убит|трагед|траур|похорон|авари|ДТП|пожар|рак[аеоу]? |раком|онколог|болезн|больниц"
+                     r"|қайтыс|қаза |қаза тап|өлтір|өлім|жерле|апат|өрт|қайғы|ауру"
+                     r"|\bdie[sd]?\b|\bdead\b|death|killed|murder|funeral|\bcrash|cancer|tragedy|tragic|stabbed|shot\b", re.I)
+    clean = lambda s: html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s))).strip()
+    def quotes(s, lang):
+        return s if lang == "en" else re.sub(r'[“”"]([^“”"]*)[“”"]', r"«\1»", s)
+    def dots(text):
+        return text + "…" if text and not text.endswith((".", "!", "?", "»", "…", '"', "”")) else text
+    months = {
+        "ru": "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(),
+        "kk": "қаңтар ақпан наурыз сәуір мамыр маусым шілде тамыз қыркүйек қазан қараша желтоқсан".split(),
+        "en": "January February March April May June July August September October November December".split(),
+    }
+
+    def tengri(host, section, lang):
+        out = []
+        page = get("https://" + host + "/" + section + "/").decode("utf-8", "replace")
+        for b in re.split(r'<div class="content_main_item\s*">', page)[1:]:
+            m = re.search(r'content_main_item_title">\s*<a href="([^"]+)"[^>]*>(.*?)</a>', b, re.S)
+            if not m:
+                continue
+            a = re.search(r'main_item_announce">(.*?)</(?:div|span)>', b, re.S)
+            t = re.search(r'_meta">\s*<span>(.*?)</span>', b, re.S)
+            i = re.search(r'<img[^>]*src="(https://[^"]+)"', b)
+            title, text = quotes(clean(m.group(2)), lang), quotes(clean(a.group(1)), lang) if a else ""
+            if section == "curious" and sad.search(title + " " + text):
+                continue
+            link = m.group(1)
+            out.append({"title": title, "text": dots(text), "time": clean(t.group(1)) if t else "", "src": "Tengrinews",
+                        "img": i.group(1) if i else None, "link": link if link.startswith("http") else "https://" + host + link})
+        return out[:13]
+
+    # A feed's items in its own order: newest first for news, best first for a top.
+    def rss(url, name, lang, ranked=False, calm=False):
+        out = []
+        for it in ET.fromstring(get(url)).iter("item"):
+            d = it.findtext("description") or ""
+            img = None
+            for el in it:
+                if el.tag.split("}")[-1] in ("enclosure", "thumbnail", "content") and el.get("url") and (el.get("type") or el.get("medium") or "image").startswith("image"):
+                    img = el.get("url")
+                    break
+            if not img:
+                i = re.search(r'<img[^>]*src="(https://[^"]+)"', d)
+                img = i.group(1) if i else None
+            text = quotes(re.sub(r"\s*Читать (далее|дальше).*$", "", clean(d)), lang)
+            if text.startswith(("Article URL", "http")):
+                text = ""
+            if len(text) > 260:
+                text = text[:260].rsplit(" ", 1)[0].rstrip(",;:-— ") + "…"
+            title = quotes(clean(it.findtext("title") or ""), lang)
+            if calm and sad.search(title + " " + text):
+                continue
+            try:
+                t = parsedate_to_datetime(it.findtext("pubDate"))
+                when = "%d %s" % (t.day, months[lang][t.month - 1]) + ("" if ranked else " %02d:%02d" % (t.hour, t.minute))
+            except Exception:
+                when = ""
+            who = (it.findtext("{http://purl.org/dc/elements/1.1/}creator") or "").strip()
+            link = (it.findtext("link") or "").strip() if name != "Habr" else ""
+            row = {"title": title, "text": dots(text), "time": when,
+                   "src": name + (", " + who if who and ranked else ""),
+                   "img": img if img and img.startswith("https://") else None,
+                   "link": link or (it.findtext("guid") or "").strip()}
+            if ranked:
+                row["rank"] = len(out) + 1
+            out.append(row)
+        return out[:13]
+
+    jobs = {
+        "ru.curious": lambda: tengri("tengrinews.kz", "curious", "ru"),
+        "ru.it": lambda: rss("https://3dnews.ru/news/rss/", "3DNews", "ru"),
+        "ru.best": lambda: rss("https://habr.com/ru/rss/articles/top/weekly/?fl=ru", "Habr", "ru", ranked=True),
+        "kk.curious": lambda: tengri("kaz.tengrinews.kz", "curious", "kk"),
+        "en.curious": lambda: rss("https://feeds.skynews.com/feeds/rss/strange.xml", "Sky News", "en", calm=True),
+        "en.it": lambda: rss("https://feeds.arstechnica.com/arstechnica/index", "Ars Technica", "en"),
+        "en.best": lambda: rss("https://hnrss.org/best", "Hacker News", "en", ranked=True),
+    }
+    def run(f):
+        try:
+            return f()
+        except Exception:
+            return []
+    with ThreadPoolExecutor(8) as pool:
+        done = dict(zip(jobs, pool.map(run, jobs.values())))
+    res = {"ru": {}, "kk": {}, "en": {}}
+    for key, rows in done.items():
+        lang, sec = key.split(".")
+        res[lang][sec] = rows
+    # No Kazakh feed of tech news is kept up to date, so Kazakh readers get the Russian ones.
+    res["kk"]["it"] = res["ru"]["it"]
+    res["kk"]["best"] = res["ru"]["best"]
+    print(json.dumps(res, ensure_ascii=False))
+    EOF
+  """) every 30m json timeout 90s
+
+  state tab = 0 persist
+
+  // Which old paper the page is set as, picked with the buttons on top.
+  state look = 0 persist
+  // The news' language, "" until a button picks one: then the phone's, or English.
+  state lang = "" persist
+  let L = lang != "" ? lang : contains(["en", "ru", "kk"], str.lang) ? str.lang : "en"
+
+  // What's read in the reader's language whichever paper is open: the sections' names, the notes and,
+  // for the Shanghai and Tokyo papers, the lines under their names and their notices.
+  let texts = {
+    en: {
+      tabs: ["Curiosities", "Technology", "Hacker News"],
+      none: ["Nothing curious to report today.", "All quiet in the world of technology.", "Hacker News is silent today."],
+      loading: "The compositors are setting the type…", saysPre: "from", saysPost: "",
+      colophon: "Printed from Sky News, Ars Technica and Hacker News · pull down for a fresh edition",
+      cn: {sub: "SHEN BAO", cityR: "SHANGHAI", censor: "THE SHUN PAO · SHANGHAI NEWS", motto2: "all the news under heaven on a single sheet",
+           ads: ["The finest Fujian oolong, straight off the junk. The shop by Waibaidu Bridge.", "Pills for fever and dry cough. The pharmacy on Nanking Road, ask for the owner.", "Steamers to Ningbo daily, leaving the wharf before six."]},
+      jp: {sub: "TOKYO NICHI-NICHI", cityR: "TOKYO", censor: "THE TOKYO NICHI NICHI SHIMBUN", motto2: "civilization and enlightenment",
+           ads: ["Imported soap for face and hands, scented with rose. Ginza, the shop across the bridge.", "Rickshaws to Shimbashi station at any hour, five sen. Ask at the Asakusa gate.", "Fresh milk for your morning tea, delivered in bottles. The farm at Tsukiji."]}
+    },
+    ru: {
+      tabs: ["Диковины", "Техника", "Habr · неделя"],
+      none: ["Сегодня диковин нет.", "В мире техники сегодня тихо.", "Habr сегодня молчит."],
+      loading: "Наборщики складывают литеры…", saysPre: "по сообщению", saysPost: "",
+      colophon: "Набрано по Tengrinews, 3DNews и Habr · потяните вниз, чтобы обновить",
+      cn: {sub: "ШЭНЬ БАО", cityR: "ШАНХАЙ", censor: "THE SHUN PAO · ШАНХАЙСКИЕ ВЕСТИ", motto2: "все вести Поднебесной — на одном листе",
+           ads: ["Лучший улун из Фуцзяни, прямо с джонки. Лавка у моста Вайбайду.", "Пилюли от лихорадки и сухого кашля. Аптека на Нанкин-роуд, спросить хозяина.", "Пароходы до Нинбо ежедневно, отход с пристани в шестом часу."]},
+      jp: {sub: "ТОКИО НИТИ-НИТИ", cityR: "ТОКИО", censor: "THE TOKYO NICHI NICHI SHIMBUN", motto2: "просвещение и цивилизация",
+           ads: ["Заморское мыло для лица и рук, аромат розы. Гинза, лавка напротив моста.", "Рикши к вокзалу Симбаси в любой час, за пять сэн. Спросить у ворот Асакусы.", "Свежее молоко к утреннему чаю, доставка в бутылках. Ферма в Цукидзи."]}
+    },
+    kk: {
+      tabs: ["Қызық хабар", "Технология", "Habr · апта"],
+      none: ["Бүгін қызық хабар жоқ.", "Технология әлемі бүгін тыныш.", "Habr бүгін үнсіз."],
+      loading: "Әріп терушілер нөмірді теруде…", saysPre: "", saysPost: " хабарлайды",
+      colophon: "Tengrinews, 3DNews және Habr хабарлары бойынша басылды · жаңарту үшін төмен тартыңыз",
+      cn: {sub: "ШЭНЬ БАО", cityR: "ШАНХАЙ", censor: "THE SHUN PAO · ШАНХАЙ ХАБАРЛАРЫ", motto2: "Аспан асты елінің бар хабары — бір парақта",
+           ads: ["Фуцзяньның ең таңдаулы шайы, кемеден жаңа түскен. Вайбайду көпірінің жанындағы дүкен.", "Безгек пен құрғақ жөтелге қарсы дәрі. Нанкин көшесіндегі дәріхана.", "Нинбоға күн сайын кеме жүреді, айлақтан таңғы алтыда шығады."]},
+      jp: {sub: "ТОКИО НИТИ-НИТИ", cityR: "ТОКИО", censor: "THE TOKYO NICHI NICHI SHIMBUN", motto2: "ағарту және өркениет",
+           ads: ["Шетелдік иіс сабын, раушан иісті. Гинза, көпірдің қарсысындағы дүкен.", "Симбаси вокзалына кез келген уақытта рикша, бес сэн. Асакуса қақпасынан сұраңыз.", "Таңғы шайға жаңа сауылған сүт, шөлмекпен жеткіземіз. Цукидзидегі ферма."]}
+    }
+  }
+  let T = get(texts, L, texts.en)
+  // The Shanghai or Tokyo paper's lines in the reader's language; null for the others, which keep their own.
+  let X = look == 3 ? T.cn : look == 4 ? T.jp : null
+
+  let arabic = "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf"
+  let headline = "https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf"
+  let body = "https://raw.githubusercontent.com/google/fonts/main/ofl/oldstandardtt/OldStandard-Regular.ttf"
+  let bodyI = "https://raw.githubusercontent.com/google/fonts/main/ofl/oldstandardtt/OldStandard-Italic.ttf"
+  let bodyB = "https://raw.githubusercontent.com/google/fonts/main/ofl/oldstandardtt/OldStandard-Bold.ttf"
+  let gothic = "https://raw.githubusercontent.com/google/fonts/main/ofl/unifrakturmaguntia/UnifrakturMaguntia-Book.ttf"
+  let cjk = "https://raw.githubusercontent.com/google/fonts/main/ofl/zenoldmincho/ZenOldMincho-Black.ttf"
+
+  // The papers. Each sets its own paper and ink, masthead, ornament, emblem, section names and notices;
+  // the news under them is the same.
+  let styles = [
+    {
+      btn: "Қазақ", btnFont: bodyB,
+      paper: #efe5cc, paper2: #e4d3ab, ink: #2a1f14, faded: #6e5c44, rubric: #8b1e1e, stain: #b08a4e,
+      cityL: "ОРЫНБОР", since: "1913 жылдан шығады", cityR: "ОРЕНБУРГЪ",
+      name: "قازاق", nameFont: arabic, nameSize: 62, wideSize: 80,
+      sub: "Қ А З А Қ", censor: "ГАЗЕТА «КАЗАХЪ»",
+      motto: "حالىقتىڭ كوزى، قۇلاعى ھام ءتىلى", mottoFont: arabic, motto2: "газет — халықтың көзі, құлағы һәм тілі",
+      earTop: "Жұмасына", earBottom: "бір рет шығады",
+      terms: [["жылдығы", "4 сом"], ["жарты жылдығы", "2 сом 50 т."], ["жеке саны", "5 тиын"]],
+      issuePre: "№ ", issuePost: "", place: "Орынбор", lang: "kk", datePat: "d MMMM yyyy 'ж.', EEEE", dateFont: body,
+      emblem: "yurt", band: "horns", tabFont: arabic,
+      pInk: #3b2a17, pTone: #eadbb8, stamp: "ШҰҒЫЛ ХАБАР", vname: [],
+      tabs: [
+        {name: "Қызық хабар", top: "قىزىق حابار", cry: "ТАҢСЫҚ ХАБАР!", none: "Бүгін қызық оқиға болған жоқ."},
+        {name: "IT жаңалық", top: "تەحنيكا", cry: "ТЕХНИКА ӘЛЕМІНЕН", none: "Техника әлемі бүгін тыныш."},
+        {name: "Habr · апта", top: "حابر", cry: "АПТАНЫҢ ҮЗДІГІ", none: "Habr бүгін үнсіз."}
+      ],
+      loading: "Әріп терушілер нөмірді теруде…", saysPre: "", saysPost: " хабарлайды",
+      adLabel: "— хабарландыру —", adFont: headline,
+      ads: [
+        {head: "ҚЫМЫЗ!", text: "Жаңа сауылған, күнде таңертең. Сұраңыз: Жетісу, базар жанындағы ақ киіз үй."},
+        {head: "ЖАЗЫЛЫҢЫЗ!", text: "«Қазақ» газеті — жылдығы 4 сом, жарты жылдығы 2 сом 50 тиын. Адрес: Орынбор, «Қазақ» басқармасы."},
+        {head: "ТЕЛЕГРАФ", text: "Хабарыңызды сыммен жіберіңіз: шабарманнан да жылдам, бір сөзі — 5 тиын."},
+        {head: "КІТАП ДҮКЕНІ", text: "Абай өлеңдері, «Қырық мысал», оқу құралдары. Қала ортасында, сағат мұнарасының түбінде."},
+        {head: "«АЗАМАТ» СЕРІКТІГІ", text: "Газет ісіне жәрдем етем деушілер пай алып, серіктікке мүше бола алады. Орынбор, басқармаға жолығыңыз."}
+      ],
+      colophon: "Tengrinews, 3DNews және Habr хабарлары бойынша басылды · жаңарту үшін төмен тартыңыз"
+    },
+    {
+      btn: "Алаш", btnFont: bodyB,
+      paper: #e9e4d2, paper2: #d9d0b4, ink: #1d2430, faded: #58606c, rubric: #1f4e79, stain: #8f8a6a,
+      cityL: "ТАШКЕНТ", since: "1917 жылдан шығады", cityR: "ТАШКЕНТЪ",
+      name: "الاش", nameFont: arabic, nameSize: 66, wideSize: 84,
+      sub: "А Л А Ш", censor: "ГАЗЕТА «АЛАШЪ»",
+      motto: "الاش ۇرانى", mottoFont: arabic, motto2: "Алаш ұранды жалпы ұлт газеті",
+      earTop: "Аптасына", earBottom: "бір рет шығады",
+      terms: [["жылдығы", "6 сом"], ["алты айлығы", "3 сом 50 т."], ["жеке саны", "10 тиын"]],
+      issuePre: "№ ", issuePost: "", place: "Ташкент", lang: "kk", datePat: "d MMMM yyyy 'ж.', EEEE", dateFont: body,
+      emblem: "sun", band: "horns", tabFont: arabic,
+      pInk: #1b2a44, pTone: #e4e0cf, stamp: "ЖЕДЕЛ ХАТ", vname: [],
+      tabs: [
+        {name: "Ғажайып", top: "عاجايىپ", cry: "ҒАЖАЙЫП ХАБАР!", none: "Бүгін ғажайып хабар жоқ."},
+        {name: "Өнер-білім", top: "ونەر-ءبىلىم", cry: "ӨНЕР-БІЛІМ ЖАЙЫНАН", none: "Өнер-білім жағы бүгін тыныш."},
+        {name: "Habr · апта", top: "حابر", cry: "АПТАНЫҢ ТАҢДАУЛЫСЫ", none: "Habr бүгін үнсіз."}
+      ],
+      loading: "Баспахана нөмірді басып жатыр…", saysPre: "", saysPost: " жазады",
+      adLabel: "— жарнама —", adFont: headline,
+      ads: [
+        {head: "ОҚЫҢЫЗ!", text: "«Алаш» — ұлт ісін жазатын газет. Ташкент, Шайхантаур көшесі, басқарма."},
+        {head: "МЕКТЕП АШЫЛДЫ", text: "Жаңа әдіспен оқытатын мектепке шәкірт алынады. Оқу ақысы — айына 1 сом."},
+        {head: "САУДА ҮЙІ", text: "Шай, қант, мата, кебіс. Ауылға жөнелтеміз, бағасы арзан. Көкбазар, 12-дүкен."},
+        {head: "ЖАЗЫЛЫҢЫЗ!", text: "«Алаш» газеті — жылдығы 6 сом, алты айлығы 3 сом 50 тиын. Пошта арқылы жіберіледі."},
+        {head: "КІТАП", text: "«Маса», «Оян, қазақ!», жаңа әліппе. Ташкент, кітапхана «Ғылым» жанында."}
+      ],
+      colophon: "Tengrinews, 3DNews және Habr хабарлары бойынша басылды · жаңарту үшін төмен тартыңыз"
+    },
+    {
+      btn: "London", btnFont: bodyB,
+      paper: #ece7d9, paper2: #dcd4bf, ink: #151311, faded: #5d564c, rubric: #5a1a12, stain: #9b8b6c,
+      cityL: "LONDON", since: "Established 1821", cityR: "PRICE ONE PENNY",
+      name: "The Morning Courier", nameFont: gothic, nameSize: 31, wideSize: 50,
+      sub: "", censor: "AND GENERAL ADVERTISER",
+      motto: "Truth, Trade and the Telegraph", mottoFont: bodyI, motto2: "",
+      earTop: "Registered", earBottom: "at the G.P.O.",
+      terms: [["Yearly", "£1 10s."], ["Half-year", "15s."], ["Single copy", "1d."]],
+      issuePre: "No. ", issuePost: "", place: "London", lang: "en-GB", datePat: "EEEE, d MMMM yyyy", dateFont: body,
+      emblem: "crown", band: "rule", tabFont: bodyI,
+      pInk: #141210, pTone: #e9e4d6, stamp: "BY TELEGRAPH", vname: [],
+      tabs: [
+        {name: "Curiosities", top: "No. I", cry: "EXTRAORDINARY!", none: "Nothing curious to report today."},
+        {name: "Invention", top: "No. II", cry: "LATEST BY TELEGRAPH", none: "All quiet in the world of invention."},
+        {name: "Habr · Week", top: "No. III", cry: "THE WEEK'S FINEST", none: "Habr is silent today."}
+      ],
+      loading: "The compositors are setting the type…", saysPre: "from", saysPost: "",
+      adLabel: "— advertisements —", adFont: headline,
+      ads: [
+        {head: "DR. MORROW'S TONIC", text: "Cures languor, low spirits and the London fog. Of all chemists, 1s. 1½d. the bottle."},
+        {head: "SEA BATHING", text: "Brighton & back by the Saturday excursion train, third class 3s. Departs Victoria 8.15."},
+        {head: "TYPE-WRITERS", text: "The new machine writes faster than any clerk. Demonstrations daily, 14 Cheapside."},
+        {head: "ELECTRIC LIGHT", text: "Lamps fitted in town houses at moderate charge. Apply to the Strand Electric Co."},
+        {head: "SUBSCRIBE!", text: "The Morning Courier, delivered before breakfast. Yearly £1 10s., half-year 15s."}
+      ],
+      colophon: "Printed from Tengrinews, 3DNews and Habr · pull down for a fresh edition"
+    },
+    {
+      btn: "申報", btnFont: cjk,
+      paper: #f0e1c0, paper2: #e2cc9c, ink: #1a1410, faded: #6b5a43, rubric: #b3261e, stain: #b48a4a,
+      cityL: "上海", since: "同治壬申年創刊", cityR: "ШАНХАЙ",
+      name: "申 報", nameFont: cjk, nameSize: 60, wideSize: 78,
+      sub: "ШЭНЬ БАО", censor: "THE SHUN PAO · ШАНХАЙСКИЕ ВЕСТИ",
+      motto: "天下新聞 盡在一紙", mottoFont: cjk, motto2: "все вести Поднебесной — на одном листе",
+      earTop: "逐日", earBottom: "出版",
+      terms: [["零售", "八文"], ["月訂", "二百文"], ["年訂", "二千四百文"]],
+      issuePre: "第", issuePost: "號", place: "上海", lang: "zh-TW", datePat: "yyyy年M月d日 EEEE", dateFont: cjk,
+      emblem: "seal", band: "fret", tabFont: cjk,
+      pInk: #1a1410, pTone: #efdfbb, stamp: "號 外", vname: ["申", "報"],
+      tabs: [
+        {name: "Диковины", top: "趣聞", cry: "奇 聞", none: "Сегодня диковин нет."},
+        {name: "Техника", top: "科技", cry: "新 學", none: "В мире техники сегодня тихо."},
+        {name: "Habr · неделя", top: "一週精選", cry: "一 週 精 選", none: "Habr сегодня молчит."}
+      ],
+      loading: "Наборщики складывают литеры…", saysPre: "по сообщению", saysPost: "",
+      adLabel: "— 告 白 —", adFont: cjk,
+      ads: [
+        {head: "茶 葉", text: "Лучший улун из Фуцзяни, прямо с джонки. Лавка у моста Вайбайду."},
+        {head: "藥 房", text: "Пилюли от лихорадки и сухой кашель. Аптека на Нанкин-роуд, спросить хозяина."},
+        {head: "輪 船", text: "Пароходы до Нинбо ежедневно, отход с пристани в шестом часу."},
+        {head: "書 局", text: "Новые книги и карты, переводы с европейского. Улица Сымалу, под фонарём."},
+        {head: "申 報", text: "Подписка на месяц — двести вэней. Доставка к дому с утренним разносчиком."}
+      ],
+      colophon: "Набрано по Tengrinews, 3DNews и Habr · потяните вниз, чтобы обновить"
+    },
+    {
+      btn: "東京", btnFont: cjk,
+      paper: #f3ecdb, paper2: #e6dbc2, ink: #1b1b1f, faded: #5f5a55, rubric: #a3122a, stain: #a39272,
+      cityL: "東京", since: "明治五年創刊", cityR: "ТОКИО",
+      name: "東京日日新聞", nameFont: cjk, nameSize: 40, wideSize: 60,
+      sub: "ТОКИО НИТИ-НИТИ", censor: "THE TOKYO NICHI NICHI SHIMBUN",
+      motto: "文明開化", mottoFont: cjk, motto2: "просвещение и цивилизация",
+      earTop: "毎日", earBottom: "発行",
+      terms: [["一部", "一錢"], ["一ヶ月", "二十五錢"], ["一年", "三圓"]],
+      issuePre: "第", issuePost: "號", place: "東京", lang: "ja", datePat: "yyyy年M月d日 EEEE", dateFont: cjk,
+      emblem: "fuji", band: "waves", tabFont: cjk,
+      pInk: #1c2a52, pTone: #efe6cf, stamp: "號 外", vname: ["東", "京", "日", "日", "新", "聞"],
+      tabs: [
+        {name: "Курьёзы", top: "珍聞", cry: "珍 聞 奇 談", none: "Сегодня курьёзов нет."},
+        {name: "Техника", top: "技術", cry: "技 術 新 報", none: "В мире техники сегодня тихо."},
+        {name: "Habr · неделя", top: "週間精選", cry: "今 週 の 精 選", none: "Habr сегодня молчит."}
+      ],
+      loading: "Наборщики складывают литеры…", saysPre: "по сообщению", saysPost: "",
+      adLabel: "— 廣 告 —", adFont: cjk,
+      ads: [
+        {head: "石 鹸", text: "Заморское мыло для лица и рук, аромат розы. Гинза, лавка «Сисэйдо» напротив моста."},
+        {head: "人 力 車", text: "Рикши к вокзалу Симбаси в любой час, за пять сэн. Спросить у ворот Асакусы."},
+        {head: "牛 乳", text: "Свежее молоко к утреннему чаю, доставка в бутылках. Ферма в Цукидзи."},
+        {head: "活 版 印 刷 所", text: "Печатаем визитные карточки и объявления новым шрифтом. Кёбаси, 3-й квартал."},
+        {head: "東 京 日 日", text: "Подписка на месяц — двадцать пять сэн. Газета у дверей с рассветом."}
+      ],
+      colophon: "Набрано по Tengrinews, 3DNews и Habr · потяните вниз, чтобы обновить"
+    }
+  ]
+  let S = styles[look] ?? styles[0]
+  let paper = S.paper
+  let paper2 = S.paper2
+  let ink = S.ink
+  let faded = S.faded
+  let rubric = S.rubric
+
+  let keys = ["curious", "it", "best"]
+  let sec = S.tabs[tab] ?? S.tabs[0]
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+  let ncols = wide ? 3 : 2
+  let stories = get(get(news, L, {}), keys[tab] ?? "curious", [])
+  let lead = first(stories)
+  let rest = drop(stories, 1)
+  let issue = num(fmtTime(now, "D"))
+  let adN = issue % (X != null ? 3 : len(S.ads))
+  let ad = S.ads[adN]
+  let adText = X != null ? X.ads[adN] : ad.text
+  let sub = X != null ? X.sub : S.sub
+  let motto2 = X != null ? X.motto2 : S.motto2
+  let censor = X != null ? X.censor : S.censor
+
+  background: linear(0, 0, 1, 1, [paper, paper2, paper])
+  padding: 0
+
+  // A rule across the page: thick over thin, as old papers framed their mastheads.
+  component Rule(heavy = false) {
+    Column {
+      gap: 2
+      fill: width
+      Box { height: heavy ? 3 : 1; fill: width; background: ink }
+      if heavy { Box { height: 1; fill: width; background: ink } }
+    }
+  }
+
+  // A band of қошқар мүйіз, the ram's-horn curl of Kazakh ornament, repeated across the page.
+  component Horns() {
+    Canvas {
+      height: 22
+      fill: width
+      let u = 26
+      let n = floor(width / u)
+      let x0 = (width - n * u) / 2
+      line(0, 1, width, 1, stroke: ink, width: 1)
+      line(0, height - 1, width, height - 1, stroke: ink, width: 1)
+      for i in range(n) {
+        let cx = x0 + i * u + u / 2
+        let cy = 9
+        let r = 4.5
+        line(cx, cy, cx, height - 4, stroke: rubric, width: 1.6)
+        arc(cx - r, cy, r, 90, -270, stroke: rubric, width: 1.6, cap: round)
+        arc(cx + r, cy, r, 270, 270, stroke: rubric, width: 1.6, cap: round)
+        circle(cx - r, cy + 1, 1.4, color: rubric)
+        circle(cx + r, cy + 1, 1.4, color: rubric)
+        path([[x0 + i * u, height / 2], [x0 + i * u + 2.5, height / 2 - 2.5], [x0 + i * u + 5, height / 2], [x0 + i * u + 2.5, height / 2 + 2.5]], closed: true, fill: ink)
+      }
+    }
+  }
+
+  // A thin divider with a diamond in the middle.
+  component Diamond() {
+    Canvas {
+      height: 9
+      fill: width
+      let m = width / 2
+      let y = height / 2
+      line(0, y, m - 16, y, stroke: alpha(ink, 0.55), width: 1)
+      line(m + 16, y, width, y, stroke: alpha(ink, 0.55), width: 1)
+      path([[m - 4, y], [m, y - 4], [m + 4, y], [m, y + 4]], closed: true, fill: rubric)
+      circle(m - 10, y, 1.3, color: ink)
+      circle(m + 10, y, 1.3, color: ink)
+    }
+  }
+
+  // Киіз үй, the emblem «Қазақ» carried on its masthead: dome, roof poles, lattice wall and a door.
+  component Yurt(w = 76) {
+    Canvas {
+      width: w
+      height: w * 0.84
+      let k = w / 76
+      let top = 12 * k
+      let eave = 34 * k
+      let base = 58 * k
+      let l = 6 * k
+      let r = 70 * k
+      let m = w / 2
+      // The dome and the wall under it.
+      path([[l, eave], [l + 8 * k, eave - 12 * k], [m - 11 * k, top], [m + 11 * k, top], [r - 8 * k, eave - 12 * k], [r, eave]], closed: true, fill: alpha(ink, 0.08), stroke: ink, width: 1.6)
+      path([[l, eave], [l, base], [r, base], [r, eave]], stroke: ink, width: 1.6)
+      // Шаңырақ on top, and the уық poles running down from it.
+      arc(m, top, 9 * k, 270, 180, stroke: ink, width: 1.6)
+      arc(m, top, 5 * k, 270, 180, stroke: ink, width: 0.8)
+      for i in range(9) {
+        let t = i / 8
+        line(m - 11 * k + t * 22 * k, top, l + t * (r - l), eave, stroke: alpha(ink, 0.6), width: 0.8)
+      }
+      // The band that girds the roof, in rubric.
+      line(l, eave, r, eave, stroke: rubric, width: 2.4)
+      line(l + 1, eave + 4 * k, r - 1, eave + 4 * k, stroke: ink, width: 0.8)
+      // Кереге, the lattice wall.
+      for i in range(7) {
+        let x = l + i * (r - l - 20 * k) / 6
+        line(x, eave + 4 * k, x + 20 * k, base, stroke: alpha(ink, 0.6), width: 0.8)
+        line(x + 20 * k, eave + 4 * k, x, base, stroke: alpha(ink, 0.6), width: 0.8)
+      }
+      // The door, and the ground it stands on.
+      rect(m - 7 * k, eave + 2 * k, 14 * k, base - eave - 2 * k, color: paper)
+      rect(m - 7 * k, eave + 2 * k, 14 * k, base - eave - 2 * k, stroke: ink, width: 1.6)
+      rect(m - 4 * k, eave + 5 * k, 8 * k, base - eave - 5 * k, color: rubric)
+      line(0, base, w, base, stroke: ink, width: 2)
+      line(4 * k, base + 3 * k, w - 4 * k, base + 3 * k, stroke: ink, width: 0.8)
+    }
+  }
+
+  // A band of 回 frets, the meander of old Chinese borders.
+  component Fret() {
+    Canvas {
+      height: 22
+      fill: width
+      let u = 20
+      let n = floor(width / u)
+      let x0 = (width - n * u) / 2
+      line(0, 1, width, 1, stroke: ink, width: 1)
+      line(0, height - 1, width, height - 1, stroke: ink, width: 1)
+      for i in range(n) {
+        let x = x0 + i * u + 2
+        path([[x, height - 4], [x, 4], [x + 15, 4], [x + 15, height - 4], [x + 5, height - 4], [x + 5, 9], [x + 10, 9], [x + 10, height - 9]], stroke: rubric, width: 1.6)
+      }
+    }
+  }
+
+  // Seigaiha, the overlapping waves of Japanese pattern.
+  component Waves() {
+    Canvas {
+      height: 22
+      fill: width
+      clip: true
+      let u = 20
+      let n = floor(width / u) + 2
+      line(0, 1, width, 1, stroke: ink, width: 1)
+      for row in range(2) {
+        for i in range(n) {
+          let cx = i * u + (row == 0 ? u / 2 : 0)
+          let cy = row == 0 ? 14 : 22
+          circle(cx, cy, 9.5, color: paper)
+          arc(cx, cy, 9.5, 180, 180, stroke: rubric, width: 1.2)
+          arc(cx, cy, 6.3, 180, 180, stroke: rubric, width: 1)
+          arc(cx, cy, 3.2, 180, 180, stroke: rubric, width: 0.8)
+        }
+      }
+      line(0, height - 0.5, width, height - 0.5, stroke: ink, width: 1)
+    }
+  }
+
+  // A plain Victorian rule: thick over thin, a small cross set in the middle.
+  component VRule() {
+    Canvas {
+      height: 14
+      fill: width
+      let m = width / 2
+      line(0, 3, width, 3, stroke: ink, width: 2.2)
+      line(0, 7, m - 14, 7, stroke: ink, width: 0.8)
+      line(m + 14, 7, width, 7, stroke: ink, width: 0.8)
+      line(0, 11, width, 11, stroke: ink, width: 0.8)
+      path([[m - 6, 7], [m, 2], [m + 6, 7], [m, 12]], closed: true, fill: ink)
+    }
+  }
+
+  // The band between parts of the page, as the open paper draws it.
+  component Band() {
+    Column {
+      fill: width
+      gap: 0
+      if S.band == "fret" {
+        Fret { }
+      } else if S.band == "waves" {
+        Waves { }
+      } else if S.band == "rule" {
+        VRule { }
+      } else {
+        Horns { }
+      }
+    }
+  }
+
+  // A sun of the steppe: a ring of long and short rays round a disc with a ram's-horn heart.
+  component Sun(w = 76) {
+    Canvas {
+      width: w
+      height: w * 0.84
+      let cx = w / 2
+      let cy = w * 0.42
+      let r = w * 0.16
+      for i in range(24) {
+        let a = rad(i * 15)
+        let l = i % 2 == 0 ? w * 0.38 : w * 0.28
+        line(cx + cos(a) * (r + 4), cy + sin(a) * (r + 4), cx + cos(a) * l, cy + sin(a) * l, stroke: i % 2 == 0 ? rubric : ink, width: i % 2 == 0 ? 1.8 : 1)
+      }
+      circle(cx, cy, r + 2, stroke: ink, width: 1.6)
+      circle(cx, cy, r - 2, color: alpha(rubric, 0.15))
+      arc(cx - r * 0.38, cy, r * 0.38, 90, -270, stroke: rubric, width: 1.6, cap: round)
+      arc(cx + r * 0.38, cy, r * 0.38, 270, 270, stroke: rubric, width: 1.6, cap: round)
+    }
+  }
+
+  // A crown over the name, as the London papers set the royal arms.
+  component Crown(w = 76) {
+    Canvas {
+      width: w
+      height: w * 0.84
+      let k = w / 76
+      let b = 50 * k
+      // The band, and the arches rising from it to the orb.
+      rect(12 * k, b, 52 * k, 8 * k, color: alpha(ink, 0.08))
+      rect(12 * k, b, 52 * k, 8 * k, stroke: ink, width: 1.6)
+      path([[12 * k, b], [8 * k, 26 * k], [22 * k, 36 * k], [38 * k, 18 * k], [54 * k, 36 * k], [68 * k, 26 * k], [64 * k, b]], stroke: ink, width: 1.6)
+      for x in [8, 22, 38, 54, 68] {
+        circle(x * k, (x == 38 ? 18 : x == 22 || x == 54 ? 36 : 26) * k - 3 * k, 2.6 * k, color: rubric)
+      }
+      // The orb and cross on top.
+      circle(38 * k, 10 * k, 3.5 * k, stroke: ink, width: 1.4)
+      line(38 * k, 1 * k, 38 * k, 6.5 * k, stroke: ink, width: 1.4)
+      line(35 * k, 3.5 * k, 41 * k, 3.5 * k, stroke: ink, width: 1.4)
+      // Jewels on the band.
+      for x in [20, 30, 38, 46, 56] {
+        circle(x * k, b + 4 * k, 1.6 * k, color: x == 38 ? rubric : ink)
+      }
+      line(4 * k, 64 * k, 72 * k, 64 * k, stroke: ink, width: 1.2)
+    }
+  }
+
+  // Mount Fuji under a red sun.
+  component Fuji(w = 76) {
+    Canvas {
+      width: w
+      height: w * 0.84
+      let k = w / 76
+      circle(52 * k, 20 * k, 11 * k, color: rubric)
+      path([[2 * k, 58 * k], [28 * k, 20 * k], [44 * k, 20 * k], [74 * k, 58 * k]], closed: true, fill: alpha(ink, 0.1), stroke: ink, width: 1.6)
+      // The snowcap, its lower edge in points.
+      path([[28 * k, 20 * k], [44 * k, 20 * k], [52 * k, 32 * k], [46 * k, 29 * k], [41 * k, 34 * k], [36 * k, 28 * k], [30 * k, 33 * k], [26 * k, 29 * k], [20 * k, 32 * k]], closed: true, fill: paper, stroke: ink, width: 1.2)
+      for i in range(3) {
+        line((6 + i * 22) * k, (62 + i % 2 * 3) * k, (20 + i * 22) * k, (62 + i % 2 * 3) * k, stroke: ink, width: 0.8)
+      }
+      line(0, 58 * k, w, 58 * k, stroke: ink, width: 2)
+    }
+  }
+
+  // A square red seal with the paper's first character.
+  component Seal(w = 76) {
+    Box {
+      width: w
+      height: w * 0.84
+      align: center
+      Box {
+        size: w * 0.7
+        align: center
+        radius: 4
+        background: rubric
+        border: 2
+        borderColor: alpha(paper, 0.6)
+        Text { text: "申"; font: cjk; fontSize: w * 0.46; color: paper; align: center }
+      }
+    }
+  }
+
+  // The emblem beside the name, as the open paper draws it.
+  component Emblem(w = 76) {
+    Box {
+      if S.emblem == "sun" {
+        Sun { w: w }
+      } else if S.emblem == "crown" {
+        Crown { w: w }
+      } else if S.emblem == "fuji" {
+        Fuji { w: w }
+      } else if S.emblem == "seal" {
+        Seal { w: w }
+      } else {
+        Yurt { w: w }
+      }
+    }
+  }
+
+  // One of the buttons on top that set the page as another paper.
+  component Look(i) {
+    Column {
+      weight: 1
+      gap: 0
+      border: look == i ? 2 : 1
+      borderColor: look == i ? styles[i].rubric : alpha(styles[i].ink, 0.6)
+      radius: 0
+      background: styles[i].paper
+      onTap: look = i
+      Box {
+        fill: width
+        height: 26
+        align: center
+        Text { text: styles[i].btn; font: styles[i].btnFont; fontSize: 12; color: styles[i].ink; align: center; maxLines: 1 }
+      }
+      Box { height: 4; fill: width; background: look == i ? styles[i].rubric : styles[i].paper2 }
+    }
+  }
+
+  // One of the three languages the news comes in.
+  component Tongue(code, name) {
+    Text {
+      text: name
+      font: bodyB
+      fontSize: 10.5
+      letterSpacing: 1.5
+      color: L == code ? paper : ink
+      background: L == code ? ink : transparent
+      border: 1
+      borderColor: ink
+      radius: 0
+      padding: [8, 3]
+      maxLines: 1
+      onTap: lang = code
+    }
+  }
+
+  // One cell of the subscription terms under the name.
+  component Term(what, price) {
+    Column {
+      weight: 1
+      gap: 0
+      padding: [3, 4]
+      Text { text: what; font: bodyI; fontSize: 10; color: faded; align: center; maxLines: 1 }
+      Text { text: price; font: bodyB; fontSize: 10.5; color: ink; align: center; maxLines: 1 }
+    }
+  }
+
+  // An "ear" beside the name: a framed box of the issue's terms.
+  component Ear(top, bottom) {
+    Column {
+      width: 64
+      gap: 0
+      padding: [4, 6]
+      border: 1
+      borderColor: ink
+      radius: 0
+      Text { text: top; font: bodyI; fontSize: 10; color: ink; align: center; maxLines: 1 }
+      Text { text: bottom; font: bodyB; fontSize: 10; color: ink; align: center; maxLines: 2 }
+    }
+  }
+
+  // A photo printed as the open paper would have printed it: halftone dots for «Қазақ», a line screen for
+  // «Алаш», cross-hatched engraving for London, a woodblock for Shanghai and flat ukiyo-e colors for Tokyo.
+  // Under the shader sits the plain photo with a wash, which shows where shaders can't sample images.
+  component Print(src, h) {
+    Box {
+      height: h
+      fill: width
+      border: 1
+      borderColor: ink
+      radius: 0
+      padding: 3
+      Box {
+        fill: true
+        border: 1
+        borderColor: ink
+        radius: 0
+        clip: true
+        Image { src: src; fit: cover; fill: true }
+        Box { fill: true; background: alpha(S.pInk, 0.3) }
+        Shader {
+          fill: true
+          fallback: transparent
+          uniforms: { img: src, ink: S.pInk, tone: S.pTone, spot: rubric, kind: look, aspect: 1.6 }
+          code: """
+            uniform shader img;
+            uniform half4 ink;
+            uniform half4 tone;
+            uniform half4 spot;
+            uniform float kind;
+            uniform float aspect;
+            float h(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+            float lum(float2 uv) {
+              half4 c = img.eval(uv);
+              return clamp((dot(c.rgb, half3(0.299, 0.587, 0.114)) - 0.5) * 1.3 + 0.53, 0.0, 1.0);
+            }
+            float2 cover(float2 p) {
+              float2 uv = p / size;
+              float b = size.x / size.y;
+              if (b > aspect) { uv.y = (uv.y - 0.5) * (aspect / b) + 0.5; } else { uv.x = (uv.x - 0.5) * (b / aspect) + 0.5; }
+              return uv;
+            }
+            float band(float v, float c) { return abs(fract(v / c) - 0.5) * 2.0; }
+            half4 main(float2 p) {
+              float2 uv = cover(p);
+              float l = lum(uv);
+              float d = 1.0 - l;
+              float3 I = ink.rgb;
+              float3 T = tone.rgb;
+              float3 col = T;
+              if (kind < 0.5) {
+                float2 q = float2(p.x + p.y, p.x - p.y) * 0.7071 / 6.5;
+                float r = sqrt(d) * 0.76;
+                col = mix(T, I, smoothstep(r + 0.1, r - 0.1, length(fract(q) - 0.5)));
+              } else if (kind < 1.5) {
+                float f = band(p.y + sin(p.x / 41.0) * 2.5, 5.5);
+                col = mix(T, I, smoothstep(d + 0.16, d - 0.16, f));
+              } else if (kind < 2.5) {
+                float t1 = clamp(d * 1.5 - 0.12, 0.0, 0.62);
+                float t2 = clamp(d * 1.5 - 0.62, 0.0, 0.55);
+                float t3 = clamp(d * 1.7 - 1.05, 0.0, 0.6);
+                float k = smoothstep(t1 + 0.14, t1 - 0.14, band(p.x + p.y, 7.0)) * step(0.02, t1);
+                k = max(k, smoothstep(t2 + 0.14, t2 - 0.14, band(p.x - p.y, 7.0)) * step(0.02, t2));
+                k = max(k, smoothstep(t3 + 0.14, t3 - 0.14, band(p.y, 5.0)) * step(0.02, t3));
+                col = mix(T, I, k);
+              } else if (kind < 3.5) {
+                float n = h(floor(p / 2.0));
+                float k = smoothstep(0.5, 0.57, d + (n - 0.5) * 0.14);
+                float m = step(0.28, d) * step(band(p.y + p.x * 0.15, 7.0), 0.28);
+                col = mix(T, spot.rgb, m * 0.75);
+                col = mix(col, I, k);
+              } else {
+                float2 e = float2(1.6, 1.6) / size;
+                float gx = lum(uv + float2(e.x, 0.0)) - lum(uv - float2(e.x, 0.0));
+                float gy = lum(uv + float2(0.0, e.y)) - lum(uv - float2(0.0, e.y));
+                float g = length(float2(gx, gy));
+                float3 mid = mix(I, T, 0.5);
+                float3 sand = T * float3(0.9, 0.82, 0.66);
+                col = l < 0.27 ? I : l < 0.5 ? mid : l < 0.74 ? sand : T;
+                col = mix(col, spot.rgb, step(0.9, l) * 0.0);
+                col = mix(col, I, smoothstep(0.25, 0.0, p.y / size.y) * 0.45);
+                col = mix(col, float3(0.08, 0.08, 0.12), smoothstep(0.1, 0.24, g));
+              }
+              float2 v = p / size - 0.5;
+              col *= 1.0 - 0.22 * smoothstep(0.45, 0.85, length(v) * 1.25);
+              col += (h(p) - 0.5) * 0.045;
+              return half4(col, 1.0);
+            }
+          """
+        }
+      }
+    }
+  }
+
+  // An ink stamp struck askew over a picture's corner.
+  component Stamp() {
+    Row {
+      fill: width
+      justify: end
+      padding: [0, 12, 10, 0]
+      Text {
+        text: S.stamp
+        font: S.tabFont == cjk ? cjk : bodyB
+        fontSize: S.tabFont == cjk ? 18 : 11
+        letterSpacing: 2
+        color: rubric
+        maxLines: 1
+        rotation: -7
+        padding: [8, 3]
+        border: 2
+        borderColor: rubric
+        radius: 3
+        background: alpha(paper, 0.85)
+      }
+    }
+  }
+
+  // The name set top to bottom in a ruled frame, as Shanghai's and Tokyo's papers carried it.
+  component Upright() {
+    Column {
+      width: len(S.vname) > 3 ? 64 : 100
+      gap: 0
+      border: 2
+      borderColor: ink
+      radius: 0
+      padding: 3
+      Column {
+        fill: width
+        gap: 0
+        align: center
+        border: 1
+        borderColor: ink
+        radius: 0
+        padding: [0, 8]
+        for ch in S.vname {
+          Text { text: ch; font: cjk; fontSize: len(S.vname) > 3 ? 30 : 58; color: ink; align: center; maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  component Story(s, pic) {
+    Column {
+      gap: 4
+      fill: width
+      padding: [0, 6]
+      onTap: url(s.link)
+      if pic && s.img != null { Print { src: s.img; h: 96 } }
+      if s.rank != null { Text { text: "№ ${s.rank}"; font: bodyB; fontSize: 11; letterSpacing: 2; color: rubric } }
+      Text { text: s.title; font: headline; fontWeight: 800; fontSize: 16; color: ink; maxLines: 6 }
+      Text { text: s.text; font: body; fontSize: 12.5; color: ink; maxLines: 6 }
+      Text { text: s.time ? "— ${s.time}" : ""; font: bodyI; fontSize: 11; color: faded; align: end; maxLines: 1 }
+      Diamond { }
+    }
+  }
+
+  // A section's name in the row under the masthead; the open one is printed in reverse.
+  component Tab(i) {
+    Column {
+      weight: 1
+      gap: 0
+      padding: [2, 4]
+      border: 1
+      borderColor: ink
+      radius: 0
+      background: tab == i ? ink : transparent
+      onTap: tab = i
+      Text { text: S.tabs[i].top; font: S.tabFont; fontSize: 13; color: tab == i ? paper : faded; align: center; maxLines: 1 }
+      Text { text: upper(T.tabs[i]); font: bodyB; fontSize: 10.5; letterSpacing: 1; color: tab == i ? paper : ink; align: center; maxLines: 1 }
+    }
+  }
+
+  Box {
+    fill: true
+
+    // Aged paper: grain, blotches and edges gone brown. Still, so it costs nothing after the first frame.
+    Shader {
+      fill: true
+      fallback: transparent
+      uniforms: { paper: paper, stain: S.stain }
+      code: """
+        uniform half4 paper;
+        uniform half4 stain;
+        float h(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+        float n(float2 p) {
+          float2 i = floor(p);
+          float2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(h(i), h(i + float2(1.0, 0.0)), f.x), mix(h(i + float2(0.0, 1.0)), h(i + float2(1.0, 1.0)), f.x), f.y);
+        }
+        half4 main(float2 p) {
+          float2 uv = p / size;
+          float blot = n(p / size.x * 3.0) * 0.55 + n(p / size.x * 9.0) * 0.3 + n(p / size.x * 31.0) * 0.15;
+          float2 d = (uv - 0.5) * float2(1.0, 1.08);
+          float edge = smoothstep(0.34, 0.74, length(d) + (blot - 0.5) * 0.18);
+          float age = clamp(edge * 0.6 + smoothstep(0.52, 0.85, blot) * 0.35, 0.0, 1.0);
+          float3 c = mix(paper.rgb, stain.rgb, age * 0.55);
+          c += (h(p) - 0.5) * 0.05;
+          c *= 0.97 + 0.03 * n(float2(p.x / 2.0, p.y / 90.0));
+          return half4(c, 1.0);
+        }
+      """
+    }
+
+    Column {
+      fill: true
+      scroll: true
+      gap: 6
+      padding: [screenLeft + 14, screenTop + 8, screenRight + 14, 0]
+      onPull: refresh()
+
+      // The paper to set the page as.
+      Row {
+        fill: width
+        gap: 4
+        for i in range(len(styles)) { Look { i: i } }
+      }
+      Row {
+        fill: width
+        justify: end
+        gap: 4
+        Tongue { code: "en"; name: "ENGLISH" }
+        Tongue { code: "ru"; name: "РУССКИЙ" }
+        Tongue { code: "kk"; name: "ҚАЗАҚША" }
+      }
+
+      // The masthead: the cities and founding year in a ruled strip, the emblem beside the name, the name
+      // again in another script, the motto, and the terms in a ruled strip.
+      Column {
+        fill: width
+        gap: 4
+        Rule { heavy: true }
+        Row {
+          fill: width
+          align: center
+          Text { text: S.cityL; font: S.dateFont == cjk ? cjk : bodyB; fontSize: 10; letterSpacing: 2; color: ink }
+          Spacer { weight: 1 }
+          Text { text: S.since; font: S.dateFont == cjk ? cjk : bodyI; fontSize: 10.5; color: faded }
+          Spacer { weight: 1 }
+          Text { text: X != null ? X.cityR : S.cityR; font: bodyB; fontSize: 10; letterSpacing: 2; color: ink }
+        }
+        Rule { }
+        if len(S.vname) > 0 {
+          // East Asian papers: the name upright at the right, the rest beside it.
+          Row {
+            fill: width
+            align: center
+            gap: 10
+            Column {
+              weight: 1
+              gap: 4
+              align: center
+              Row {
+                align: center
+                gap: 10
+                Emblem { w: 70 }
+                Ear { top: S.earTop; bottom: S.earBottom }
+              }
+              Text { text: sub; font: headline; fontWeight: 900; fontSize: 19; letterSpacing: 3; color: rubric; align: center; maxLines: 2 }
+              Box { height: 1; fill: width; background: ink }
+              Text { text: censor; font: bodyB; fontSize: 9.5; letterSpacing: 2; color: ink; align: center; maxLines: 2 }
+              Text { text: S.motto; font: S.mottoFont; fontSize: 17; color: rubric; align: center; maxLines: 1 }
+              Text { text: motto2; font: bodyI; fontSize: 10.5; color: faded; align: center; maxLines: 2 }
+            }
+            Upright { }
+          }
+        } else {
+          Row {
+            fill: width
+            align: center
+            gap: 6
+            Emblem { w: wide ? 96 : 76 }
+            Text { text: S.name; font: S.nameFont; fontSize: wide ? S.wideSize : S.nameSize; color: ink; align: center; maxLines: 2; weight: 1 }
+            Ear { top: S.earTop; bottom: S.earBottom }
+          }
+          if S.sub != "" {
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Box { height: 1; weight: 1; background: ink }
+              Text { text: S.sub; font: headline; fontWeight: 900; fontSize: 22; letterSpacing: 5; color: rubric; maxLines: 1 }
+              Box { height: 1; weight: 1; background: ink }
+            }
+          }
+          Text { text: S.censor; font: bodyB; fontSize: 10.5; letterSpacing: 4; color: ink; align: center; maxLines: 1 }
+          Text { text: S.motto; font: S.mottoFont; fontSize: 16; color: faded; align: center; maxLines: 1 }
+          if S.motto2 != "" {
+            Text { text: S.motto2; font: bodyI; fontSize: 10.5; color: faded; align: center; maxLines: 1 }
+          }
+        }
+        Rule { }
+        Row {
+          fill: width
+          align: center
+          Term { what: S.terms[0][0]; price: S.terms[0][1] }
+          Box { width: 1; height: 22; background: ink }
+          Term { what: S.terms[1][0]; price: S.terms[1][1] }
+          Box { width: 1; height: 22; background: ink }
+          Term { what: S.terms[2][0]; price: S.terms[2][1] }
+        }
+        Rule { }
+      }
+      Row {
+        fill: width
+        align: center
+        Text { text: "${S.issuePre}${issue}${S.issuePost}"; font: S.dateFont == cjk ? cjk : bodyB; fontSize: 11; color: ink }
+        Spacer { weight: 1 }
+        Text { text: fmtTime(now, S.datePat, null, S.lang); font: S.dateFont; fontSize: 11; color: ink }
+        Spacer { weight: 1 }
+        Text { text: S.place; font: S.dateFont == cjk ? cjk : bodyB; fontSize: 11; color: ink }
+      }
+      Rule { heavy: true }
+
+      // The sections.
+      Row {
+        fill: width
+        gap: 6
+        for i in range(3) { Tab { i: i } }
+      }
+      Rule { }
+
+      if news == null {
+        Spacer { height: 80 }
+        Text { text: T.loading; font: bodyI; fontSize: 16; color: faded; align: center }
+        Spacer { height: 80 }
+      } else if lead == null {
+        Spacer { height: 80 }
+        Text { text: T.none[tab] ?? T.none[0]; font: bodyI; fontSize: 16; color: faded; align: center }
+        Spacer { height: 80 }
+      } else {
+        // The leading story.
+        Column {
+          fill: width
+          gap: 6
+          padding: [0, 6]
+          onTap: url(lead.link)
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Box { height: 1; weight: 1; background: rubric }
+            Text { text: "❦  ${sec.cry}  ❦"; font: S.tabFont == cjk ? cjk : bodyB; fontSize: 11; letterSpacing: 3; color: rubric }
+            Box { height: 1; weight: 1; background: rubric }
+          }
+          Text { text: lead.title; font: headline; fontWeight: 900; fontSize: wide ? 28 : 22; color: ink; align: center; maxLines: 6 }
+          if lead.img != null {
+            Box {
+              fill: width
+              align: topEnd
+              Print { src: lead.img; h: wide ? 240 : 190 }
+              Stamp { }
+            }
+          }
+          Text { spans: [{text: sub(lead.text, 0, 1), font: headline, fontWeight: 900, fontSize: 26, color: rubric}, drop(lead.text, 1)]; font: body; fontSize: 14; color: ink; maxLines: 7 }
+          Text { text: "— " + lead.time + " · " + (T.saysPre == "" ? "" : T.saysPre + " ") + lead.src + T.saysPost; font: bodyI; fontSize: 11; color: faded; align: end; maxLines: 1 }
+        }
+        Band { }
+
+        // The rest, in columns as a broadsheet sets them.
+        Row {
+          fill: width
+          align: top
+          gap: 0
+          for c in range(ncols) {
+            Column {
+              weight: 1
+              gap: 4
+              padding: [c == 0 ? 0 : 8, 0, c == ncols - 1 ? 0 : 8, 0]
+              border: [c == 0 ? 0 : 1, 0, 0, 0]
+              borderColor: alpha(ink, 0.45)
+              for k in range(c, len(rest), ncols) {
+                Story { s: rest[k]; pic: k < ncols || k % 4 == 3 }
+              }
+            }
+          }
+        }
+
+        // A notice, framed as old papers framed theirs.
+        Column {
+          fill: width
+          border: 2
+          borderColor: ink
+          radius: 0
+          padding: 3
+          Column {
+            fill: width
+            gap: 3
+            border: 1
+            borderColor: ink
+            radius: 0
+            padding: [12, 8]
+            Text { text: S.adLabel; font: S.adFont == cjk ? cjk : bodyI; fontSize: 10.5; color: faded; align: center }
+            Text { text: ad.head; font: S.adFont; fontWeight: 900; fontSize: 20; letterSpacing: 3; color: rubric; align: center; maxLines: 1 }
+            Text { text: adText; font: body; fontSize: 12.5; color: ink; align: center; maxLines: 3 }
+          }
+        }
+      }
+
+      // Colophon.
+      Band { }
+      Text { text: T.colophon; font: bodyI; fontSize: 10; color: faded; align: center }
+      Spacer { height: screenInset + 8 }
+    }
+  }
+}

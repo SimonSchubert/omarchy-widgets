@@ -2,7 +2,7 @@ widget "quick settings" {
   // Quick settings in Omarchy's style: Wi-Fi, mobile data, flashlight, media, Do Not Disturb and btop in one row
   // on square tiles, set in JetBrains Mono. Wi-Fi, data and Do Not Disturb go over adb to the phone itself.
 
-  meta { owl: 11; description: "Compact Omarchy-style quick settings in one row: Wi-Fi, mobile data, flashlight, media, Do Not Disturb and btop. Wi-Fi, data and DND use wireless adb"; version: "1.2"; license: "MIT"; category: "system" }
+  meta { owl: 11; description: "Compact Omarchy-style quick settings in one row: Wi-Fi, mobile data, flashlight, media, Do Not Disturb and btop. Wi-Fi, data and DND use wireless adb"; version: "1.3"; license: "MIT"; category: "system" }
   requires { pacman: ["btop", "android-tools", "jq"] }
 
   size: 8x2
@@ -12,18 +12,16 @@ widget "quick settings" {
   source modes = android.modes
 
   // Wi-Fi, mobile data and the SIMs, read over adb from the phone itself (wireless debugging, as 127.0.0.1:5555).
-  // The adb server forgets that connection when Linux restarts, so connect first; if the phone rebooted, put adbd
-  // back on port 5555 through any other device adb still has (the paired wireless-debugging one).
+  // The adb server forgets that connection when Linux restarts, so connect first. Port 5555
+  // closes when the phone restarts; this never opens it by itself, as every network the phone is on can see it:
+  // the screen's button does, through the paired wireless-debugging connection ("other").
   source net = cmd("""
     d=127.0.0.1:5555
     if ! timeout 4 adb -s $d shell true >/dev/null 2>&1; then
       adb disconnect $d >/dev/null 2>&1
       timeout 4 adb connect $d >/dev/null 2>&1
-      if ! timeout 4 adb -s $d shell true >/dev/null 2>&1; then
-        o=$(adb devices | awk -v d=$d 'NR > 1 && $2 == "device" && $1 != d && $1 !~ /^emulator-/ { print $1; exit }')
-        [ -n "$o" ] && timeout 6 adb -s "$o" tcpip 5555 >/dev/null 2>&1 && sleep 2 && timeout 4 adb connect $d >/dev/null 2>&1
-      fi
     fi
+    o=$(adb devices | awk -v d=$d 'NR > 1 && $2 == "device" && $1 != d && $1 !~ /^emulator-/ { print $1; exit }')
     out=$(timeout 10 adb -s $d shell '
       w=$(cmd wifi status)
       s=$(dumpsys isub)
@@ -38,8 +36,8 @@ widget "quick settings" {
     sims=$(echo "$out" | sed -n 's/.*SubscriptionInfoInternal: id=\([0-9]*\) .* simSlotIndex=\([0-9][0-9]*\) .* displayName=\(.*\) carrierName=.*/\1\t\2\t\3/p' | sort -u |
       jq -Rnc '[inputs | split("\t") | {id: (.[0] | tonumber), slot: (.[1] | tonumber), name: .[2]}]')
     jq -nc --arg out "$out" --arg wifi "$(v wifi)" --arg ssid "$(v ssid)" --arg sub "$(v sub | tr -dc 0-9)" \
-      --arg data "$(v data)" --argjson sims "$sims" \
-      '{ok: ($out != ""), wifi: ($wifi == "true"), ssid: $ssid, sub: (($sub | tonumber?) // 0), data: ($data == "1"), sims: $sims}'
+      --arg data "$(v data)" --argjson sims "$sims" --arg other "$o" \
+      '{ok: ($out != ""), other: ($other != ""), wifi: ($wifi == "true"), ssid: $ssid, sub: (($sub | tonumber?) // 0), data: ($data == "1"), sims: $sims}'
   """) every 1m json
 
   let jb = "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
@@ -51,15 +49,38 @@ widget "quick settings" {
   let outline = alpha(foreground, 0.12)
   let dim = mix(muted, foreground, 0.45)
   let dataSim = (net.sims ?? []).filter(x => x.id == net.sub)[0]
-  let adbHelp = "Wi-Fi, data and DND need adb: turn on Developer options › Wireless debugging and pair once from a terminal with adb pair IP:PORT CODE. The widget connects by itself after that."
+  state portMsg = ""
 
   component Ic(g, sz = 22, tint = foreground) {
     Text { text: g; font: nf; fontSize: sz; color: tint; maxLines: 1; align: center }
   }
 
 
+  // A tile taller than wide, as in landscape, stacks the switches, each with its icon beside the words.
+  let tall = (tileHeight ?? 0) > (tileWidth ?? 999)
+
   // A quick-settings tile: outlined, filled with the accent while on.
   component Tile(g, label, note, on = false) {
+    if tall {
+      Row {
+        gap: 8
+        align: center
+        fill: true
+        padding: [8, 2]
+        background: on ? primary : containerHigh
+        border: 1
+        borderColor: on ? primary : outline
+        radius: 0
+        animate background: tween(200ms, "ease")
+        Box { width: 24; align: center; Ic { g: g; sz: 20; tint: on ? onPrimary : foreground } }
+        Column {
+          gap: 0
+          weight: 1
+          Text { text: label; font: jb; fontSize: 11; fontWeight: 600; color: on ? onPrimary : foreground; maxLines: 1 }
+          Text { text: note; font: jb; fontSize: 9; color: on ? alpha(onPrimary, 0.75) : dim; maxLines: 1 }
+        }
+      }
+    } else {
     Column {
       gap: 2
       align: center
@@ -75,22 +96,83 @@ widget "quick settings" {
       Text { text: label; font: jb; fontSize: 11; fontWeight: 600; color: on ? onPrimary : foreground; maxLines: 1; align: center }
       Text { text: note; font: jb; fontSize: 9; color: on ? alpha(onPrimary, 0.75) : dim; maxLines: 1; align: center }
     }
+    }
   }
 
-  Column {
-    gap: 6
-    fill: true
-    Row {
+  component WifiTile() {
+    Box { fill: true; onTap: { haptic(); if !net.ok { screen() } else { if net.wifi { run("adb -s 127.0.0.1:5555 shell cmd wifi set-wifi-enabled disabled; sleep 2") } else { run("adb -s 127.0.0.1:5555 shell cmd wifi set-wifi-enabled enabled; sleep 2") } } }; Tile { g: net.wifi ? "󰖩" : "󰖪"; label: "wi-fi"; note: !net.ok ? "no adb" : net.wifi ? lower(net.ssid != "" ? net.ssid : "on") : "off"; on: net.wifi } }
+  }
+  component DataTile() {
+    Box { fill: true; onTap: { haptic(); if !net.ok { screen() } else { if net.data { run("adb -s 127.0.0.1:5555 shell svc data disable; sleep 2") } else { run("adb -s 127.0.0.1:5555 shell svc data enable; sleep 2") } } }; Tile { g: net.data ? "󰒢" : "󰞃"; label: "data"; note: !net.ok ? "no adb" : net.data ? lower(dataSim.name ?? "on") : "off"; on: net.data } }
+  }
+  component TorchTile() {
+    Box { fill: true; onTap: { haptic(); torch("toggle") }; Tile { g: modes.torch ? "󰉄" : "󰉅"; label: "torch"; note: modes.torch ? "on" : "off"; on: modes.torch } }
+  }
+  component MediaTile() {
+    Box { fill: true; onTap: volume("toggle"); Tile { g: v.muted ? "󰖁" : "󰕾"; label: "media"; note: v.muted ? "muted" : "${v.level}%"; on: !v.muted } }
+  }
+  component DndTile() {
+    Box { fill: true; onTap: { haptic(); if !net.ok { screen() } else { if modes.dnd { run("adb -s 127.0.0.1:5555 shell cmd notification set_dnd off") } else { run("adb -s 127.0.0.1:5555 shell cmd notification set_dnd priority") } } }; Tile { g: modes.dnd ? "󰍶" : "󰍷"; label: "dnd"; note: !net.ok ? "no adb" : modes.dnd ? "on" : modes.ringer ?? "off"; on: modes.dnd } }
+  }
+  component BtopTile() {
+    Box { fill: true; onTap: terminal("btop"); Tile { g: "󰐰"; label: "btop"; note: "monitor" } }
+  }
+
+  if tall {
+    Column {
       gap: 4
       fill: true
-      Box { weight: 1; fill: height; onTap: { haptic(); if !net.ok { notify("quick settings", adbHelp); refresh() } else { if net.wifi { run("adb -s 127.0.0.1:5555 shell cmd wifi set-wifi-enabled disabled; sleep 2") } else { run("adb -s 127.0.0.1:5555 shell cmd wifi set-wifi-enabled enabled; sleep 2") } } }; Tile { g: net.wifi ? "󰖩" : "󰖪"; label: "wi-fi"; note: !net.ok ? "no adb" : net.wifi ? lower(net.ssid != "" ? net.ssid : "on") : "off"; on: net.wifi } }
-      Box { weight: 1; fill: height; onTap: { haptic(); if !net.ok { notify("quick settings", adbHelp); refresh() } else { if net.data { run("adb -s 127.0.0.1:5555 shell svc data disable; sleep 2") } else { run("adb -s 127.0.0.1:5555 shell svc data enable; sleep 2") } } }; Tile { g: net.data ? "󰒢" : "󰞃"; label: "data"; note: !net.ok ? "no adb" : net.data ? lower(dataSim.name ?? "on") : "off"; on: net.data } }
-      if modes.torch != null {
-        Box { weight: 1; fill: height; onTap: { haptic(); torch("toggle") }; Tile { g: modes.torch ? "󰉄" : "󰉅"; label: "torch"; note: modes.torch ? "on" : "off"; on: modes.torch } }
+      WifiTile { weight: 1 }
+      DataTile { weight: 1 }
+      if modes.torch != null { TorchTile { weight: 1 } }
+      MediaTile { weight: 1 }
+      DndTile { weight: 1 }
+      BtopTile { weight: 1 }
+    }
+  } else {
+    Column {
+      gap: 6
+      fill: true
+      Row {
+        gap: 4
+        fill: true
+        WifiTile { weight: 1 }
+        DataTile { weight: 1 }
+        if modes.torch != null { TorchTile { weight: 1 } }
+        MediaTile { weight: 1 }
+        DndTile { weight: 1 }
+        BtopTile { weight: 1 }
       }
-      Box { weight: 1; fill: height; onTap: volume("toggle"); Tile { g: v.muted ? "󰖁" : "󰕾"; label: "media"; note: v.muted ? "muted" : "${v.level}%"; on: !v.muted } }
-      Box { weight: 1; fill: height; onTap: { haptic(); if !net.ok { notify("quick settings", adbHelp); refresh() } else { if modes.dnd { run("adb -s 127.0.0.1:5555 shell cmd notification set_dnd off") } else { run("adb -s 127.0.0.1:5555 shell cmd notification set_dnd priority") } } }; Tile { g: modes.dnd ? "󰍶" : "󰍷"; label: "dnd"; note: !net.ok ? "no adb" : modes.dnd ? "on" : modes.ringer ?? "off"; on: modes.dnd } }
-      Box { weight: 1; fill: height; onTap: terminal("btop"); Tile { g: "󰐰"; label: "btop"; note: "monitor" } }
+    }
+  }
+
+  // Opens or closes port 5555, only on a tap.
+  screen {
+    title: "quick settings"
+    Column {
+      scroll: true
+      gap: 12
+      padding: 12
+      Text { text: net.ok ? "adb is connected" : "adb isn't connected"; style: title; color: net.ok ? green : yellow }
+      Text { text: "Wi-Fi, mobile data and Do Not Disturb are switched over adb, on the phone's port 5555." }
+      Text { text: "While it's open, every network this phone joins can see port 5555, not only this phone. Connecting still needs an adb key you approved. It closes when the phone restarts, and the widget doesn't reopen it by itself."; color: yellow }
+      if net.ok {
+        Button { text: "close port 5555"; color: red; onTap: { haptic(); portMsg = run("timeout 6 adb -s 127.0.0.1:5555 usb 2>&1; adb disconnect 127.0.0.1:5555 >/dev/null 2>&1; true") } }
+      } else {
+        Text { text: "1. Turn on Developer options › Wireless debugging.\n2. The first time, pair in a terminal: adb pair IP:PORT CODE\n3. Connect: adb connect IP:PORT, with the port Wireless debugging shows.\n4. Open the port below."; style: small }
+        if net.other {
+          Button { text: "open port 5555"; color: accent; onTap: { haptic(); portMsg = run("""
+            d=127.0.0.1:5555
+            o=$(adb devices | awk -v d=$d 'NR > 1 && $2 == "device" && $1 != d && $1 !~ /^emulator-/ { print $1; exit }')
+            [ -n "$o" ] || { echo "no wireless debugging connection found"; exit 0; }
+            timeout 6 adb -s "$o" tcpip 5555 2>&1; sleep 2; timeout 4 adb connect $d 2>&1
+          """) } }
+        } else {
+          Text { text: "No wireless debugging connection yet."; style: small; color: muted }
+          Button { text: "check again"; onTap: { haptic(); refresh() } }
+        }
+      }
+      if trim(portMsg ?? "") != "" { Text { text: portMsg; style: small; color: muted } }
     }
   }
 }

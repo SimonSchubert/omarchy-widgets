@@ -1,0 +1,2190 @@
+panel "modern drawer" {
+  // A modern app drawer: tabs, folders, favourites, categories, sorting, a grid or list, hidden apps, and a
+  // settings sheet of its own. Swiping up on home opens it. Everything it remembers lives in `cfg`, kept
+  // across restarts by the launcher.
+  //
+  // Its tabs read as words above the grid: "all" always first, then a tab for each category (from the
+  // launcher's categories app), folder or hand-picked set of apps made under settings › tabs. "＋" there
+  // opens that page too. On the all tab, folders are grid tiles of their own and keep their apps out of the
+  // A–Z list; favourites pin apps just under them, with a spot of their own even when nothing is pinned. A
+  // long press on an app offers folders, tabs, favourites, hiding and Android's own actions. The drawer always
+  // opens at the top again, and swiping sideways in a folder returns to it.
+  meta { description: "A modern app drawer: tabs, folders, favourites and categories, sorting, grid or list, hidden apps and a settings sheet"; version: "2.4.1"; license: "MIT"; category: "drawer"; owl: 27 }
+
+
+  source d = android.drawer
+  source ag = android.agents
+  // The categories the launcher's own drawer uses, where it has them; without Linux, the drawer groups by kind.
+  source cat = file("~/.cache/app-categories.json") json optional
+
+  // Settings are one map, so a new option can appear without losing what's already saved.
+  state cfg = {} persist
+  // What's open: the apps, one folder, or the settings sheet, and which tab of apps.
+  state view = "apps"
+  state openFolder = -1
+  state tab = "all"
+  state settingsTab = "look"
+  state editFolder = -1
+  state editTab = -1
+  // The long-press menus: an app's key, or a folder's place in the list.
+  state menu = ""
+  state folderMenu = -1
+  // The app being put into a folder or a tab, where, and the text fields that need one.
+  state picker = ""
+  state pickerMode = "folder"
+  state newFolder = ""
+  state newTab = ""
+  state renameText = ""
+  state folderFind = ""
+  state tabFind = ""
+  state favFind = ""
+  state note = ""
+  // How far the folder view is being dragged sideways, and the drawer's own clock: `lastFrame` is the
+  // animation time at the last frame it drew, `sawFrame` says there has been one.
+  state dragX = 0
+  state lastFrame = 0
+  state sawFrame = 0
+  state focusReset = 0
+  // The app list's glide marker: -1 then 0 on each opening, so a list left scrolled glides back to the top.
+  state scrollAt = 0
+  // The result picked with a keyboard, counted from 0; one past the last is the ask row.
+  state pick = null
+
+  let defaults = {
+    sort: "name", layout: "grid", cols: 5, iconSize: 56,
+    labels: true, headers: true, showFolders: true, autoTabs: false,
+    folders: [], tabs: [], hidden: [], favourites: [], opacity: 0.97
+  }
+  let c = merge(defaults, cfg)
+  let sort = c.sort ?? "name"
+  let layout = c.layout ?? "grid"
+  let cols = clamp(int(c.cols ?? 5), 3, 6)
+  let iconSize = clamp(int(c.iconSize ?? 56), 36, 72)
+  // What actually fits: an icon never grows past its column, so a big size with many columns can't overlap.
+  let screenW = (screenWidth ?? 0) > 0 ? screenWidth : 400
+  let cell = (screenW - 28) / cols
+  let tileIcon = floor(min(iconSize, cell - 12))
+  let labels = c.labels ?? true
+  let headers = c.headers ?? true
+  let showFolders = c.showFolders ?? true
+  let dim = clamp(num(c.opacity ?? 0.97), 0.6, 1)
+  let folders = c.folders ?? []
+  let tabs = c.tabs ?? []
+  let autoTabs = c.autoTabs ?? false
+  let hidden = c.hidden ?? []
+  let favourites = c.favourites ?? []
+  let apps = d.apps ?? []
+  let catMap = cat.cats ?? {}
+  let typed = trim(query)
+  let searching = typed != "" && view != "settings"
+  let visible = apps.filter(a => !contains(hidden, a.key))
+  let foldered = flatten(folders.map(f => f.apps ?? []))
+  let ungrouped = visible.filter(a => !contains(foldered, a.key))
+  // Favourites are pins of their own: they sit under the folders on the all tab, and a long press pins or unpins one.
+  let favApps = favourites.map(k => find(visible, a => a.key == k)).filter(a => a != null)
+  let favRows = chunk(favApps, cols).map((cells, r) => {key: "fav:" + r, start: r * cols, cells: cells})
+  let favList = trim(favFind) == "" ? visible.sortBy(a => lower(a.name ?? "")) : rank(visible, favFind)
+  let agent = ag.default
+
+  // A category, from the launcher's categories file; apps it doesn't know go by kind.
+  let catName = a => get(catMap, startsWith(a.key, "a:") ? sub(a.key, 2) : a.key, a.kind == "android" ? "other" : (a.kind ?? "other"))
+  let knownCats = sortBy(unique(visible.filter(a => a.kind == "android" && get(catMap, sub(a.key, 2), null) != null).map(catName)), k => lower(k))
+  // Tabs: all apps, the categories when they're switched on and there are no tabs of one's own, then the user's tabs.
+  let allTab = {name: "all", kind: "all"}
+  let autoDefs = autoTabs && len(tabs) == 0 ? knownCats.map(k => {name: k, kind: "category", value: k}) : []
+  let tabDefs = flatten([[allTab], autoDefs, tabs])
+  let sel = find(tabDefs, t => t.name == tab) ?? allTab
+  let selFolder = sel.kind == "folder" ? find(folders, f => f.name == sel.value) : null
+  let tabApps = sel.kind == "category"
+    ? visible.filter(a => a.kind == "android" && get(catMap, sub(a.key, 2), null) == sel.value)
+    : sel.kind == "folder"
+      ? visible.filter(a => contains(selFolder == null ? [] : (selFolder.apps ?? []), a.key))
+      : sel.kind == "custom"
+        ? (sel.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+        : ungrouped
+  let sortMode = sel.kind == "category" && sort == "category" ? "name" : sort
+
+  let byName = tabApps.sortBy(a => lower(a.name ?? ""))
+  let byRecent = tabApps.filter(a => a.last != null).sortBy(a => -num(a.last ?? 0))
+  let recentTop = take(byRecent, 8)
+  let recentKeys = recentTop.map(a => a.key)
+  let recentRest = byName.filter(a => !contains(recentKeys, a.key))
+  let byUse = tabApps.sortBy(a => -num(a.score ?? 0))
+  let usedTop = take(byUse.filter(a => num(a.score ?? 0) > 0), 8)
+  let usedKeys = usedTop.map(a => a.key)
+  let usedRest = byName.filter(a => !contains(usedKeys, a.key))
+
+  // Letters for A–Z, the launcher's categories where it has them, and sections for the other orders.
+  let letterGroups = sortMode == "name" ? groupBy(byName, a => upper(sub(a.name ?? "", 0, 1))) : {}
+  let letterNames = sortBy(keys(letterGroups), k => lower(k))
+  // The categories file lists Android apps by package and activity, which is the drawer's key after its "a:".
+  let catGroups = sortMode == "category" ? groupBy(byName, catName) : {}
+  let catNames = sortBy(sortBy(keys(catGroups), k => lower(k)), k => -len(get(catGroups, k, [])))
+
+  let sections = sortMode == "category"
+    ? catNames.map(k => {id: "cat:" + k, title: k, apps: get(catGroups, k, [])})
+    : sortMode == "recent"
+      ? flatten([
+          len(recentTop) > 0 ? [{id: "recent", title: "recently used", apps: recentTop}] : [],
+          [{id: "all", title: "all apps", apps: recentRest}]
+        ])
+      : sortMode == "used"
+        ? flatten([
+            len(usedTop) > 0 ? [{id: "used", title: "most used", apps: usedTop}] : [],
+            [{id: "all", title: "all apps", apps: usedRest}]
+          ])
+        : sortMode == "manual"
+          ? [{id: "all", title: "", apps: tabApps}]
+          : headers && sel.kind == "all" && sortMode == "name"
+            ? letterNames.map(k => {id: "letter:" + k, title: k == "" ? "#" : k, apps: get(letterGroups, k, [])})
+            : [{id: "all", title: "", apps: byName}]
+
+  // Every section flattened into rows: a heading, then rows of apps for the grid, or one app a row for the list.
+  let sectionRows = flatten(sections.filter(s => len(s.apps) > 0).map(s => flatten([
+    headers && s.title != "" ? [{key: "h:" + s.id, title: s.title, count: len(s.apps)}] : [],
+    chunk(s.apps, cols).map((cells, r) => {key: s.id + ":r" + r, start: r * cols, cells: cells})
+  ])))
+  let listRows = flatten(sections.filter(s => len(s.apps) > 0).map(s => flatten([
+    headers && s.title != "" ? [{key: "h:" + s.id, title: s.title, count: len(s.apps)}] : [],
+    s.apps.map(a => {key: s.id + ":" + a.key, app: a})
+  ])))
+
+  // Search: the best matches first, with the ask row last.
+  let hits = searching ? rank(visible, typed) : []
+  let hitRows = chunk(hits, cols).map((cells, r) => {key: "q:" + r, start: r * cols, cells: cells})
+  let listHits = hits.map((a, i) => {key: "q:" + a.key, app: a, at: i})
+  let opens = len(hits) > 0 && strongMatch(hits[0], typed)
+  let chosen = pick ?? (opens ? 0 : len(hits))
+
+  // The open folder and the folder being edited, with their apps as the drawer shows them.
+  let openIdx = openFolder >= 0 && openFolder < len(folders) ? openFolder : -1
+  let folder = openIdx >= 0 ? folders[openIdx] : null
+  let folderApps = folder == null ? [] : (folder.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null).sortBy(a => lower(a.name ?? ""))
+  let folderRows = chunk(folderApps, cols).map((cells, r) => {key: "f:" + r, start: r * cols, cells: cells})
+  let folderGrid = chunk(folders, cols).map((cells, r) => {key: "fg:" + r, cells: cells.map((f, j) => {f: f, i: r * cols + j})})
+  let editing = editFolder >= 0 && editFolder < len(folders) ? editFolder : -1
+  let edit = editing >= 0 ? folders[editing] : null
+  let editApps = edit == null ? [] : (edit.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+  let editList = trim(folderFind) == "" ? visible.sortBy(a => lower(a.name ?? "")) : rank(visible, folderFind)
+
+  // The tab being edited, with its apps and the list to add from.
+  let tabEditing = editTab >= 0 && editTab < len(tabs) ? editTab : -1
+  let tabEdit = tabEditing >= 0 ? tabs[tabEditing] : null
+  let tabEditApps = tabEdit == null ? [] : (tabEdit.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+  let tabEditList = trim(tabFind) == "" ? visible.sortBy(a => lower(a.name ?? "")) : rank(visible, tabFind)
+
+  on typed { pick = null }
+  on settingsTab { note = ""; folderFind = ""; tabFind = ""; favFind = "" }
+
+  // The drawer starts at the top every time it's opened: never in a folder, a menu or settings, and on the all
+  // tab, as an Android drawer does. A panel has no open or close event, but it draws no frames while it's
+  // closed, and `time` is the launcher's own clock: a gap in it means the drawer was closed (or the launcher
+  // was away), so opening it again raises `focusReset`. The gap is many frames at `fps:` 30, so a slow frame
+  // can't mistake itself for a close. Only a gap ahead counts: the clock restarts when the file is saved and
+  // loaded again, and that must not close the folder that was open. A quick close and swipe up again still
+  // leaves a gap of a few tenths of a second: the closing slide alone is one.
+  every frame {
+    if sawFrame > 0 && time - lastFrame > 0.25 { focusReset = focusReset + 1 }
+    if scrollAt < 0 { scrollAt = 0 }
+    lastFrame = time
+    sawFrame = 1
+  }
+  on focusReset {
+    if focusReset > 0 {
+      view = "apps"
+      openFolder = -1
+      menu = ""
+      folderMenu = -1
+      picker = ""
+      editFolder = -1
+      editTab = -1
+      tab = "all"
+      settingsTab = "look"
+      note = ""
+      folderFind = ""
+      tabFind = ""
+      favFind = ""
+      newFolder = ""
+      newTab = ""
+      renameText = ""
+      dragX = 0
+      scrollAt = -1
+      pick = null
+      focusReset = 0
+    }
+  }
+
+  // The app drawer sits above the prompt bar; the keyboard stays down until the bar is tapped.
+  keyboard: false
+  // Frames only while the drawer shows, and they stop when it's closed: that is what the reset above watches,
+  // so they are steady while it's open (30 a second, plenty for the folder's spring and cheap when idle).
+  fps: 30
+  opacity: dim
+  enter: view != "settings" && searching ? (chosen < len(hits) ? "▸ open" : "⏎ ask") : ""
+  onSubmit: {
+    if view != "settings" && searching {
+      if chosen < len(hits) {
+        open(hits[chosen].key)
+      } else {
+        ask(value)
+      }
+    }
+  }
+  onKey: {
+    if view != "settings" && searching {
+      pick = clamp(chosen + (value == "down" || value == "tab" ? 1 : -1), 0, len(hits))
+    }
+  }
+
+  // An app's icon as the drawer draws it: its own, or a badge with its initials, plus its notification dot.
+  component Icon(a, px, mono) {
+    Box {
+      size: px
+      align: topEnd
+      Box {
+        size: px
+        align: center
+        radius: px / 2 * corners
+        background: a.hasIcon && !mono ? transparent : alpha(surface, 0.8)
+        if a.hasIcon {
+          Image { src: a.icon; size: px; tint: mono ? accent : null; label: a.name }
+        } else {
+          Text { text: a.initials; fontSize: px * 0.34; color: accent; align: center; fill: width }
+        }
+      }
+      if a.dot {
+        Box { size: 11; radius: 6; offset: [-1, 1]; background: accent; border: 2; borderColor: background }
+      }
+    }
+  }
+
+  // A tap-sized chip: the background and border are the settings sheet's.
+  // `act` is what it does when tapped, since a handler can't be passed in; `val` is the choice it makes.
+  component Chip(txt, on, act = "", val = "") {
+    Text {
+      text: txt
+      fontSize: 13
+      color: on ? accent : muted
+      background: on ? alpha(accent, 0.14) : alpha(surface, 0.35)
+      border: on ? 1 : 0
+      borderColor: alpha(accent, 0.5)
+      radius: 16 * corners
+      padding: [12, 7]
+      maxLines: 1
+      onTap: {
+        if act == "tab" {
+          settingsTab = val
+          editFolder = -1
+          editTab = -1
+          note = ""
+        } else if act == "layout" {
+          cfg = merge(c, {layout: val})
+        } else if act == "cols" {
+          cfg = merge(c, {cols: int(val)})
+        } else if act == "sort" {
+          cfg = merge(c, {sort: val})
+        } else if act == "labels" {
+          cfg = merge(c, {labels: !labels})
+        } else if act == "headers" {
+          cfg = merge(c, {headers: !headers})
+        } else if act == "folders" {
+          cfg = merge(c, {showFolders: !showFolders})
+        } else if act == "autoTabs" {
+          cfg = merge(c, {autoTabs: !autoTabs})
+        } else if act == "tabCat" {
+          if !any(tabs, t => lower(t.name ?? "") == lower(val)) {
+            cfg = merge(c, {tabs: flatten([tabs, [{name: val, kind: "category", value: val}]])})
+            note = ""
+          } else {
+            note = "a tab with that name exists"
+          }
+        } else if act == "tabFolder" {
+          if !any(tabs, t => lower(t.name ?? "") == lower(val)) {
+            cfg = merge(c, {tabs: flatten([tabs, [{name: val, kind: "folder", value: val}]])})
+            note = ""
+          } else {
+            note = "a tab with that name exists"
+          }
+        }
+      }
+    }
+  }
+
+  component SectionTitle(txt) {
+    Row {
+      fill: width
+      align: center
+      padding: [16, 12, 2, 6]
+      Text {
+        text: upper(txt ?? "")
+        fontSize: 11
+        bold: true
+        letterSpacing: 1
+        color: alpha(muted, 0.9)
+        weight: 1
+        maxLines: 1
+      }
+    }
+  }
+
+  // A hairline between the rows of a settings card.
+  component Rule() {
+    Box { height: 1; fill: width; background: alpha(border, 0.35) }
+  }
+
+  // The switch Android draws: a track with a knob that slides to the end, `act` saying what it flips.
+  component Toggle(on, act) {
+    Row {
+      width: 46
+      height: 26
+      radius: 13
+      align: center
+      padding: 3
+      background: on ? accent : alpha(muted, 0.3)
+      onTap: {
+        if act == "labels" {
+          cfg = merge(c, {labels: !labels})
+        } else if act == "headers" {
+          cfg = merge(c, {headers: !headers})
+        } else if act == "folders" {
+          cfg = merge(c, {showFolders: !showFolders})
+        } else if act == "autoTabs" {
+          cfg = merge(c, {autoTabs: !autoTabs})
+        }
+      }
+      if on { Spacer { weight: 1 } }
+      Box { size: 20; radius: 10; background: on ? background : alpha(foreground, 0.95) }
+      if !on { Spacer { weight: 1 } }
+    }
+  }
+
+  // One choice in a segmented control, for layout, columns and sorting.
+  component Seg(txt, on, act, val) {
+    Text {
+      text: txt
+      fontSize: 13
+      bold: on
+      color: on ? accent : foreground
+      background: on ? alpha(accent, 0.18) : transparent
+      radius: 10
+      padding: [13, 6]
+      maxLines: 1
+      onTap: {
+        if act == "layout" {
+          cfg = merge(c, {layout: val})
+        } else if act == "cols" {
+          cfg = merge(c, {cols: int(val)})
+        } else if act == "sort" {
+          cfg = merge(c, {sort: val})
+        }
+      }
+    }
+  }
+
+  // A settings row's title, with a quiet line under it when it needs one.
+  component RowTitle(txt, hint = "") {
+    Column {
+      weight: 1
+      gap: 1
+      Text { text: txt; maxLines: 1 }
+      if hint != "" {
+        Text { text: hint; fontSize: 11; color: muted; maxLines: 1 }
+      }
+    }
+  }
+
+  // A pill in the settings sheet's own navigation.
+  component NavPill(txt, on, val) {
+    Text {
+      text: txt
+      fontSize: 13
+      bold: on
+      color: on ? accent : muted
+      background: on ? alpha(accent, 0.16) : transparent
+      radius: 16
+      padding: [13, 7]
+      maxLines: 1
+      onTap: { settingsTab = val; editFolder = -1; editTab = -1; note = "" }
+    }
+  }
+
+  // A radio dot for the sorting list.
+  component Tick(on) {
+    Box {
+      size: 18
+      radius: 9
+      border: on ? 0 : 1
+      borderColor: alpha(muted, 0.7)
+      background: on ? accent : transparent
+      align: center
+      if on { Text { text: "✓"; fontSize: 11; bold: true; color: background } }
+    }
+  }
+
+  // The favourites spot on the all tab before anything is pinned there, so it never appears out of nowhere.
+  component FavTile(px) {
+    Column {
+      width: px
+      align: center
+      gap: labels ? 6 : 0
+      padding: [0, 6]
+      radius: 14 * corners
+      onTap: { view = "settings"; settingsTab = "favourites"; editFolder = -1; editTab = -1; note = "" }
+      Box {
+        size: px
+        radius: px * 0.28 * corners
+        background: alpha(surface, 0.5)
+        border: 1
+        borderColor: alpha(border, 0.6)
+        align: center
+        Text { text: "★"; fontSize: px * 0.34; color: alpha(muted, 0.8) }
+      }
+      if labels {
+        Text { text: "add"; fontSize: 12; align: center; maxLines: 1; fill: width; color: muted }
+      }
+    }
+  }
+
+  component MiniFolder(f, list, px) {
+    Box {
+      size: px
+      radius: px * 0.28 * corners
+      background: alpha(surface, 0.8)
+      border: 1
+      borderColor: alpha(border, 0.5)
+      align: center
+      if len(list) == 0 {
+        Text { text: "＋"; fontSize: px * 0.4; color: alpha(muted, 0.7) }
+      } else {
+        Column {
+          align: center
+          gap: 2
+          Row {
+            gap: 2
+            for a in take(list, 2) key a.key { Image { src: a.icon; size: px * 0.28; tint: d.monochrome ? accent : null } }
+          }
+          Row {
+            gap: 2
+            for a in drop(take(list, 4), 2) key a.key { Image { src: a.icon; size: px * 0.28; tint: d.monochrome ? accent : null } }
+          }
+        }
+      }
+    }
+  }
+
+  // The long-press menu of an app: the drawer's own actions and the app's, from Android.
+  component AppMenu(a) {
+    Popup {
+      visible: menu == a.key
+      position: above
+      onDismiss: menu = ""
+      width: 228
+      gap: 0
+      Text { text: a.name; bold: true; maxLines: 1; padding: [12, 10] }
+      Text { text: "open"; fontSize: 15; fill: width; padding: [10, 11]; onTap: { menu = ""; open(a.key) } }
+      Text {
+        text: "add to folder…"
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: { menu = ""; picker = a.key; pickerMode = "folder"; newFolder = ""; note = "" }
+      }
+      Text {
+        visible: len(tabs.filter(t => t.kind == "custom")) > 0
+        text: "add to tab…"
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: { menu = ""; picker = a.key; pickerMode = "tab"; newTab = ""; note = "" }
+      }
+      Text {
+        visible: contains(foldered, a.key)
+        text: "remove from folder"
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: {
+          menu = ""
+          cfg = merge(c, {folders: folders.map(f => merge(f, {apps: (f.apps ?? []).filter(k => k != a.key)}))})
+        }
+      }
+      Text {
+        text: contains(favourites, a.key) ? "remove from favourites" : "add to favourites"
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: {
+          menu = ""
+          cfg = merge(c, {favourites: contains(favourites, a.key) ? favourites.filter(k => k != a.key) : flatten([favourites, [a.key]])})
+        }
+      }
+      Text {
+        text: "hide app"
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: {
+          menu = ""
+          cfg = merge(c, {hidden: flatten([hidden, [a.key]]), favourites: favourites.filter(k => k != a.key)})
+        }
+      }
+      Spacer { height: 1; fill: width; background: alpha(border, 0.6) }
+      for w in a.actions {
+        Text {
+          text: get({pin: "add to home", info: "app info", uninstall: "uninstall", remove: "remove", edit: "edit", voice: "edit by voice", share: "share"}, w, w)
+          fontSize: 15
+          fill: width
+          padding: [10, 11]
+          onTap: { menu = ""; appAction(w, a.key) }
+        }
+      }
+    }
+  }
+
+  component AppTile(a, picked, px, showLabel) {
+    Column {
+      weight: 1
+      align: center
+      gap: showLabel ? 6 : 0
+      padding: [6, 6]
+      radius: 14 * corners
+      background: picked ? alpha(accent, 0.1) : transparent
+      border: picked ? 2 : 0
+      borderColor: accent
+      opacity: a.paused ? 0.4 : 1
+      onTap: open(a.key)
+      onLongPress: { haptic(); menu = a.key }
+      Icon { a: a; px: px; mono: d.monochrome }
+      if showLabel {
+        Text {
+          text: a.name
+          fontSize: 12
+          align: center
+          maxLines: 2
+          minLines: 2
+          fill: width
+          color: picked ? accent : foreground
+        }
+      }
+      if menu == a.key { AppMenu { a: a } }
+    }
+  }
+
+  component AppRow(a, picked, px) {
+    Row {
+      fill: width
+      align: center
+      gap: 14
+      padding: [10, 12]
+      radius: 12 * corners
+      background: picked ? alpha(accent, 0.12) : transparent
+      border: picked ? 2 : 0
+      borderColor: accent
+      opacity: a.paused ? 0.4 : 1
+      onTap: open(a.key)
+      onLongPress: { haptic(); menu = a.key }
+      Icon { a: a; px: px; mono: d.monochrome }
+      Text {
+        text: a.name
+        weight: 1
+        maxLines: 1
+        fontSize: 15
+        color: picked ? accent : foreground
+      }
+      if a.profile == "work" {
+        Text { text: "work"; fontSize: 11; color: muted }
+      }
+      if menu == a.key { AppMenu { a: a } }
+    }
+  }
+
+  // A folder's long-press menu, wherever the folder is drawn.
+  component FolderMenu(f, i) {
+    Popup {
+      visible: folderMenu == i
+      position: above
+      onDismiss: folderMenu = -1
+      width: 210
+      gap: 0
+      Text { text: f.name; bold: true; maxLines: 1; padding: [12, 10] }
+      Text { text: "open"; fontSize: 15; fill: width; padding: [10, 11]; onTap: { folderMenu = -1; openFolder = i; view = "folder"; dragX = 0 } }
+      Text {
+        text: "manage apps…"
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: { folderMenu = -1; openFolder = i; view = "settings"; settingsTab = "folders"; editFolder = i; renameText = f.name }
+      }
+      Text {
+        text: "delete folder"
+        color: red
+        fontSize: 15
+        fill: width
+        padding: [10, 11]
+        onTap: {
+          folderMenu = -1
+          cfg = merge(c, {folders: remove(folders, i), tabs: tabs.filter(t => !(t.kind == "folder" && t.value == f.name))})
+          if tab == f.name { tab = "all" }
+          if openFolder == i { openFolder = -1 }
+        }
+      }
+    }
+  }
+
+  component FolderCard(f, i, list) {
+    Column {
+      width: tileIcon
+      align: center
+      gap: labels ? 6 : 0
+      padding: [0, 6]
+      radius: 14 * corners
+      onTap: { openFolder = i; view = "folder"; dragX = 0 }
+      onLongPress: { haptic(); folderMenu = i }
+      MiniFolder { f: f; list: list; px: tileIcon }
+      if labels {
+        Text { text: f.name; fontSize: 12; align: center; maxLines: 1; fill: width }
+      }
+      FolderMenu { f: f; i: i }
+    }
+  }
+
+  // A folder in the list: its mini grid, its name and how many apps it holds.
+  component FolderRow(f, i, list) {
+    Row {
+      fill: width
+      align: center
+      gap: 14
+      padding: [10, 12]
+      radius: 12 * corners
+      onTap: { openFolder = i; view = "folder"; dragX = 0 }
+      onLongPress: { haptic(); folderMenu = i }
+      MiniFolder { f: f; list: list; px: 44 }
+      Text { text: f.name; weight: 1; maxLines: 1; fontSize: 15 }
+      Text { text: len(f.apps ?? []) == 0 ? "empty" : "${len(f.apps ?? [])}"; fontSize: 12; color: muted }
+      FolderMenu { f: f; i: i }
+    }
+  }
+
+  // The drawer proper, then the settings and folder sheets over it.
+  Box {
+    Column {
+      fill: true
+      padding: [14, 0, 14, 0]
+      gap: 0
+
+      // One slim bar: the tabs, in plain words, and the way into the drawer's settings at its end. With
+      // nothing but the all tab, only that ⋮ shows, so nothing sits over the grid.
+      if view == "apps" && !searching {
+        Row {
+          fill: width
+          align: center
+          gap: 0
+          if len(tabDefs) > 1 {
+            Row {
+              scroll: true
+              weight: 1
+              align: center
+              gap: 20
+              padding: [16, 4, 0, 4]
+              for t in tabDefs key t.name {
+                Text {
+                  text: t.name
+                  fontSize: 14
+                  bold: sel.name == t.name
+                  color: sel.name == t.name ? foreground : muted
+                  maxLines: 1
+                  padding: [4, 9]
+                  onTap: { tab = t.name; openFolder = -1 }
+                }
+              }
+            }
+          }
+          if len(tabDefs) <= 1 { Spacer { weight: 1 } }
+          Text {
+            text: "⋮"
+            fontSize: 18
+            color: muted
+            padding: [8, 6, 10, 6]
+            onTap: { view = "settings"; settingsTab = "look"; editFolder = -1; editTab = -1; note = "" }
+          }
+        }
+        if len(tabDefs) > 1 {
+          Box { height: 1; fill: width; background: alpha(border, 0.4) }
+        }
+      }
+
+      // Inside a folder: back, its name, and a way to change it. Swiping sideways anywhere in it returns
+      // to the drawer, as a folder does in Android.
+      if view == "folder" && !searching && folder != null {
+        Column {
+          fill: true
+          gap: 0
+          offset: [dragX, 0]
+          animate offset: spring(0.9, 420)
+          drag: horizontal
+          onDrag: dragX = dragX + dx
+          onDragEnd: {
+            if abs(dragX) > screenW * 0.22 || abs(vx) > 500 {
+              haptic()
+              view = "apps"
+              openFolder = -1
+            }
+            dragX = 0
+          }
+          Row {
+            align: center
+            gap: 4
+            padding: [8, 0, 8, 2]
+            Text {
+              text: "‹"
+              fontSize: 26
+              color: foreground
+              width: 30
+              onTap: { view = "apps"; openFolder = -1; dragX = 0 }
+            }
+            Text { text: folder.name ?? "folder"; fontSize: 17; bold: true; weight: 1; maxLines: 1 }
+            Text {
+              text: "manage"
+              fontSize: 12
+              color: accent
+              padding: [10, 8]
+              onTap: { view = "settings"; settingsTab = "folders"; editFolder = openIdx; renameText = folder.name; note = "" }
+            }
+          }
+          Box { height: 1; fill: width; background: alpha(border, 0.4) }
+          if len(folderApps) == 0 {
+            Column {
+              weight: 1
+              align: center
+              gap: 8
+              Text { text: "this folder is empty"; color: muted }
+              Text {
+                text: "add apps"
+                color: accent
+                background: alpha(surface, 0.45)
+                radius: 14 * corners
+                padding: [14, 7]
+                onTap: { view = "settings"; settingsTab = "folders"; editFolder = openIdx; renameText = folder.name; note = "" }
+              }
+            }
+          } else if layout == "grid" {
+            Column {
+              lazy: true
+              weight: 1
+              fill: width
+              gap: 8
+              for row in folderRows key row.key {
+                Row {
+                  fill: width
+                  gap: 0
+                  for a in row.cells {
+                    AppTile { a: a; picked: false; px: tileIcon; showLabel: labels }
+                  }
+                  for s in range(0, cols - len(row.cells)) { Spacer { weight: 1 } }
+                }
+              }
+            }
+          } else {
+            Column {
+              lazy: true
+              weight: 1
+              fill: width
+              gap: 4
+              for a in folderApps key a.key {
+                AppRow { a: a; picked: false; px: min(iconSize, 44) }
+              }
+            }
+          }
+        }
+      }
+
+      // The apps.
+      if view == "apps" && !searching {
+        if layout == "grid" {
+          Column {
+            lazy: true
+            // `scrollAt` turns to -1 and back to 0 as the drawer opens, so the list glides to the first row
+            // every time; -1 then 0 is a change, and 0 then -1 is a change, so it works every time.
+            scroll: scrollAt
+            weight: 1
+            fill: width
+            gap: 8
+            // Folders ride with the apps, so nothing sits over the grid: on the all tab they lead,
+            // as folders do in a launcher's drawer.
+            if sel.kind == "all" && showFolders && len(folders) > 0 {
+              for row in folderGrid key row.key {
+                Row {
+                  fill: width
+                  gap: 0
+                  padding: [0, 2, 0, 2]
+                  for cell in row.cells {
+                    Column {
+                      weight: 1
+                      align: center
+                      FolderCard {
+                        f: cell.f
+                        i: cell.i
+                        list: (cell.f.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+                      }
+                    }
+                  }
+                  for s in range(0, cols - len(row.cells)) { Spacer { weight: 1 } }
+                }
+              }
+            }
+            // Favourites sit under the folders: a row of pinned apps, or their spot waiting to be filled.
+            if sel.kind == "all" {
+              SectionTitle { txt: "favourites" }
+              if len(favApps) == 0 {
+                Row {
+                  fill: width
+                  gap: 0
+                  Column { weight: 1; align: center; FavTile { px: tileIcon } }
+                  for s in range(0, cols - 1) { Spacer { weight: 1 } }
+                }
+              } else {
+                for row in favRows key row.key {
+                  Row {
+                    fill: width
+                    gap: 0
+                    for a in row.cells {
+                      AppTile { a: a; picked: false; px: tileIcon; showLabel: labels }
+                    }
+                    for s in range(0, cols - len(row.cells)) { Spacer { weight: 1 } }
+                  }
+                }
+              }
+            }
+            for row in sectionRows key row.key {
+              if row.title != null {
+                SectionTitle { txt: row.title }
+              } else {
+                Row {
+                  fill: width
+                  gap: 0
+                  for a in row.cells {
+                    AppTile { a: a; picked: false; px: tileIcon; showLabel: labels }
+                  }
+                  for s in range(0, cols - len(row.cells)) { Spacer { weight: 1 } }
+                }
+              }
+            }
+          }
+        } else {
+          Column {
+            lazy: true
+            scroll: scrollAt
+            weight: 1
+            fill: width
+            gap: 4
+            if sel.kind == "all" && showFolders && len(folders) > 0 {
+              for f, i in folders key f.name {
+                FolderRow {
+                  f: f
+                  i: i
+                  list: (f.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+                }
+              }
+            }
+            // Favourites in list mode, with their spot even when nothing is pinned yet.
+            if sel.kind == "all" {
+              SectionTitle { txt: "favourites" }
+              if len(favApps) == 0 {
+                Row {
+                  fill: width
+                  align: center
+                  gap: 14
+                  padding: [10, 12]
+                  radius: 12 * corners
+                  background: alpha(surface, 0.3)
+                  onTap: { view = "settings"; settingsTab = "favourites"; editFolder = -1; editTab = -1; note = "" }
+                  Box {
+                    size: 44
+                    radius: 12 * corners
+                    background: alpha(surface, 0.7)
+                    align: center
+                    Text { text: "★"; fontSize: 19; color: alpha(muted, 0.8) }
+                  }
+                  Column {
+                    weight: 1
+                    gap: 1
+                    Text { text: "add favourites" }
+                    Text { text: "long-press an app to pin it here"; fontSize: 11; color: muted }
+                  }
+                }
+              } else {
+                for a in favApps key a.key {
+                  AppRow { a: a; picked: false; px: min(iconSize, 44) }
+                }
+              }
+            }
+            for row in listRows key row.key {
+              if row.title != null {
+                SectionTitle { txt: row.title }
+              } else {
+                AppRow { a: row.app; picked: false; px: min(iconSize, 44) }
+              }
+            }
+          }
+        }
+      }
+
+      // A tab with nothing in it yet.
+      if view == "apps" && !searching && len(tabApps) == 0 && (sel.kind != "all" || len(visible) == 0) {
+        Column {
+          weight: 1
+          align: center
+          gap: 8
+          Text { text: sel.kind == "all" ? "no apps" : "no apps in ${sel.name}"; color: muted; maxLines: 1 }
+          Text {
+            visible: sel.kind == "custom"
+            text: "add apps to this tab"
+            color: accent
+            background: alpha(surface, 0.45)
+            radius: 14 * corners
+            padding: [14, 7]
+            onTap: { view = "settings"; settingsTab = "tabs"; editTab = indexOf(tabs.map(t => t.name), sel.name); renameText = sel.name; tabFind = ""; note = "" }
+          }
+          Text {
+            visible: sel.kind != "custom"
+            text: "its apps are hidden or gone"
+            style: small
+            color: muted
+          }
+        }
+      }
+
+      // Search results, then the line that sends what's typed to an agent.
+      if searching {
+        if len(hits) == 0 {
+          Column {
+            weight: 1
+            align: center
+            gap: 6
+            Text { text: "no apps match"; color: muted }
+            Text { text: "\"${typed}\""; color: accent; maxLines: 1 }
+          }
+        } else if layout == "grid" {
+          Column {
+            lazy: true
+            weight: 1
+            fill: width
+            gap: 8
+            for row in hitRows key row.key {
+              Row {
+                fill: width
+                gap: 0
+                for a, i in row.cells {
+                  AppTile { a: a; picked: row.start + i == chosen; px: tileIcon; showLabel: labels }
+                }
+                for s in range(0, cols - len(row.cells)) { Spacer { weight: 1 } }
+              }
+            }
+          }
+        } else {
+          Column {
+            lazy: true
+            weight: 1
+            fill: width
+            gap: 4
+            for row in listHits key row.key {
+              AppRow { a: row.app; picked: row.at == chosen; px: min(iconSize, 44) }
+            }
+          }
+        }
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          padding: [10, 10]
+          radius: 16 * corners
+          background: alpha(surface, 0.35)
+          border: chosen >= len(hits) ? 2 : 0
+          borderColor: accent
+          onTap: {
+            if agent == null {
+              launcher("agents")
+            } else {
+              ask(typed)
+            }
+          }
+          Text { text: "⏎"; color: chosen >= len(hits) ? accent : muted }
+          Text {
+            text: agent == null ? "ask an agent · none installed" : "ask ${agent.bin}: ${typed}"
+            color: chosen >= len(hits) ? foreground : muted
+            maxLines: 1
+            weight: 1
+          }
+        }
+      }
+    }
+
+    // The settings sheet: a header with a Done pill, pill navigation and cards, in the manner of Android's settings.
+    if view == "settings" {
+      Column {
+        fill: true
+        background: alpha(background, 0.99)
+        padding: [16, 10, 16, 10]
+        gap: 10
+
+        Row {
+          align: center
+          gap: 12
+          Text { text: "Drawer"; style: title; weight: 1; maxLines: 1 }
+          Text {
+            text: "Done"
+            bold: true
+            fontSize: 14
+            color: background
+            background: accent
+            radius: 18 * corners
+            padding: [14, 8]
+            onTap: { view = "apps"; editFolder = -1; editTab = -1; note = "" }
+          }
+        }
+
+        Flow {
+          gap: 6
+          for t in [
+            {id: "look", label: "look"},
+            {id: "sorting", label: "sorting"},
+            {id: "tabs", label: "tabs"},
+            {id: "folders", label: "folders"},
+            {id: "favourites", label: "favourites"},
+            {id: "hidden", label: "hidden"}
+          ] key t.id {
+            NavPill { txt: t.label; on: settingsTab == t.id; val: t.id }
+          }
+        }
+
+        Column {
+          weight: 1
+          fill: width
+          gap: 8
+
+          // Look: layout, columns, names, headings, icon size, folder tiles, opacity and a reset.
+          if settingsTab == "look" {
+            Column {
+              scroll: true
+              weight: 1
+              fill: width
+              gap: 12
+
+              SectionTitle { txt: "appearance" }
+              Column {
+                fill: width
+                background: alpha(surface, 0.45)
+                radius: 18 * corners
+                padding: [2, 2]
+                gap: 0
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Layout"; hint: "grid or list" }
+                  Row {
+                    gap: 0
+                    background: alpha(surface, 0.55)
+                    radius: 11
+                    padding: 3
+                    Seg { txt: "grid"; on: layout == "grid"; act: "layout"; val: "grid" }
+                    Seg { txt: "list"; on: layout == "list"; act: "layout"; val: "list" }
+                  }
+                }
+                Rule { }
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Columns"; hint: "icons per row" }
+                  Row {
+                    gap: 0
+                    background: alpha(surface, 0.55)
+                    radius: 11
+                    padding: 3
+                    for n in [3, 4, 5, 6] {
+                      Seg { txt: "${n}"; on: cols == n; act: "cols"; val: "${n}" }
+                    }
+                  }
+                }
+                Rule { }
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Names under icons" }
+                  Toggle { on: labels; act: "labels" }
+                }
+                Rule { }
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Section headings"; hint: "letters, categories and groups" }
+                  Toggle { on: headers; act: "headers" }
+                }
+              }
+
+              Column {
+                fill: width
+                background: alpha(surface, 0.45)
+                radius: 18 * corners
+                padding: [14, 16]
+                gap: 8
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  Text { text: "Icon size"; weight: 1 }
+                  Text { text: "${iconSize} dp"; fontSize: 13; bold: true; color: accent }
+                }
+                Slider {
+                  value: iconSize
+                  min: 36
+                  max: 72
+                  step: 4
+                  live: true
+                  color: accent
+                  track: alpha(muted, 0.25)
+                  onChange: cfg = merge(c, {iconSize: round(value)})
+                }
+              }
+
+              SectionTitle { txt: "drawer" }
+              Column {
+                fill: width
+                background: alpha(surface, 0.45)
+                radius: 18 * corners
+                padding: [2, 2]
+                gap: 0
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Folder tiles"; hint: "folders on the all tab" }
+                  Toggle { on: showFolders; act: "folders" }
+                }
+                Rule { }
+                Column {
+                  fill: width
+                  gap: 6
+                  padding: [14, 16]
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 12
+                    Text { text: "Background opacity"; weight: 1 }
+                    Text { text: "${round(dim * 100)}%"; fontSize: 13; bold: true; color: accent }
+                  }
+                  Slider {
+                    value: round(dim * 100)
+                    min: 60
+                    max: 100
+                    step: 1
+                    live: true
+                    color: accent
+                    track: alpha(muted, 0.25)
+                    onChange: cfg = merge(c, {opacity: round(value) / 100})
+                  }
+                }
+              }
+
+              SectionTitle { txt: "start over" }
+              Row {
+                fill: width
+                align: center
+                gap: 12
+                padding: [16, 16]
+                radius: 18 * corners
+                background: alpha(surface, 0.45)
+                onTap: cfg = merge(c, {
+                  sort: "name", layout: "grid", cols: 5, iconSize: 56,
+                  labels: true, headers: true, showFolders: true, opacity: 0.97
+                })
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text { text: "Reset look and layout"; color: red }
+                  Text { text: "sorting, icons, columns and opacity"; fontSize: 11; color: muted }
+                }
+                Text { text: "reset"; fontSize: 13; bold: true; color: red }
+              }
+            }
+          }
+
+          // Sorting: one radio list, then the switch for section headings.
+          if settingsTab == "sorting" {
+            Column {
+              scroll: true
+              weight: 1
+              fill: width
+              gap: 12
+
+              SectionTitle { txt: "sort apps by" }
+              Column {
+                fill: width
+                background: alpha(surface, 0.45)
+                radius: 18 * corners
+                padding: [2, 2]
+                gap: 0
+                for s in [
+                  {id: "name", label: "A–Z", hint: "a heading for each letter"},
+                  {id: "recent", label: "Recently used", hint: "the apps you opened last come first"},
+                  {id: "used", label: "Most used", hint: "the apps you open most come first"},
+                  {id: "category", label: "Category", hint: "grouped as the launcher groups them"},
+                  {id: "manual", label: "Drawer order", hint: "the launcher's own order"}
+                ] key s.id {
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 12
+                    padding: [13, 16]
+                    onTap: cfg = merge(c, {sort: s.id})
+                    Tick { on: sort == s.id }
+                    Column {
+                      weight: 1
+                      gap: 1
+                      Text { text: s.label; maxLines: 1 }
+                      Text { text: s.hint; fontSize: 11; color: muted; maxLines: 1 }
+                    }
+                  }
+                  if s.id != "manual" { Rule { } }
+                }
+              }
+
+              Column {
+                fill: width
+                background: alpha(surface, 0.45)
+                radius: 18 * corners
+                padding: [2, 2]
+                gap: 0
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Section headings"; hint: "letters and group titles in the grid" }
+                  Toggle { on: headers; act: "headers" }
+                }
+              }
+
+              Text {
+                text: "Sorting applies to every tab; a category tab always reads A–Z."
+                style: small
+                color: muted
+                padding: [2, 4]
+              }
+            }
+          }
+
+          // One tab of your own: its name and the apps it holds.
+          if settingsTab == "tabs" && tabEdit != null && tabEdit.kind == "custom" {
+            Row {
+              align: center
+              gap: 8
+              padding: [0, 2]
+              Text { text: "‹ tabs"; color: accent; onTap: { editTab = -1; note = "" } }
+              Text { text: tabEdit.name ?? "tab"; style: title; weight: 1; maxLines: 1 }
+              Text {
+                text: "delete"
+                color: red
+                fontSize: 13
+                padding: [10, 4]
+                onTap: {
+                  cfg = merge(c, {tabs: remove(tabs, tabEditing)})
+                  editTab = -1
+                  note = ""
+                }
+              }
+            }
+            Row {
+              align: center
+              gap: 8
+              padding: [2, 4]
+              radius: 14
+              background: alpha(surface, 0.45)
+              Input {
+                text: renameText
+                placeholder: "tab name"
+                weight: 1
+                clear: true
+                onChange: renameText = value
+                onSubmit: {
+                  let name = trim(value)
+                  if name != "" && lower(name) != "all" && !any(tabs, t => t.name != tabEdit.name && lower(t.name ?? "") == lower(name)) {
+                    cfg = merge(c, {tabs: set(tabs, tabEditing, merge(tabEdit, {name: name}))})
+                    note = ""
+                  } else if name != "" {
+                    note = "a tab with that name exists"
+                  }
+                }
+              }
+              Text {
+                text: "rename"
+                color: accent
+                fontSize: 13
+                padding: [10, 6]
+                onTap: {
+                  let name = trim(renameText)
+                  if name != "" && lower(name) != "all" && !any(tabs, t => t.name != tabEdit.name && lower(t.name ?? "") == lower(name)) {
+                    cfg = merge(c, {tabs: set(tabs, tabEditing, merge(tabEdit, {name: name}))})
+                    note = ""
+                  } else if name != "" {
+                    note = "a tab with that name exists"
+                  }
+                }
+              }
+            }
+            if note != "" { Text { text: note; color: orange; style: small } }
+            Row {
+              align: center
+              gap: 8
+              Text { text: "${len(tabEditApps)} apps"; style: small; color: muted; weight: 1 }
+              Input {
+                text: tabFind
+                placeholder: "find an app"
+                width: 180
+                clear: true
+                onChange: tabFind = value
+              }
+            }
+            Column {
+              lazy: true
+              weight: 1
+              fill: width
+              gap: 2
+              for a in tabEditList key a.key {
+                Row {
+                  fill: width
+                  align: center
+                  gap: 10
+                  padding: [8, 10]
+                  radius: 12 * corners
+                  background: any(tabEdit.apps ?? [], k => k == a.key) ? alpha(accent, 0.12) : transparent
+                  onTap: {
+                    let inside = any(tabEdit.apps ?? [], k => k == a.key)
+                    let next = inside ? (tabEdit.apps ?? []).filter(k => k != a.key) : flatten([tabEdit.apps ?? [], [a.key]])
+                    cfg = merge(c, {tabs: set(tabs, tabEditing, merge(tabEdit, {apps: next}))})
+                  }
+                  Text {
+                    text: any(tabEdit.apps ?? [], k => k == a.key) ? "✓" : "＋"
+                    width: 20
+                    color: any(tabEdit.apps ?? [], k => k == a.key) ? accent : muted
+                  }
+                  Icon { a: a; px: 34; mono: d.monochrome }
+                  Text { text: a.name; weight: 1; maxLines: 1 }
+                }
+              }
+            }
+          }
+
+          // Tabs: categories, your tabs, and the ways to add one.
+          if settingsTab == "tabs" && (tabEdit == null || tabEdit.kind != "custom") {
+            Column {
+              scroll: true
+              weight: 1
+              fill: width
+              gap: 12
+
+              SectionTitle { txt: "categories" }
+              Column {
+                fill: width
+                background: alpha(surface, 0.45)
+                radius: 18 * corners
+                padding: [2, 2]
+                gap: 0
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 16]
+                  RowTitle { txt: "Categories as tabs"; hint: "one tab per category" }
+                  Toggle { on: autoTabs; act: "autoTabs" }
+                }
+                Rule { }
+                Text {
+                  text: autoTabs
+                    ? (len(tabs) == 0
+                        ? "The drawer's tabs are the launcher's categories, alphabetically. A tab of your own replaces them."
+                        : "Categories are on, but the tabs of your own below are what the drawer shows.")
+                    : "Turn categories on for a tab for each one, or add your own tabs below."
+                  style: small
+                  color: muted
+                  padding: [12, 16]
+                }
+              }
+
+              if len(tabs) > 0 {
+                SectionTitle { txt: "your tabs" }
+                Column {
+                  fill: width
+                  background: alpha(surface, 0.45)
+                  radius: 18 * corners
+                  padding: [2, 2]
+                  gap: 0
+                  for tb, i in tabs key tb.name {
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 10
+                      padding: [8, 12]
+                      MiniFolder {
+                        f: tb
+                        list: (tb.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+                        px: 34
+                      }
+                      Column {
+                        weight: 1
+                        gap: 1
+                        Text { text: tb.name; maxLines: 1 }
+                        Text {
+                          text: tb.kind == "category"
+                            ? "category · ${tb.value}"
+                            : tb.kind == "folder"
+                              ? "folder · ${tb.value}"
+                              : "${len(tb.apps ?? [])} apps"
+                          fontSize: 11
+                          color: muted
+                          maxLines: 1
+                        }
+                      }
+                      Text {
+                        text: i > 0 ? "↑" : " "
+                        width: 22
+                        align: center
+                        color: accent
+                        onTap: if i > 0 {
+                          let next = set(set(tabs, i, tabs[i - 1]), i - 1, tabs[i])
+                          cfg = merge(c, {tabs: next})
+                        }
+                      }
+                      Text {
+                        text: i < len(tabs) - 1 ? "↓" : " "
+                        width: 22
+                        align: center
+                        color: accent
+                        onTap: if i < len(tabs) - 1 {
+                          let next = set(set(tabs, i, tabs[i + 1]), i + 1, tabs[i])
+                          cfg = merge(c, {tabs: next})
+                        }
+                      }
+                      Text {
+                        visible: tb.kind == "custom"
+                        text: "edit"
+                        width: 30
+                        align: center
+                        color: accent
+                        fontSize: 12
+                        onTap: { editTab = i; renameText = tb.name; tabFind = ""; note = "" }
+                      }
+                      Text {
+                        text: "✕"
+                        width: 22
+                        align: center
+                        color: red
+                        onTap: {
+                          cfg = merge(c, {tabs: remove(tabs, i)})
+                          if tab == tb.name { tab = "all" }
+                          editTab = -1
+                        }
+                      }
+                    }
+                    if i < len(tabs) - 1 { Rule { } }
+                  }
+                }
+              }
+
+              SectionTitle { txt: "add a category tab" }
+              if len(knownCats) == 0 {
+                Text {
+                  text: "No categories yet: they come from the launcher's categories app, in the store under categories."
+                  style: small
+                  color: muted
+                }
+              } else {
+                Flow {
+                  gap: 6
+                  for k in knownCats key k {
+                    Chip {
+                      txt: any(tabs, t => lower(t.name ?? "") == lower(k)) ? "✓ " + k : "+ " + k
+                      on: any(tabs, t => lower(t.name ?? "") == lower(k))
+                      act: "tabCat"
+                      val: k
+                    }
+                  }
+                }
+              }
+
+              SectionTitle { txt: "add a folder tab" }
+              if len(folders) == 0 {
+                Text { text: "No folders yet. Make one under folders, then come back."; style: small; color: muted }
+              } else {
+                Flow {
+                  gap: 6
+                  for f in folders key f.name {
+                    Chip {
+                      txt: any(tabs, t => lower(t.name ?? "") == lower(f.name)) ? "✓ " + f.name : "+ " + f.name
+                      on: any(tabs, t => lower(t.name ?? "") == lower(f.name))
+                      act: "tabFolder"
+                      val: f.name
+                    }
+                  }
+                }
+              }
+
+              SectionTitle { txt: "add an app tab" }
+              Row {
+                align: center
+                gap: 8
+                padding: [2, 4]
+                radius: 14
+                background: alpha(surface, 0.45)
+                Input {
+                  text: newTab
+                  placeholder: "new tab name"
+                  weight: 1
+                  clear: true
+                  onChange: newTab = value
+                  onSubmit: {
+                    let name = trim(value)
+                    if name != "" && lower(name) != "all" && !any(tabs, t => lower(t.name ?? "") == lower(name)) {
+                      cfg = merge(c, {tabs: flatten([tabs, [{name: name, kind: "custom", apps: []}]])})
+                      newTab = ""
+                      note = ""
+                    } else if name != "" {
+                      note = "a tab with that name exists"
+                    }
+                  }
+                }
+                Text {
+                  text: "add"
+                  color: accent
+                  bold: true
+                  padding: [12, 6]
+                  onTap: {
+                    let name = trim(newTab)
+                    if name != "" && lower(name) != "all" && !any(tabs, t => lower(t.name ?? "") == lower(name)) {
+                      cfg = merge(c, {tabs: flatten([tabs, [{name: name, kind: "custom", apps: []}]])})
+                      newTab = ""
+                      note = ""
+                    } else if name != "" {
+                      note = "a tab with that name exists"
+                    }
+                  }
+                }
+              }
+              if note != "" { Text { text: note; color: orange; style: small } }
+              Text {
+                text: "An app tab starts empty: tap edit to tick the apps it shows. Long-pressing an app in the drawer also offers “add to tab…”."
+                style: small
+                color: muted
+              }
+            }
+          }
+
+          // One folder: its name and the apps it holds.
+          if settingsTab == "folders" && editing >= 0 && edit != null {
+            Row {
+              align: center
+              gap: 8
+              padding: [0, 2]
+              Text { text: "‹ folders"; color: accent; onTap: { editFolder = -1; note = "" } }
+              Text { text: edit.name ?? "folder"; style: title; weight: 1; maxLines: 1 }
+              Text {
+                text: "delete"
+                color: red
+                fontSize: 13
+                padding: [10, 4]
+                onTap: {
+                  let next = remove(folders, editing)
+                  cfg = merge(c, {folders: next, tabs: tabs.filter(t => !(t.kind == "folder" && t.value == edit.name))})
+                  if tab == edit.name { tab = "all" }
+                  editFolder = -1
+                  note = ""
+                }
+              }
+            }
+            Row {
+              align: center
+              gap: 8
+              padding: [2, 4]
+              radius: 14
+              background: alpha(surface, 0.45)
+              Input {
+                text: renameText
+                placeholder: "folder name"
+                weight: 1
+                clear: true
+                onChange: renameText = value
+                onSubmit: {
+                  let name = trim(value)
+                  if name != "" && !any(folders, f => f.name != edit.name && lower(f.name ?? "") == lower(name)) {
+                    let old = edit.name
+                    cfg = merge(c, {folders: set(folders, editing, merge(edit, {name: name})), tabs: tabs.map(t => t.kind == "folder" && t.value == old ? merge(t, {name: t.name == old ? name : t.name, value: name}) : t)})
+                    if tab == old { tab = name }
+                    note = ""
+                  } else if name != "" {
+                    note = "a folder with that name exists"
+                  }
+                }
+              }
+              Text {
+                text: "rename"
+                color: accent
+                fontSize: 13
+                padding: [10, 6]
+                onTap: {
+                  let name = trim(renameText)
+                  if name != "" && !any(folders, f => f.name != edit.name && lower(f.name ?? "") == lower(name)) {
+                    let old = edit.name
+                    cfg = merge(c, {folders: set(folders, editing, merge(edit, {name: name})), tabs: tabs.map(t => t.kind == "folder" && t.value == old ? merge(t, {name: t.name == old ? name : t.name, value: name}) : t)})
+                    if tab == old { tab = name }
+                    note = ""
+                  } else if name != "" {
+                    note = "a folder with that name exists"
+                  }
+                }
+              }
+            }
+            if note != "" { Text { text: note; color: orange; style: small } }
+            Row {
+              align: center
+              gap: 8
+              Text { text: "${len(editApps)} apps"; style: small; color: muted; weight: 1 }
+              Input {
+                text: folderFind
+                placeholder: "find an app"
+                width: 180
+                clear: true
+                onChange: folderFind = value
+              }
+            }
+            Column {
+              lazy: true
+              weight: 1
+              fill: width
+              gap: 2
+              for a in editList key a.key {
+                Row {
+                  fill: width
+                  align: center
+                  gap: 10
+                  padding: [8, 10]
+                  radius: 12 * corners
+                  background: any(edit.apps ?? [], k => k == a.key) ? alpha(accent, 0.12) : transparent
+                  onTap: {
+                    let inside = any(edit.apps ?? [], k => k == a.key)
+                    let next = inside ? (edit.apps ?? []).filter(k => k != a.key) : flatten([edit.apps ?? [], [a.key]])
+                    cfg = merge(c, {folders: set(folders, editing, merge(edit, {apps: next}))})
+                  }
+                  Text {
+                    text: any(edit.apps ?? [], k => k == a.key) ? "✓" : "＋"
+                    width: 20
+                    color: any(edit.apps ?? [], k => k == a.key) ? accent : muted
+                  }
+                  Icon { a: a; px: 34; mono: d.monochrome }
+                  Text { text: a.name; weight: 1; maxLines: 1 }
+                }
+              }
+            }
+          }
+
+          // Folders: the list, a new one, and the way into each.
+          if settingsTab == "folders" && editing < 0 {
+            Column {
+              scroll: true
+              weight: 1
+              fill: width
+              gap: 12
+
+              SectionTitle { txt: "folders" }
+              if len(folders) == 0 {
+                Column {
+                  fill: width
+                  align: center
+                  gap: 6
+                  padding: [24, 20]
+                  radius: 18 * corners
+                  background: alpha(surface, 0.45)
+                  Text { text: "No folders yet"; bold: true }
+                  Text { text: "Name one below, then add apps to it."; style: small; color: muted }
+                }
+              } else {
+                Column {
+                  fill: width
+                  background: alpha(surface, 0.45)
+                  radius: 18 * corners
+                  padding: [2, 2]
+                  gap: 0
+                  for f, i in folders key f.name {
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 10
+                      padding: [8, 12]
+                      MiniFolder {
+                        f: f
+                        list: (f.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+                        px: 38
+                      }
+                      Column {
+                        weight: 1
+                        gap: 1
+                        Text { text: f.name; maxLines: 1 }
+                        Text { text: "${len(f.apps ?? [])} apps"; fontSize: 11; color: muted }
+                      }
+                      Text {
+                        text: i > 0 ? "↑" : " "
+                        width: 22
+                        align: center
+                        color: accent
+                        onTap: if i > 0 {
+                          let next = set(set(folders, i, folders[i - 1]), i - 1, folders[i])
+                          cfg = merge(c, {folders: next})
+                        }
+                      }
+                      Text {
+                        text: i < len(folders) - 1 ? "↓" : " "
+                        width: 22
+                        align: center
+                        color: accent
+                        onTap: if i < len(folders) - 1 {
+                          let next = set(set(folders, i, folders[i + 1]), i + 1, folders[i])
+                          cfg = merge(c, {folders: next})
+                        }
+                      }
+                      Text {
+                        text: "edit"
+                        fontSize: 12
+                        color: accent
+                        onTap: { editFolder = i; renameText = f.name; note = ""; folderFind = "" }
+                      }
+                    }
+                    if i < len(folders) - 1 { Rule { } }
+                  }
+                }
+              }
+
+              Row {
+                align: center
+                gap: 8
+                padding: [2, 4]
+                radius: 14
+                background: alpha(surface, 0.45)
+                Input {
+                  text: newFolder
+                  placeholder: "new folder name"
+                  weight: 1
+                  clear: true
+                  onChange: newFolder = value
+                  onSubmit: if trim(value) != "" {
+                    let name = trim(value)
+                    if any(folders, f => lower(f.name ?? "") == lower(name)) {
+                      note = "a folder with that name exists"
+                    } else {
+                      cfg = merge(c, {folders: flatten([folders, [{name: name, apps: []}]])})
+                      newFolder = ""
+                      note = ""
+                    }
+                  }
+                }
+                Text {
+                  text: "add"
+                  color: accent
+                  bold: true
+                  padding: [12, 6]
+                  onTap: if trim(newFolder) != "" {
+                    let name = trim(newFolder)
+                    if any(folders, f => lower(f.name ?? "") == lower(name)) {
+                      note = "a folder with that name exists"
+                    } else {
+                      cfg = merge(c, {folders: flatten([folders, [{name: name, apps: []}]])})
+                      newFolder = ""
+                      note = ""
+                    }
+                  }
+                }
+              }
+              if note != "" { Text { text: note; color: orange; style: small } }
+              Text {
+                text: "Long-press any app to put it in a folder; long-press a folder on the drawer to manage or delete it."
+                style: small
+                color: muted
+              }
+            }
+          }
+
+          // Favourites: what's pinned, then every app with its star.
+          if settingsTab == "favourites" {
+            Column {
+              weight: 1
+              fill: width
+              gap: 8
+
+              if len(favApps) == 0 {
+                Column {
+                  fill: width
+                  align: center
+                  gap: 6
+                  padding: [22, 18]
+                  radius: 18 * corners
+                  background: alpha(surface, 0.45)
+                  Text { text: "★"; fontSize: 28; color: alpha(muted, 0.8) }
+                  Text { text: "No favourites yet"; bold: true }
+                  Text {
+                    text: "Long-press an app in the drawer to pin it, or tap the star beside one below."
+                    style: small
+                    color: muted
+                    align: center
+                  }
+                }
+              } else {
+                Column {
+                  fill: width
+                  background: alpha(surface, 0.45)
+                  radius: 18 * corners
+                  padding: [2, 2]
+                  gap: 0
+                  for a, i in take(favApps, 4) key a.key {
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 12
+                      padding: [8, 14]
+                      Icon { a: a; px: 34; mono: d.monochrome }
+                      Text { text: a.name; weight: 1; maxLines: 1 }
+                      Text {
+                        text: "remove"
+                        color: red
+                        fontSize: 13
+                        onTap: cfg = merge(c, {favourites: favourites.filter(k => k != a.key)})
+                      }
+                    }
+                    if i < min(len(favApps), 4) - 1 { Rule { } }
+                  }
+                  if len(favApps) > 4 {
+                    Text {
+                      text: "+${len(favApps) - 4} more, starred below"
+                      style: small
+                      color: muted
+                      padding: [10, 14]
+                    }
+                  }
+                }
+              }
+
+              Row {
+                align: center
+                gap: 8
+                padding: [2, 4]
+                radius: 14
+                background: alpha(surface, 0.45)
+                Input {
+                  text: favFind
+                  placeholder: "find an app"
+                  weight: 1
+                  clear: true
+                  onChange: favFind = value
+                }
+              }
+
+              Column {
+                lazy: true
+                weight: 1
+                fill: width
+                gap: 2
+                for a in favList key a.key {
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 10
+                    padding: [8, 10]
+                    radius: 12 * corners
+                    background: contains(favourites, a.key) ? alpha(accent, 0.08) : transparent
+                    onTap: cfg = merge(c, {favourites: contains(favourites, a.key) ? favourites.filter(k => k != a.key) : flatten([favourites, [a.key]])})
+                    Icon { a: a; px: 34; mono: d.monochrome }
+                    Text { text: a.name; weight: 1; maxLines: 1 }
+                    Text {
+                      text: contains(favourites, a.key) ? "★" : "☆"
+                      fontSize: 18
+                      width: 30
+                      align: end
+                      color: contains(favourites, a.key) ? accent : muted
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Hidden: what's out of the way, and the way back.
+          if settingsTab == "hidden" {
+            Column {
+              weight: 1
+              fill: width
+              gap: 12
+
+              if len(hidden) == 0 {
+                Column {
+                  weight: 1
+                  align: center
+                  gap: 6
+                  Text { text: "No hidden apps"; bold: true }
+                  Text { text: "Long-press an app and choose “hide app”."; style: small; color: muted }
+                }
+              } else {
+                Row {
+                  align: center
+                  gap: 8
+                  Text { text: "${len(hidden)} hidden"; style: label; color: muted; weight: 1 }
+                  Text {
+                    text: "show all"
+                    color: accent
+                    fontSize: 13
+                    onTap: cfg = merge(c, {hidden: []})
+                  }
+                }
+                Column {
+                  lazy: true
+                  weight: 1
+                  fill: width
+                  gap: 2
+                  for k in hidden key k {
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 10
+                      padding: [8, 10]
+                      radius: 12 * corners
+                      background: alpha(surface, 0.45)
+                      if find(apps, a => a.key == k) != null {
+                        Icon { a: find(apps, a => a.key == k); px: 34; mono: d.monochrome }
+                      }
+                      Text { text: find(apps, a => a.key == k).name ?? k; weight: 1; maxLines: 1 }
+                      Text {
+                        text: "show"
+                        color: accent
+                        fontSize: 13
+                        onTap: cfg = merge(c, {hidden: hidden.filter(h => h != k)})
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          text: "The drawer's gesture is set in the launcher's settings › gestures."
+          style: small
+          color: muted
+          onTap: launcher("settings")
+        }
+      }
+    }
+
+    // Adding an app to a folder or a tab: pick one, or name a new one.
+    if picker != "" {
+      Column {
+        fill: true
+        background: alpha(background, 0.99)
+        padding: [16, 12, 16, 10]
+        gap: 10
+        Row {
+          align: center
+          gap: 8
+          Column {
+            weight: 1
+            gap: 0
+            Text { text: pickerMode == "tab" ? "add to tab" : "add to folder"; style: title; maxLines: 1 }
+            Text { text: find(apps, a => a.key == picker).name ?? "app"; style: small; color: muted; maxLines: 1 }
+          }
+          Text {
+            text: "cancel"
+            color: muted
+            padding: [10, 4]
+            onTap: { picker = ""; newFolder = ""; newTab = ""; note = "" }
+          }
+        }
+        if pickerMode == "folder" {
+          Column {
+            scroll: true
+            weight: 1
+            gap: 4
+            if len(folders) == 0 {
+              Text { text: "No folders yet. Name one below."; style: small; color: muted; padding: [8, 4] }
+            }
+            for f, i in folders key f.name {
+              Row {
+                align: center
+                gap: 10
+                padding: [9, 8]
+                radius: 12 * corners
+                background: alpha(surface, 0.4)
+                onTap: {
+                  let cleaned = folders.map(x => merge(x, {apps: (x.apps ?? []).filter(k => k != picker)}))
+                  let target = get(cleaned, i, {name: "", apps: []})
+                  cfg = merge(c, {folders: set(cleaned, i, merge(target, {apps: flatten([target.apps ?? [], [picker]])}))})
+                  picker = ""
+                }
+                MiniFolder {
+                  f: f
+                  list: (f.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+                  px: 40
+                }
+                Text { text: f.name; weight: 1; maxLines: 1 }
+                Text { text: "${len(f.apps ?? [])}"; style: small; color: muted }
+              }
+            }
+            if contains(foldered, picker) {
+              Row {
+                align: center
+                gap: 10
+                padding: [10, 8]
+                radius: 12 * corners
+                background: alpha(red, 0.1)
+                onTap: {
+                  cfg = merge(c, {folders: folders.map(f => merge(f, {apps: (f.apps ?? []).filter(k => k != picker)}))})
+                  picker = ""
+                }
+                Text { text: "remove from its folder"; color: red; weight: 1 }
+              }
+            }
+          }
+          Row {
+            align: center
+            gap: 8
+            Input {
+              text: newFolder
+              placeholder: "or a new folder name"
+              weight: 1
+              clear: true
+              onChange: newFolder = value
+              onSubmit: if trim(value) != "" {
+                let name = trim(value)
+                if any(folders, f => lower(f.name ?? "") == lower(name)) {
+                  note = "a folder with that name exists"
+                } else {
+                  let cleaned = folders.map(f => merge(f, {apps: (f.apps ?? []).filter(k => k != picker)}))
+                  cfg = merge(c, {folders: flatten([cleaned, [{name: name, apps: [picker]}]])})
+                  newFolder = ""
+                  picker = ""
+                  note = ""
+                }
+              }
+            }
+            Text {
+              text: "create"
+              color: accent
+              padding: [12, 6]
+              onTap: if trim(newFolder) != "" {
+                let name = trim(newFolder)
+                if any(folders, f => lower(f.name ?? "") == lower(name)) {
+                  note = "a folder with that name exists"
+                } else {
+                  let cleaned = folders.map(f => merge(f, {apps: (f.apps ?? []).filter(k => k != picker)}))
+                  cfg = merge(c, {folders: flatten([cleaned, [{name: name, apps: [picker]}]])})
+                  newFolder = ""
+                  picker = ""
+                  note = ""
+                }
+              }
+            }
+          }
+        }
+        if pickerMode == "tab" {
+          Column {
+            scroll: true
+            weight: 1
+            gap: 4
+            if len(tabs.filter(t => t.kind == "custom")) == 0 {
+              Text { text: "No tabs of apps yet. Name one below."; style: small; color: muted; padding: [8, 4] }
+            }
+            for tb, i in tabs key tb.name {
+              if tb.kind == "custom" {
+                Row {
+                  align: center
+                  gap: 10
+                  padding: [9, 8]
+                  radius: 12 * corners
+                  background: alpha(surface, 0.4)
+                  onTap: {
+                    let target = get(tabs, i, {name: "", kind: "custom", apps: []})
+                    cfg = merge(c, {tabs: set(tabs, i, merge(target, {apps: flatten([(target.apps ?? []).filter(k => k != picker), [picker]])}))})
+                    picker = ""
+                  }
+                  MiniFolder {
+                    f: tb
+                    list: (tb.apps ?? []).map(k => find(visible, a => a.key == k)).filter(a => a != null)
+                    px: 40
+                  }
+                  Text { text: tb.name; weight: 1; maxLines: 1 }
+                  Text { text: "${len(tb.apps ?? [])}"; style: small; color: muted }
+                }
+              }
+            }
+            if any(tabs, t => t.kind == "custom" && contains(t.apps ?? [], picker)) {
+              Row {
+                align: center
+                gap: 10
+                padding: [10, 8]
+                radius: 12 * corners
+                background: alpha(red, 0.1)
+                onTap: {
+                  cfg = merge(c, {tabs: tabs.map(t => merge(t, {apps: (t.apps ?? []).filter(k => k != picker)}))})
+                  picker = ""
+                }
+                Text { text: "remove from its tabs"; color: red; weight: 1 }
+              }
+            }
+          }
+          Row {
+            align: center
+            gap: 8
+            Input {
+              text: newTab
+              placeholder: "or a new tab name"
+              weight: 1
+              clear: true
+              onChange: newTab = value
+              onSubmit: if trim(value) != "" {
+                let name = trim(value)
+                if lower(name) == "all" || any(tabs, t => lower(t.name ?? "") == lower(name)) {
+                  note = "a tab with that name exists"
+                } else {
+                  cfg = merge(c, {tabs: flatten([tabs, [{name: name, kind: "custom", apps: [picker]}]])})
+                  newTab = ""
+                  picker = ""
+                  note = ""
+                }
+              }
+            }
+            Text {
+              text: "create"
+              color: accent
+              padding: [12, 6]
+              onTap: if trim(newTab) != "" {
+                let name = trim(newTab)
+                if lower(name) == "all" || any(tabs, t => lower(t.name ?? "") == lower(name)) {
+                  note = "a tab with that name exists"
+                } else {
+                  cfg = merge(c, {tabs: flatten([tabs, [{name: name, kind: "custom", apps: [picker]}]])})
+                  newTab = ""
+                  picker = ""
+                  note = ""
+                }
+              }
+            }
+          }
+        }
+        if note != "" { Text { text: note; color: orange; style: small } }
+      }
+    }
+  }
+}

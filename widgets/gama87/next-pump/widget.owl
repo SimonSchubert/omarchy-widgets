@@ -1,0 +1,715 @@
+// A fuel log that needs one thing: the odometer, and of that only the last three digits.
+// The rest of the number is worked out from your pace, skipped volumes and prices are estimated (≈),
+// and the tile is a road: each pump stands as high as that tank was thirsty, the car is where you
+// probably are now, and the pump on the right is the next fill-up.
+widget "next pump" {
+  size: 6x3
+  minSize: 3x2
+
+  meta { owl: 24; description: "A fuel log that asks only for the last 3 digits of your odometer, fills in the rest, and shows the road to your next fill-up. Any units, several cars, offline."; version: "1.0"; license: "MIT"; category: "productivity" }
+
+  // No network, no shell, no permissions: a clock, and what's typed.
+  source now = clock every 1m
+
+  // Everything a person reads, in one place to translate. `per` shows a consumption c in the unit u.
+  strings {
+    en {
+      name: "next pump"
+      per: (c, u) => fmtNum(u.inv ? u.f / c : c * u.f, u.digits ?? 1)
+      first: "Log your first fill-up"; firstShort: "First fill-up"; only: "Only the odometer is required."
+      three: "Just the last 3 digits will do."
+      soon: "Fill up soon"; due: "you usually have by now"
+      guess: "a first guess, until your next fill-up"; guessShort: "a first guess"
+      next: d => "to the next pump, ${d}"; nextShort: d => "next pump ${d}"
+      fill: "Fill-up"; edit: "Edit"; road: "Road"; optional: u => "${u}, optional"
+      below: k => "The last fill-up was at ${k}"; above: k => "The next fill-up is at ${k}"
+      start: "First reading. The road starts here."; since: (k, u, d) => "+${k} ${u} since ${d}"
+      today: "Filled up today"; filled: "Filled up"
+      save: "Save"; delete: "Delete"; deleted: "Fill-up deleted"; undo: "Undo"
+      price: "price"; odometer: "odometer"; litres: "litres"
+      empty: "Nothing logged yet. Your road starts with the first fill-up."
+      learn: "One more fill-up, and your pace, range and consumption show up here."
+      how: "Each pump stands as high as that tank was thirsty."; hollow: "Hollow pumps have no volume to go by."
+      same: "Last tank: exactly your average."; thirsty: p => "Last tank: ${p}% thirstier than your average."; lean: p => "Last tank: ${p}% leaner than your average."
+      per100: u => "per 100 ${u}"; inYear: y => "in ${y}"; day: "a day"; tank: "a tank"; moon: "to the Moon"
+      begin: "start"; add: u => "add ${u}"; csv: "Export as CSV"
+      cars: "Cars"; car: i => "Car ${i}"; addCar: "+ Add"; nameCar: c => "Rename ${c}"
+      remove: c => "Remove ${c}"; sure: (c, k) => "Tap again to remove ${c} and its fill-ups (${k})"
+      region: "Set all units for"; km: "kilometres"; mi: "miles"; pump: "Sold in"; use: "Consumption"; currency: "Currency"
+      other: "or type another, such as Kč"
+      note: "Changing units converts what you've logged. Prices keep the currency they were paid in."
+    }
+  }
+
+  // ---------- kept ----------
+  // A fill-up: {id, car, kind, t, odo, vol, price, cur}. odo is in km, vol in litres (or kWh, kg) and price
+  // per one of those, so units only change how they're shown; vol and price are null when skipped.
+  state items = [] persist
+  state nextId = 1 persist
+  state dist = "km" persist
+  state sold = "L" persist
+  state eff = "L/100 km" persist
+  state cur = "€" persist
+  state cars = [{id: 1}] persist    // {id, name, sold, eff}: each car keeps its own units
+  state car = 1 persist
+
+  // ---------- what's being typed ----------
+  state tab = "fill"
+  state field = "km"
+  state kmT = ""
+  state volT = ""
+  state priceT = ""
+  state back = 0               // days the fill-up is moved back
+  state editId = 0
+  state volWas = ""             // what an edit opened with: left alone, it's saved as it was
+  state priceWas = ""
+  state pick = 0               // a car to change to
+  state sure = false           // remove was tapped once
+  state saving = false         // Save was pressed
+  state gone = null            // the last deleted one, for undo
+
+  // ---------- units ----------
+  let vols = [
+    {id: "L", name: str.litres, kind: "L", f: 1},
+    {id: "gal US", name: "gal US", kind: "L", f: 3.785412},
+    {id: "gal UK", name: "gal UK", kind: "L", f: 4.54609},
+    {id: "kWh", name: "kWh", kind: "kWh", f: 1},
+    {id: "kg", name: "kg (CNG, H₂)", kind: "kg", f: 1}
+  ]
+  // c is litres per km: inv ? f / c : c * f
+  let effs = [
+    {id: "L/100 km", kind: "L", inv: false, f: 100},
+    {id: "km/L", kind: "L", inv: true, f: 1},
+    {id: "mpg US", kind: "L", inv: true, f: 2.352146},
+    {id: "mpg UK", kind: "L", inv: true, f: 2.824809},
+    {id: "km/gal US", kind: "L", inv: true, f: 3.785412},
+    {id: "mi/L", kind: "L", inv: true, f: 0.621371},
+    {id: "L/mil", kind: "L", inv: false, f: 10, digits: 2},
+    {id: "kWh/100 km", kind: "kWh", inv: false, f: 100},
+    {id: "km/kWh", kind: "kWh", inv: true, f: 1},
+    {id: "mi/kWh", kind: "kWh", inv: true, f: 0.621371},
+    {id: "kWh/100 mi", kind: "kWh", inv: false, f: 160.9344},
+    {id: "Wh/km", kind: "kWh", inv: false, f: 1000, digits: 0},
+    {id: "kg/100 km", kind: "kg", inv: false, f: 100},
+    {id: "km/kg", kind: "kg", inv: true, f: 1},
+    {id: "mi/kg", kind: "kg", inv: true, f: 0.621371}
+  ]
+  let regions = [
+    {n: "Europe", d: "km", v: "L", e: "L/100 km", c: "€"},
+    {n: "UK", d: "mi", v: "L", e: "mpg UK", c: "£"},
+    {n: "USA", d: "mi", v: "gal US", e: "mpg US", c: "$"},
+    {n: "Canada, Australia", d: "km", v: "L", e: "L/100 km", c: "$"},
+    {n: "Japan", d: "km", v: "L", e: "km/L", c: "¥"},
+    {n: "India", d: "km", v: "L", e: "km/L", c: "₹"},
+    {n: "Brazil", d: "km", v: "L", e: "km/L", c: "R$"},
+    {n: "Colombia", d: "km", v: "gal US", e: "km/gal US", c: "$"},
+    {n: "Sweden", d: "km", v: "L", e: "L/mil", c: "kr"},
+    {n: "Electric", d: "km", v: "kWh", e: "kWh/100 km", c: "€"}
+  ]
+  let dF = dist == "mi" ? 1.609344 : 1
+  let volU = vols.find(v => v.id == sold) ?? vols[0]
+  let vF = volU.f
+  let kind = volU.kind
+  let effU = effs.find(e => e.id == eff && e.kind == kind) ?? effs.find(e => e.kind == kind)
+  let dec = sub(fmtNum(1.5, 1), 1, 2)          // the phone's decimal mark
+
+  let soft = mix(muted, foreground, 0.5)       // secondary text, readable on dark themes too
+
+  // ---------- what the log says ----------
+  let carNow = cars.find(c => c.id == car) ?? cars[0]
+  let carName = carNow.name ?? str.car(carNow.id)
+  let log = items.filter(e => (e.car ?? 1) == car)
+  let n = len(log)
+  let lastE = n > 0 ? log[-1] : null
+  // From one fill-up to the next. A volume of another kind (kWh in a car now on litres) counts as not known.
+  let legs = range(1, max(n, 1)).map(i => {d: log[i].odo - log[i - 1].odo, v: (log[i].kind ?? "L") == kind ? log[i].vol : null})
+  let rates = legs.filter(l => l.v != null && l.d > 0).map(l => l.v / l.d).sort()
+  let med = len(rates) > 0 ? rates[floor(len(rates) / 2)] : null
+  // A forgotten fill-up or a splash of fuel would bend the average: leave far-off tanks out of it.
+  let fair = legs.filter(l => l.v != null && l.d > 0 && (len(rates) < 3 || (l.v / l.d > med * 0.55 && l.v / l.d < med * 1.8)))
+  let avg = len(fair) > 0 ? sum(fair, l => l.v) / sum(fair, l => l.d) : null
+  let near = legs.drop(max(len(legs) - 8, 0))
+  let dists = near.map(l => l.d).sort()
+  let typical = len(dists) > 0 ? max(dists[floor(len(dists) / 2)], 30) : 550
+  let from = n > 1 ? log[max(n - 7, 0)] : null
+  let span = from == null ? 0 : (lastE.t - from.t) / 86400
+  let paceKnown = span >= 1
+  let pace = paceKnown ? max((lastE.odo - from.odo) / span, 1) : 35       // km a day
+  let clockNow = now ?? (lastE == null ? 0 : lastE.t)
+  let driven = lastE == null ? 0 : max((clockNow - lastE.t) / 86400, 0) * pace
+  let prog = clamp(driven / typical, 0, 1)
+  let left = max(typical - driven, 0)
+  let nextAt = lastE == null ? null : lastE.t + typical / pace * 86400
+  let priced = log.filter(e => e.price != null && e.cur == cur && (e.kind ?? "L") == kind)
+  let lastPrice = len(priced) > 0 ? priced[-1].price : null               // per litre
+  let lastLeg = len(legs) > 0 ? legs[-1] : null
+  let diff = lastLeg != null && lastLeg.v != null && avg != null && len(fair) > 1 ? round((lastLeg.v / lastLeg.d / avg - 1) * 100) : null
+
+  let year = fmtTime(clockNow, "yyyy")
+  let spentList = range(n).map(i => {t: log[i].t, cur: log[i].cur, kind: log[i].kind ?? "L", v: log[i].vol ?? (i > 0 && avg != null ? legs[i - 1].d * avg : 0), p: log[i].price ?? lastPrice ?? 0, est: log[i].vol == null || log[i].price == null})
+    .filter(e => e.cur == cur && (!e.est || e.kind == kind) && fmtTime(e.t, "yyyy") == year)
+  let spent = sum(spentList, e => e.v * e.p)
+  let money = spent >= 100 || (lastPrice ?? 0) > 50 ? 0 : 2
+
+  // ---------- the number being typed ----------
+  let edit = editId == 0 ? null : log.find(e => e.id == editId)
+  let at0 = edit == null ? n : count(log, e => e.odo < edit.odo)
+  let prevE = at0 > 0 ? log[at0 - 1] : null
+  let nextE = edit != null && at0 + 1 < n ? log[at0 + 1] : null
+  let lo = prevE == null ? null : round(prevE.odo / dF)
+  let hi = nextE == null ? null : round(nextE.odo / dF)
+  let guess = edit != null ? round(edit.odo / dF) : prevE == null ? null : round(lo + (paceKnown ? (driven + typical) / 2 : typical) / dF)
+  let p10 = pow(10, len(kmT))
+  let typed = num(kmT, 0)
+  // All digits typed: as it stands. Fewer: the reading past the last one that ends in them, nearest the guess.
+  let whole = guess == null || len(kmT) >= len(str(lo ?? guess))
+  let ends = whole ? [] : [-1, 0, 1, 2].map(k => (floor(guess / p10) + k) * p10 + typed).filter(c => c > (lo ?? 0) && (hi == null || c < hi)).sortBy(c => abs(c - guess))
+  let km = kmT == "" ? (edit == null ? null : guess) : whole ? typed : first(ends)
+  let ok = km != null && km > (lo ?? 0) && (hi == null || km < hi)
+  let shownKm = km ?? guess ?? 0
+  let reel = pad("${int(shownKm)}", 6, "0")
+  let legKm = km != null && lo != null && km > lo ? (km - lo) * dF : null
+
+  // An edit keeps the kind of fuel and the currency it was logged with.
+  let inKind = edit == null ? kind : edit.kind ?? "L"
+  let inU = inKind == kind ? volU : vols.find(v => v.kind == inKind)
+  let inCur = edit == null ? cur : edit.cur
+  let volN = volT == "" || volT == "0." ? null : !contains(volT, ".") && len(volT) >= 4 ? num(volT) / 100 : num(volT)
+  let volEst = legKm != null && avg != null && inKind == kind ? legKm * avg / inU.f : null
+  // 1489 is 1.489 and 139.9 pence is 1.399: the decimal mark goes where it's nearest the last price.
+  let like = log.filter(e => e.price != null && e.cur == inCur && (e.kind ?? "L") == inKind && e.id != editId)
+  let priceLast = len(like) > 0 ? like[-1].price * inU.f : null
+  let priceRef = priceLast ?? (inKind != "L" ? null : inCur == "€" || inCur == "£" ? 1.5 * inU.f : inCur == "$" && dist == "mi" && sold == "gal US" ? 3.5 : null)
+  let priceRaw = priceT == "" || num(priceT, 0) <= 0 ? null : num(priceT)
+  let priceOff = priceRaw == null || priceRef == null ? 1 : max(priceRaw / priceRef, priceRef / priceRaw)
+  let asTyped = priceRaw == null || priceRef == null || priceT == priceWas || (contains(priceT, ".") && priceOff < 20)
+  let priceN = asTyped ? priceRaw : first([1, 10, 100, 1000, 10000].map(k => priceRaw / k).sortBy(v => max(v / priceRef, priceRef / v)))
+  let priceNow = priceN ?? priceLast
+  let volNow = volN ?? volEst
+  let cNow = legKm != null && volN != null && volN > 0 && inKind == kind ? volN * inU.f / legKm : null
+
+  // The day moves freely between the fill-ups before and after it, never past today.
+  let entryT = (edit == null ? clockNow : edit.t) - back * 86400
+  let canBack = prevE == null || fmtTime(entryT - 86400, "yyyyMMdd") >= fmtTime(prevE.t, "yyyyMMdd")
+  let canOn = entryT + 86400 <= clockNow && (nextE == null || fmtTime(entryT + 86400, "yyyyMMdd") <= fmtTime(nextE.t, "yyyyMMdd"))
+
+  let said = kmT == "" && edit == null ? (n == 0 ? str.only : str.three)
+    : !ok ? (hi != null && km != null && km >= hi ? str.above(fmtNum(hi)) : str.below(fmtNum(lo ?? 0)))
+    : legKm == null ? str.start
+    : str.since(fmtNum(legKm / dF), dist, fmtTime(prevE.t, "d MMM"))
+  let nextDay = nextAt == null ? "" : fmtTime(nextAt, nextAt - clockNow < 6 * 86400 ? "EEEE" : "EEE d MMM")
+  let wide = (tileWidth ?? 300) > 240
+
+  onTap: {
+    tab = "fill"; field = "km"; kmT = ""; volT = ""; priceT = ""; volWas = ""; priceWas = ""; back = 0; editId = 0; gone = null; sure = false
+    screen()
+  }
+
+  when saving {
+    saving = false
+    if ok {
+      let e = {
+        id: edit == null ? nextId : edit.id, car: car, kind: inKind, cur: inCur
+        t: max(entryT, prevE == null ? 0 : prevE.t + 60)
+        odo: edit != null && km == guess ? edit.odo : km * dF
+        vol: edit != null && volT == volWas ? edit.vol : volN == null || volN <= 0 ? null : volN * inU.f
+        price: edit != null && priceT == priceWas ? edit.price : priceN == null ? null : priceN / inU.f
+      }
+      if edit == null { nextId = nextId + 1 }
+      // A list holds 1000: past that, the oldest go.
+      let all = (items.filter(x => x.id != e.id) + [e]).sortBy(x => x.t)
+      items = all.drop(max(len(all) - 1000, 0)).sortBy(x => x.odo)
+      kmT = ""; volT = ""; priceT = ""; volWas = ""; priceWas = ""; back = 0; editId = 0; field = "km"; gone = null
+      tab = "road"
+    }
+  }
+
+  when pick != 0 {
+    let to = cars.find(c => c.id == pick)
+    cars = cars.map(c => c.id == car ? merge(c, {sold: sold, eff: eff}) : c)
+    pick = 0
+    if to != null {
+      car = to.id; sold = to.sold ?? sold; eff = to.eff ?? eff
+      kmT = ""; volT = ""; priceT = ""; volWas = ""; priceWas = ""; back = 0; editId = 0; field = "km"; gone = null; sure = false
+    }
+  }
+
+  // ---------- the road ----------
+  component Road(labels = false, pos = 0) {
+    Canvas {
+      fill: true
+      let show = legs.drop(max(len(legs) - (labels ? 7 : width < 220 ? 2 : 6), 0))
+      let w = show.map(l => clamp(l.d / typical, 0.45, 1.5))
+      let padX = 12
+      let unit = (width - padX * 2) / (sum(w) + 1.5)
+      let top = labels ? 34 : 24
+      let low = height - 12
+      // pumps: the start, each fill-up, then the one to come
+      let xs = scan(w, (s, v) => s + v * unit, padX)
+      let hs = show.map(l => l.v == null || avg == null || l.d <= 0 ? 0.5 : clamp((l.v / l.d / avg - 0.7) / 0.6, 0, 1))
+      let px = (len(xs) == len(w) ? [padX] + xs : xs) + [width - padX]
+      let py = ([0.5] + hs + [0.5]).map(h => lerp(low - 6, top, h))
+      let last = len(px) - 2
+      let x0 = px[last]
+      let x1 = px[last + 1]
+      let ease = range(13).map(s => [s / 12, 0.5 - cos(s * pi / 12) / 2])
+      let past = last == 0 ? [] : flatten(range(last).map(j => ease.map(e => [lerp(px[j], px[j + 1], e[0]), lerp(py[j], py[j + 1], e[1])])))
+      let cx = lerp(x0, x1, pos)
+      let cy = lerp(py[last], py[last + 1], 0.5 - cos(pos * pi) / 2)
+      let done = range(13).map(s => pos * s / 12).map(q => [lerp(x0, x1, q), lerp(py[last], py[last + 1], 0.5 - cos(q * pi) / 2)])
+      let way = past + done
+
+      path([[way[0][0], height]] + way + [[cx, height]], closed: true, fill: linear(0, top, 0, height, [alpha(accent, 0.35), alpha(accent, 0.04)]))
+      for s in range(40) {
+        let q = s / 40
+        if q > pos && q < 0.97 {
+          circle(lerp(x0, x1, q), lerp(py[last], py[last + 1], 0.5 - cos(q * pi) / 2), 0.9, fill: muted)
+        }
+      }
+      path(way, stroke: accent, width: 2.5, cap: round)
+
+      // past fill-ups: filled when the volume is known, hollow when estimated
+      for l, i in show {
+        let c = l.v == null || avg == null ? muted : l.v / l.d > avg * 1.04 ? orange : l.v / l.d < avg * 0.96 ? green : foreground
+        circle(px[i + 1], py[i + 1], 4, fill: l.v == null ? background : c)
+        circle(px[i + 1], py[i + 1], 4, stroke: l.v == null ? muted : background, width: 1.5)
+        if labels && l.v != null && l.d > 0 {
+          text(str.per(l.v / l.d, effU), px[i + 1], py[i + 1] - 14, size: 11, align: center, color: c)
+        }
+      }
+
+      // the next pump
+      let gx = x1 - 5
+      let gy = py[last + 1]
+      let gc = pos > 0.85 ? orange : foreground
+      rect(gx - 5, gy - 17, 10, 17, radius: 2, fill: gc)
+      rect(gx - 3, gy - 14.5, 6, 4.5, radius: 0.5, fill: background)
+      path([[gx + 5, gy - 13], [gx + 8.5, gy - 10.5], [gx + 8.5, gy - 3], [gx + 5, gy - 3]], stroke: gc, width: 1.4)
+
+      // the car, nose to the next pump
+      let carX = max(min(cx, x1 - 26), min(x0 + 24, x1 - 26))
+      let q2 = clamp((carX - x0) / max(x1 - x0, 1), 0, 1)
+      let carY = lerp(py[last], py[last + 1], 0.5 - cos(q2 * pi) / 2)
+      let slope = deg(atan2((py[last + 1] - py[last]) * sin(q2 * pi) * 1.57, max(x1 - x0, 1)))
+      rotate(slope, carX, carY) {
+        path([[carX - 7, carY - 9], [carX - 4, carY - 15], [carX + 4, carY - 15], [carX + 8, carY - 9]], closed: true, fill: foreground)
+        rect(carX - 12, carY - 10, 24, 7, radius: 2.5, fill: foreground)
+        circle(carX - 6.5, carY - 3, 3.2, fill: background)
+        circle(carX + 6.5, carY - 3, 3.2, fill: background)
+        circle(carX - 6.5, carY - 3, 2.1, fill: foreground)
+        circle(carX + 6.5, carY - 3, 2.1, fill: foreground)
+      }
+    }
+  }
+
+  // ---------- the tile ----------
+  Column {
+    fill: true
+    gap: 2
+    if n == 0 {
+      Text { text: len(cars) > 1 ? carName : str.name; color: soft; maxLines: 1 }
+      Text { text: wide ? str.first : str.firstShort; style: title; maxLines: 1 }
+      Text { text: str.only; style: small; color: soft; maxLines: 2 }
+    } else {
+      Row {
+        fill: width
+        align: top
+        Column {
+          weight: 1
+          gap: 0
+          Text {
+            text: left < 1 ? str.soon : "≈ ${fmtNum(left / dF)} ${dist}"
+            style: title; maxLines: 1
+            color: prog > 0.85 ? orange : foreground
+          }
+          Text {
+            text: "${len(cars) > 1 ? "${carName} · " : ""}${!paceKnown ? (wide ? str.guess : str.guessShort) : left < 1 ? str.due : wide && len(cars) == 1 ? str.next(nextDay) : wide || len(cars) == 1 ? str.nextShort(nextDay) : nextDay}"
+            style: small; color: soft; maxLines: 1
+          }
+        }
+        if avg != null && wide {
+          Column {
+            gap: 0
+            align: end
+            Text { text: str.per(avg, effU); style: title; maxLines: 1 }
+            Text { text: effU.id; style: small; color: soft; maxLines: 1 }
+          }
+        }
+      }
+    }
+    Box { weight: 1; fill: width; Road { pos: prog } }
+  }
+
+  // ---------- the screen ----------
+  component Tab(id, label) {
+    Box {
+      fill: width
+      padding: [6, 10]
+      radius: 8 * corners
+      align: center
+      background: tab == id ? alpha(accent, 0.18) : transparent
+      onTap: {
+        haptic("light")
+        tab = id
+        // leaving an edit drops it
+        sure = false
+        if id != "fill" && editId != 0 { editId = 0; volWas = ""; priceWas = ""; kmT = ""; volT = ""; priceT = ""; back = 0; field = "km" }
+      }
+      Text { text: label; align: center; maxLines: 1; color: tab == id ? accent : soft }
+    }
+  }
+
+  component Reel(digit, lit) {
+    Box {
+      fill: width
+      height: 64
+      radius: 8 * corners
+      background: lit ? alpha(accent, 0.16) : surface
+      align: center
+      clip: true
+      Text { text: digit; align: center; font: mono; fontSize: 38; color: lit ? foreground : soft }
+    }
+  }
+
+  component Field(id, label, value, ghost) {
+    Column {
+      fill: width
+      gap: 2
+      padding: [12, 8]
+      radius: 8 * corners
+      border: 1.5
+      borderColor: field == id ? accent : border
+      onTap: { haptic("light"); field = id }
+      Text { text: label; style: small; color: field == id ? accent : soft; maxLines: 1 }
+      Text { text: value == "" ? ghost : value; fontSize: 22; font: mono; color: value == "" ? soft : foreground; maxLines: 1 }
+    }
+  }
+
+  component Key(k) {
+    Box {
+      fill: width
+      height: clamp(((screenHeight ?? 700) - 470) / 4, 40, 54)
+      radius: 8 * corners
+      background: surface
+      align: center
+      onTap: {
+        haptic("light")
+        if k == "del" {
+          if field == "km" { kmT = take(kmT, max(len(kmT) - 1, 0)) }
+          else if field == "vol" { volT = take(volT, max(len(volT) - 1, 0)) }
+          else { priceT = take(priceT, max(len(priceT) - 1, 0)) }
+        } else if field == "km" {
+          if k != "." && len(kmT) < 7 { kmT = "${kmT}${k}" }
+        } else if field == "vol" {
+          if len(volT) < 7 && !(k == "." && contains(volT, ".")) { volT = k == "." && volT == "" ? "0." : "${volT}${k}" }
+        } else {
+          if len(priceT) < 8 && !(k == "." && contains(priceT, ".")) { priceT = k == "." && priceT == "" ? "0." : "${priceT}${k}" }
+        }
+      }
+      Text { text: k == "del" ? "⌫" : k == "." ? dec : k; align: center; fontSize: 22; color: k == "." && field == "km" ? border : foreground }
+    }
+  }
+
+  component Chip(label, on) {
+    Row {
+      padding: [14, 10]
+      radius: 8 * corners
+      border: 1
+      borderColor: on ? accent : border
+      background: on ? alpha(accent, 0.18) : transparent
+      Text { text: label; color: on ? accent : foreground; maxLines: 1 }
+    }
+  }
+
+  component Cars() {
+    for c in cars key c.id { Row { onTap: { haptic("light"); pick = c.id }; Chip { label: c.name ?? str.car(c.id); on: c.id == car } } }
+  }
+
+  component Stat(label, value) {
+    Column {
+      gap: 0
+      fill: width
+      Text { text: value; fontSize: 20; maxLines: 1 }
+      Text { text: label; style: small; color: soft; maxLines: 1 }
+    }
+  }
+
+  screen {
+    title: str.name
+    Column {
+      fill: true
+      padding: [16, 8]
+      gap: 12
+      Row {
+        fill: width
+        gap: 6
+        Tab { id: "fill"; label: edit == null ? str.fill : str.edit; weight: 1 }
+        Tab { id: "road"; label: str.road; weight: 1 }
+        Tab { id: "units"; label: "${dist} · ${words(sold)[0]} · ${cur}"; weight: 1.4 }
+      }
+
+      if tab == "fill" {
+        let tall = (screenHeight ?? 700) > 640
+        Column {
+          weight: 1
+          fill: width
+          scroll: !tall
+          gap: 12
+          if len(cars) > 1 && edit == null {
+            Row { fill: width; scroll: true; gap: 6; Cars { } }
+          }
+          Column {
+            fill: width
+            gap: 8
+            onTap: { haptic("light"); field = "km" }
+            Row {
+              fill: width
+              gap: 4
+              align: center
+              for i in range(len(reel)) {
+                Reel { digit: sub(reel, i, i + 1); lit: i >= len(reel) - (edit != null && kmT == "" ? len(reel) : len(kmT)); weight: 1 }
+              }
+              Text { text: dist; color: field == "km" ? accent : soft }
+            }
+            Text { text: said; color: (kmT == "" && edit == null) || ok ? soft : red; maxLines: 1 }
+          }
+          Row {
+            fill: width
+            gap: 8
+            Field {
+              id: "vol"; weight: 1
+              label: str.optional(inU.name)
+              value: volT == "" ? "" : replace(volN != null && !contains(volT, ".") ? "${volN}" : volT, ".", dec)
+              ghost: volEst == null ? "–" : "≈ ${fmtNum(volEst, 1)}"
+            }
+            Field {
+              id: "price"; weight: 1
+              label: str.optional("${inCur}/${inU.id}")
+              value: priceT == "" ? "" : replace(priceN == null || priceN == priceRaw ? priceT : "${round(priceN, 4)}", ".", dec)
+              ghost: priceLast == null ? "–" : "≈ ${fmtNum(priceLast, priceLast > 50 ? 0 : 3)}"
+            }
+          }
+          Text { maxLines: 1; text: join((cNow == null ? [] : ["${str.per(cNow, effU)} ${effU.id}"]) + (volNow == null || priceNow == null ? [] : ["${volN == null || priceN == null ? "≈ " : ""}${inCur} ${fmtNum(volNow * priceNow, priceNow > 50 ? 0 : 2)}"]), "  ·  ") }
+          Row {
+            fill: width
+            align: center
+            gap: 4
+            Text { text: back == 0 && edit == null ? str.today : str.filled; color: soft; weight: 1; maxLines: 1 }
+            Box { width: 44; height: 44; align: center; onTap: { if canBack { haptic("light"); back = back + 1 } }; Text { text: "‹"; align: center; fontSize: 20; color: canBack ? accent : border } }
+            Text { text: fmtTime(entryT, "EEE d MMM"); maxLines: 1 }
+            Box { width: 44; height: 44; align: center; onTap: { if canOn { haptic("light"); back = back - 1 } }; Text { text: "›"; align: center; fontSize: 20; color: canOn ? accent : border } }
+          }
+          // The car drives up as the number is typed.
+          if tall {
+            Box {
+              weight: 1; fill: width
+              if edit == null { Road { pos: legKm == null ? prog : clamp(legKm / typical, 0, 1) } }
+            }
+          }
+          Column {
+            fill: width
+            gap: 6
+            for r in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], [".", "0", "del"]] {
+              Row {
+                fill: width
+                gap: 6
+                for k in r { Key { k: k; weight: 1 } }
+              }
+            }
+          }
+          Row {
+            fill: width
+            gap: 6
+            if edit != null {
+              Box {
+                weight: 1; height: 52; radius: 8 * corners; border: 1; borderColor: red; align: center
+                onTap: {
+                  haptic()
+                  gone = edit; volWas = ""; priceWas = ""
+                  items = items.filter(e => e.id != editId)
+                  editId = 0; kmT = ""; volT = ""; priceT = ""; back = 0; tab = "road"
+                }
+                Text { text: str.delete; align: center; color: red }
+              }
+            } else {
+              Box {
+                weight: 1; height: 52; radius: 8 * corners; border: 1; borderColor: border; align: center
+                onTap: { haptic("light"); field = field == "km" ? "vol" : field == "vol" ? "price" : "km" }
+                Text { text: field == "km" ? "${sold == "L" ? str.litres : sold} ›" : field == "vol" ? "${str.price} ›" : "${str.odometer} ›"; align: center; maxLines: 1 }
+              }
+            }
+            Box {
+              weight: 2; height: 52; radius: 8 * corners; align: center
+              background: ok ? accent : surface
+              onTap: {
+                if ok {
+                  haptic("strong")
+                  saving = true
+                } else {
+                  field = "km"
+                }
+              }
+              Text { text: str.save; align: center; bold: true; color: ok ? background : soft }
+            }
+          }
+        }
+      } else if tab == "road" {
+        Column {
+          weight: 1
+          fill: width
+          lazy: true
+          gap: 16
+          if n == 0 {
+            Text { text: str.empty; color: soft }
+          } else {
+            Column {
+              fill: width
+              gap: 4
+              Box { height: 170; fill: width; Road { labels: true; pos: prog } }
+              Text {
+                text: n < 2 ? str.learn : n < 3 ? str.how : diff == null ? str.hollow : diff == 0 ? str.same : diff > 0 ? str.thirsty(diff) : str.lean(-diff)
+                style: small; color: soft; maxLines: 2
+              }
+            }
+            if n > 1 {
+              Row {
+                fill: width
+                gap: 12
+                padding: [0, 10]
+                Stat { weight: 1; value: avg == null ? "–" : str.per(avg, effU); label: effU.id }
+                Stat { weight: 1; value: avg == null || lastPrice == null ? "–" : "${cur} ${fmtNum(avg * lastPrice * 100 * dF, lastPrice > 50 ? 0 : 2)}"; label: str.per100(dist) }
+                Stat { weight: 1; value: spent <= 0 ? "–" : "${any(spentList, e => e.est) ? "≈ " : ""}${cur} ${fmtNum(spent, money)}"; label: str.inYear(year) }
+              }
+              Row {
+                fill: width
+                gap: 12
+                padding: [0, 10]
+                Stat { weight: 1; value: paceKnown ? "${fmtNum(pace / dF)} ${dist}" : "–"; label: str.day }
+                Stat { weight: 1; value: len(dists) > 0 ? "${fmtNum(typical / dF)} ${dist}" : "–"; label: str.tank }
+                Stat { weight: 1; value: "${fmtNum((lastE.odo + driven) / 384400 * 100, 1)}%"; label: str.moon }
+              }
+            }
+            if gone != null {
+              Row {
+                fill: width
+                align: center
+                Text { text: str.deleted; weight: 1; color: soft }
+                Button { text: str.undo; onTap: { items = (items + [gone]).sortBy(x => x.odo); gone = null } }
+              }
+            }
+            for e, i in reverse(log) key e.id {
+              let j = n - 1 - i
+              let leg = j > 0 ? legs[j - 1] : null
+              let eU = (e.kind ?? "L") == kind ? volU : vols.find(v => v.kind == (e.kind ?? "L"))
+              let c = leg == null || leg.v == null || leg.d <= 0 ? null : leg.v / leg.d
+              Row {
+                fill: width
+                align: center
+                padding: [0, 10]
+                onTap: {
+                  haptic("light")
+                  editId = e.id; kmT = ""; back = 0; field = e.vol == null ? "vol" : "km"
+                  volT = e.vol == null ? "" : "${round(e.vol / eU.f, 2)}"; volWas = volT
+                  priceT = e.price == null ? "" : "${round(e.price * eU.f, 3)}"; priceWas = priceT
+                  tab = "fill"
+                }
+                Column {
+                  weight: 1
+                  gap: 0
+                  Text { text: "${fmtNum(e.odo / dF)} ${dist}"; maxLines: 1 }
+                  Text { text: "${fmtTime(e.t, "d MMM yyyy")}${leg == null ? "" : "  +${fmtNum(leg.d / dF)}"}"; style: small; color: soft; maxLines: 1 }
+                }
+                Column {
+                  gap: 0
+                  align: end
+                  Text { text: c == null ? (leg == null ? str.begin : e.vol == null ? str.add(volU.id) : "–") : "${str.per(c, effU)} ${effU.id}"; maxLines: 1; color: c == null ? soft : c > avg * 1.04 ? orange : c < avg * 0.96 ? green : foreground }
+                  Text { text: join((e.vol == null ? [] : ["${fmtNum(e.vol / eU.f, 1)} ${eU.id}"]) + (e.price == null ? [] : ["${e.cur} ${fmtNum(e.price * eU.f, e.price > 50 ? 0 : 3)}"]), "  ·  "); style: small; color: soft; maxLines: 1 }
+                }
+              }
+            }
+            Spacer { height: 12 }
+            Button {
+              text: str.csv
+              onTap: share("date,odometer_km,volume,unit,price_per_unit,currency\n" + join(log.map(e => "${fmtTime(e.t, "yyyy-MM-dd", null, "en")},${round(e.odo)},${e.vol == null ? "" : round(e.vol, 2)},${e.kind ?? "L"},${e.price == null ? "" : round(e.price, 4)},${replace(e.cur, ",", "")}"), "\n"))
+            }
+          }
+        }
+      } else {
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 10
+          Text { text: str.cars; color: soft }
+          Flow {
+            gap: 6
+            Cars { }
+            if len(cars) < 6 {
+              Row {
+                onTap: {
+                  haptic("light")
+                  let id = reduce(cars, (m, c) => max(m, c.id), 0) + 1
+                  cars = cars + [{id: id, sold: sold, eff: eff}]
+                  pick = id
+                }
+                Chip { label: str.addCar; on: false }
+              }
+            }
+          }
+          Input { placeholder: str.nameCar(carName); clear: true; onSubmit: { if trim(value) != "" { let name = take(trim(value), 14); cars = cars.map(c => c.id == car ? merge(c, {name: name}) : c) } } }
+          if len(cars) > 1 {
+            Text {
+              text: sure ? str.sure(carName, n) : str.remove(carName); color: red; maxLines: 2; padding: [0, 10]
+              onTap: {
+                haptic()
+                if sure {
+                  let was = car
+                  let to = cars.find(c => c.id != was)
+                  items = items.filter(e => (e.car ?? 1) != was)
+                  cars = cars.filter(c => c.id != was)
+                  car = to.id; sold = to.sold ?? sold; eff = to.eff ?? eff; sure = false; gone = null
+                } else {
+                  sure = true
+                }
+              }
+            }
+          }
+          Spacer { height: 4 }
+          Text { text: str.region; color: soft }
+          Flow {
+            gap: 6
+            for r in regions {
+              Row {
+                onTap: { haptic("light"); dist = r.d; sold = r.v; eff = r.e; cur = r.c }
+                Chip { label: r.n; on: dist == r.d && sold == r.v && effU.id == r.e && cur == r.c }
+              }
+            }
+          }
+          Spacer { height: 4 }
+          Text { text: capitalize(str.odometer); color: soft }
+          Flow {
+            gap: 6
+            for u in ["km", "mi"] { Row { onTap: { haptic("light"); dist = u }; Chip { label: u == "km" ? str.km : str.mi; on: dist == u } } }
+          }
+          Text { text: str.pump; color: soft }
+          Flow {
+            gap: 6
+            for v in vols { Row { onTap: { haptic("light"); sold = v.id }; Chip { label: v.name; on: sold == v.id } } }
+          }
+          Text { text: str.use; color: soft }
+          Flow {
+            gap: 6
+            for e in effs.filter(e => e.kind == kind) { Row { onTap: { haptic("light"); eff = e.id }; Chip { label: e.id; on: effU.id == e.id } } }
+          }
+          Text { text: str.currency; color: soft }
+          Flow {
+            gap: 6
+            for c in ["€", "$", "£", "¥", "₹", "kr", "zł", "Fr", "R$", "₺"] { Row { onTap: { haptic("light"); cur = c }; Chip { label: c; on: cur == c } } }
+          }
+          Input { placeholder: str.other; clear: true; onSubmit: { if trim(value) != "" { cur = take(trim(value), 4) } } }
+          Text { text: str.note; style: small; color: soft; maxLines: 3 }
+        }
+      }
+    }
+  }
+}
