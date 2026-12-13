@@ -1,0 +1,480 @@
+// Доход РСЯ (Рекламная сеть Яндекса) с partner.yandex.ru: деньги за сегодня,
+// вчера, месяц и прогноз, столбики дохода/кликов/показов за 7 дней. Экран —
+// 7/30/90 дней, любой месяц (листается) или год, с итогами, CTR и таблицей.
+//
+// Токен не в файле: он живёт в secret-состоянии, шифруется на телефоне и
+// вводится один раз — partner.yandex.ru → значок API → «Получить OAuth-токен
+// для API статистики».
+//
+// Яндекс считает сутки по Москве, поэтому «сегодня», «месяц» и запросы здесь
+// тоже московские, иначе ночью числа разъезжаются на день.
+widget "РСЯ" {
+  size: 6x6
+  minSize: 4x5
+  meta {
+    owl: 12
+    author: "mazefakaster-creator"
+    description: "Yandex Advertising Network income: today and yesterday, month and forecast, income, clicks and impressions by day"
+    version: "1.1"
+    license: "MIT"
+    category: "finance"
+  }
+
+  state token = null secret
+  state metric = "income" persist  // что рисует график: income, hits, shows
+  state period = "30d" persist     // период на экране: 7d, 30d, 90d, month, year
+  state selMonth = null persist    // "2026-12" для месяца; null — текущий
+  source now = clock every 1m
+
+  let tz = "Europe/Moscow"
+  let todayStr = fmtTime(now, "yyyy-MM-dd", tz)
+  let dateLabel = fmtTime(now, "d MMM", tz)
+  let clockLabel = fmtTime(now, "HH:mm", tz)
+  let d0 = parseTime(todayStr, "yyyy-MM-dd", tz)
+  let monthStr = fmtTime(now, "yyyy-MM", tz)
+  let mNowStart = parseTime(monthStr + "-01", "yyyy-MM-dd", tz)
+  let mNowNext = parseTime(fmtTime(mNowStart + 32 * 86400, "yyyy-MM", tz) + "-01", "yyyy-MM-dd", tz)
+  let daysInMonth = round((mNowNext - mNowStart) / 86400)
+  let dayOfMonth = round((d0 - mNowStart) / 86400) + 1
+
+  // statistics2: деньги (без НДС) + клики и показы, сгруппированные по дням
+  let apiBase = "https://partner.yandex.ru/api/statistics2/get.json?lang=ru&currency=RUB&timezone=Europe/Moscow&dimension_field=date%7Cday&field=partner_wo_nds&field=shows&field=hits"
+
+  // выбранный период: 7, 30, 90 дней или год — двумя датами
+  // месяц: с первого по последнее число
+  let mStart = parseTime((selMonth ?? monthStr) + "-01", "yyyy-MM-dd", tz)
+  let mEnd = parseTime(fmtTime(mStart + 32 * 86400, "yyyy-MM", tz) + "-01", "yyyy-MM-dd", tz) - 86400
+
+  // прошлый месяц и месяц перед просматриваемым — для сравнения
+  let lmStr = fmtTime(mNowStart - 86400, "yyyy-MM", tz)
+  let lmStart = parseTime(lmStr + "-01", "yyyy-MM-dd", tz)
+  let lmEnd = mNowStart - 86400
+  let lmDays = round((lmEnd - lmStart) / 86400) + 1
+  let pvStart = parseTime(fmtTime(mStart - 86400, "yyyy-MM", tz) + "-01", "yyyy-MM-dd", tz)
+  let pvEnd = mStart - 86400
+  let curView = (selMonth ?? monthStr) == monthStr
+
+  // 30 дней — для плитки и режима «30 дней» на экране
+  source rep = http(token == null ? null : "${apiBase}&period=30days", {Authorization: "OAuth ${token}"}) every 15m json status
+  // 90 дней и год (7 дней и 30 берём из rep — те же числа, что в плитке);
+  // «год» — календарный, с 1 января, чтобы совпадал с итогом года
+  source rng = http(token == null || (period != "90d" && period != "year") ? null : period == "year" ? "${apiBase}&period=thisyear" : "${apiBase}&period=${enc(fmtTime(d0 - 89 * 86400, "yyyy-MM-dd", tz))}&period=${enc(todayStr)}", {Authorization: "OAuth ${token}"}) every 15m json status
+  // выбранный месяц
+  source mon = http(token == null || period != "month" ? null : "${apiBase}&period=${enc(fmtTime(mStart, "yyyy-MM-dd", tz))}&period=${enc(fmtTime(mEnd, "yyyy-MM-dd", tz))}", {Authorization: "OAuth ${token}"}) every 15m json status
+  // прошлый месяц — для сравнения с текущим
+  source lm = http(token == null ? null : "${apiBase}&period=lastmonth", {Authorization: "OAuth ${token}"}) every 15m json status
+  // месяц перед просматриваемым, когда смотрим не текущий
+  source pv = http(token == null || period != "month" || selMonth == null || curView ? null : "${apiBase}&period=${enc(fmtTime(pvStart, "yyyy-MM-dd", tz))}&period=${enc(fmtTime(pvEnd, "yyyy-MM-dd", tz))}", {Authorization: "OAuth ${token}"}) every 15m json status
+
+  let rdata = rep == null ? null : rep.out.data
+  let rpts = rdata == null ? [] : rdata.points ?? []
+  let rows = rpts.map(p => {
+      day: str(p.dimensions.date[0] ?? p.dimensions.date),
+      income: num(p.measures[0].partner_wo_nds, 0),
+      shows: num(p.measures[0].shows, 0),
+      hits: num(p.measures[0].hits, 0)
+    }).sortBy(d => d.day)
+
+  let srep = period == "30d" || period == "7d" ? rep : period == "month" ? mon : rng
+  let sdata = srep == null ? null : srep.out.data
+  let spts = sdata == null ? [] : sdata.points ?? []
+  let srows = spts.map(p => {
+      day: str(p.dimensions.date[0] ?? p.dimensions.date),
+      income: num(p.measures[0].partner_wo_nds, 0),
+      shows: num(p.measures[0].shows, 0),
+      hits: num(p.measures[0].hits, 0)
+    }).sortBy(d => d.day)
+
+  let lmData = lm == null ? null : lm.out.data
+  let lmPts = lmData == null ? [] : lmData.points ?? []
+  let lmRows = lmPts.map(p => {
+      day: str(p.dimensions.date[0] ?? p.dimensions.date),
+      income: num(p.measures[0].partner_wo_nds, 0)
+    }).sortBy(d => d.day)
+
+  let pvData = pv == null ? null : pv.out.data
+  let pvPts = pvData == null ? [] : pvData.points ?? []
+  let pvRows = pvPts.map(p => {
+      day: str(p.dimensions.date[0] ?? p.dimensions.date),
+      income: num(p.measures[0].partner_wo_nds, 0)
+    }).sortBy(d => d.day)
+
+  // --- плитка: сегодня, вчера, месяц, прогноз, последние 7 дней ---
+  let t = find(rows, d => d.day == todayStr)
+  let yday = find(rows, d => d.day == fmtTime(d0 - 86400, "yyyy-MM-dd", tz))
+  let incomeToday = t == null ? 0 : t.income
+  let hitsToday = t == null ? 0 : t.hits
+  let showsToday = t == null ? 0 : t.shows
+
+  let dIncome = yday == null ? null : incomeToday - yday.income
+  let dIncomeText = dIncome == null ? "—" : fmtNum(dIncome, {sign: true}) + " ₽"
+  let dIncomeColor = dIncome == null ? muted : dIncome >= 0 ? green : red
+  let dHits = yday == null ? null : hitsToday - yday.hits
+  let dHitsText = dHits == null ? "—" : fmtNum(dHits, {sign: true})
+  let dHitsColor = dHits == null ? muted : dHits >= 0 ? green : red
+  let dShows = yday == null ? null : showsToday - yday.shows
+  let dShowsText = dShows == null ? "—" : fmtNum(dShows, {sign: true})
+  let dShowsColor = dShows == null ? muted : dShows >= 0 ? green : red
+
+  let incomeMonth = sum(rows.filter(d => startsWith(d.day, monthStr)), d => d.income)
+  let forecast = incomeMonth / max(dayOfMonth, 1) * daysInMonth
+
+  // сравнение месяца с прошлым: тот же срок, а если в прошлом месяце данных за
+  // него нет (счёт начался позже) — весь прошлый месяц, и подпись это говорит
+  let lmCut = fmtTime(lmStart + (min(dayOfMonth, lmDays) - 1) * 86400, "yyyy-MM-dd", tz)
+  let lmSame = sum(lmRows.filter(d => d.day <= lmCut), d => d.income)
+  let lmFull = sum(lmRows, d => d.income)
+  let lmSamePeriod = lmSame > 0
+  let lmBase = lmSamePeriod ? lmSame : lmFull
+  let lmNote = lmSamePeriod ? "${min(dayOfMonth, lmDays)} дн." : "весь"
+  let mDelta = lmBase > 0 ? (incomeMonth - lmBase) / lmBase * 100 : null
+  // за тот же срок — процент к нему; иначе — сколько уже набрано от всего месяца
+  let mDeltaText = mDelta == null ? "—" : lmSamePeriod ? fmtNum(mDelta, {digits: 1, sign: true}) + "%" : "${fmtNum(lmBase > 0 ? incomeMonth / lmBase * 100 : 0, 0)}%"
+  // за тот же срок зелёный/красный — рост/падение; иначе это просто доля, не оценка
+  let mDeltaColor = mDelta == null || !lmSamePeriod ? muted : mDelta >= 0 ? green : red
+  let mDeltaNote = lmSamePeriod ? "к ${fmtTime(lmStart, "LLL", tz)}, ${lmNote}" : "от ${fmtTime(lmStart, "LLL", tz)}, весь"
+  let ctr = showsToday > 0 ? hitsToday / showsToday * 100 : null
+  let best = len(rows) == 0 ? null : rows.sortBy(d => -d.income)[0]
+
+  // ровно 7 календарных дней, включая сегодня: пустой день — 0, а не пропуск
+  let w7 = range(7).map(i => {
+      day: fmtTime(d0 - (6 - i) * 86400, "yyyy-MM-dd", tz),
+      income: sum(rows.filter(d => d.day == fmtTime(d0 - (6 - i) * 86400, "yyyy-MM-dd", tz)), d => d.income),
+      hits: sum(rows.filter(d => d.day == fmtTime(d0 - (6 - i) * 86400, "yyyy-MM-dd", tz)), d => d.hits),
+      shows: sum(rows.filter(d => d.day == fmtTime(d0 - (6 - i) * 86400, "yyyy-MM-dd", tz)), d => d.shows)
+    })
+  let series = metric == "hits" ? w7.map(d => d.hits) : metric == "shows" ? w7.map(d => d.shows) : w7.map(d => d.income)
+  let barColor = metric == "hits" ? blue : metric == "shows" ? green : accent
+  let metricLabel = metric == "hits" ? "клики" : metric == "shows" ? "показы" : "доход"
+
+  let err = rep == null ? null : rep.ok ? null : (rep.out.errors[0].title ?? (rep.err || "ошибка ${rep.code}"))
+
+  // 7 дней — ровно семь столбиков, включая дни без данных
+  let w7day = w7.map(d => d.day)
+  let srows7 = srows.filter(d => d.day >= w7day[0])
+
+  // --- экран: выбранный период ---
+  let periodLabel = period == "7d" ? "7 дней" : period == "90d" ? "90 дней" : period == "year" ? "год" : period == "month" ? fmtTime(mStart, "LLLL yyyy", tz) : "30 дней"
+  let list = period == "7d" ? srows7 : srows
+  let sTotals = {income: sum(list, d => d.income), hits: sum(list, d => d.hits), shows: sum(list, d => d.shows)}
+  let sCtr = sTotals.shows > 0 ? sTotals.hits / sTotals.shows * 100 : null
+  let sAvg = len(list) == 0 ? null : sTotals.income / len(list)
+
+  // сравнение выбранного месяца: с прошлым за тот же срок, с давним — целиком
+  let cmpSum = curView ? lmBase : sum(pvRows, d => d.income)
+  let cmpDelta = cmpSum > 0 ? (sTotals.income - cmpSum) / cmpSum * 100 : null
+  let cmpDeltaText = cmpDelta == null ? "—" : fmtNum(cmpDelta, {digits: 1, sign: true}) + "%"
+  let cmpDeltaColor = cmpDelta == null ? muted : cmpDelta >= 0 ? green : red
+  let cmpLabel = curView ? "прошлый месяц, ${lmNote}" : "прошлый месяц"
+  let cmpNoData = cmpSum <= 0
+  let cmpMonthLabel = curView ? fmtTime(lmStart, "LLLL", tz) : fmtTime(pvStart, "LLLL", tz)
+  let serr = srep == null ? null : srep.ok ? null : (srep.out.errors[0].title ?? (srep.err || "ошибка ${srep.code}"))
+
+  let dayBars = srows.map(d => {label: sub(d.day, 8, 10), income: d.income})
+  let weekBars = w7.map(d => {label: sub(d.day, 8, 10), income: d.income})
+  let monthRows = keys(groupBy(srows, d => sub(d.day, 0, 7))).sort().map(k => {
+      month: k,
+      label: fmtTime(parseTime(k + "-01", "yyyy-MM-dd", tz), "LLL", tz),
+      full: fmtTime(parseTime(k + "-01", "yyyy-MM-dd", tz), "LLLL yyyy", tz),
+      income: sum(srows.filter(d => sub(d.day, 0, 7) == k), d => d.income),
+      hits: sum(srows.filter(d => sub(d.day, 0, 7) == k), d => d.hits),
+      shows: sum(srows.filter(d => sub(d.day, 0, 7) == k), d => d.shows)
+    })
+  let monthBars = monthRows.map(m => {label: m.label, income: m.income})
+  let chart = period == "year" ? monthBars : period == "7d" ? weekBars : dayBars
+  let chartPeak = len(chart) == 0 ? 1 : max(max(chart.map(c => c.income)), 1)
+
+  onTap: screen()
+
+  Column {
+    gap: 6
+
+    if token == null {
+      Text { text: "РСЯ · доход"; style: title }
+      Text { text: "Токен: partner.yandex.ru → значок API → «Получить OAuth-токен для API статистики»"; style: muted; fontSize: 11 }
+      Input { placeholder: "вставь OAuth-токен"; password: true; onSubmit: token = value }
+    } else {
+      Row {
+        Text { text: "РСЯ"; style: muted }
+        Spacer { weight: 1 }
+        Text { text: "сегодня · ${dateLabel}"; style: muted; fontSize: 11 }
+      }
+
+      Row {
+        Text {
+          spans: [{text: fmtNum(incomeToday, 0), fontSize: 40, bold: true}, {text: " ₽", fontSize: 20, color: muted}]
+          font: sans
+          maxLines: 1
+        }
+        Spacer { weight: 1 }
+        Column {
+          Text { text: dIncomeText; fontSize: 13; color: dIncomeColor; align: end; font: sans }
+          Text { text: "к вчера"; fontSize: 10; style: muted; align: end }
+        }
+      }
+
+      Row {
+        gap: 12
+        Column {
+          weight: 1
+          Text { text: "месяц"; style: label; fontSize: 10 }
+          Row {
+            Text { text: "${fmtNum(incomeMonth, 0)} ₽"; style: small; font: sans }
+            Text { text: " ${mDeltaText}"; fontSize: 10; color: mDeltaColor; font: sans }
+          }
+          Text { text: mDeltaNote; fontSize: 9; style: muted; maxLines: 1 }
+        }
+        Column {
+          weight: 1
+          Text { text: "прогноз"; style: label; fontSize: 10 }
+          Text { text: "${fmtNum(forecast, 0)} ₽"; style: small; font: sans; color: muted }
+        }
+        Column {
+          weight: 1
+          Text { text: "CTR"; style: label; fontSize: 10 }
+          Text { text: ctr == null ? "—" : "${fmtNum(ctr, 1)}%"; style: small; font: sans }
+        }
+      }
+
+      Row {
+        gap: 6
+        Text {
+          text: "доход"; fontSize: 10; padding: [8, 3]; radius: 4 * corners
+          color: metric == "income" ? accent : muted
+          background: metric == "income" ? alpha(accent, 0.2) : transparent
+          onTap: metric = "income"
+        }
+        Text {
+          text: "клики"; fontSize: 10; padding: [8, 3]; radius: 4 * corners
+          color: metric == "hits" ? blue : muted
+          background: metric == "hits" ? alpha(blue, 0.2) : transparent
+          onTap: metric = "hits"
+        }
+        Text {
+          text: "показы"; fontSize: 10; padding: [8, 3]; radius: 4 * corners
+          color: metric == "shows" ? green : muted
+          background: metric == "shows" ? alpha(green, 0.2) : transparent
+          onTap: metric = "shows"
+        }
+        Spacer { weight: 1 }
+        Text { text: "${metricLabel}, 7 дней"; style: label; fontSize: 10 }
+      }
+
+      Canvas {
+        fill: width
+        height: 104
+        let n = len(series)
+        let peak = max(max(series), 1)
+        let bw = width / max(n, 1)
+        for i in range(n) {
+          let v = series[i]
+          let bh = v / peak * (height - 26)
+          rect(i * bw + bw * 0.22, height - 14 - bh, bw * 0.56, bh, radius: 2 * corners, fill: i == n - 1 ? barColor : alpha(barColor, 0.45))
+          text(fmtNum(v, 0), i * bw + bw / 2, height - 14 - bh - 9, size: 9, align: center, color: i == n - 1 ? foreground : muted)
+          text(sub(w7[i].day, 8, 10), i * bw + bw / 2, height - 5, size: 9, align: center, color: i == n - 1 ? foreground : muted)
+        }
+      }
+
+      Row {
+        gap: 14
+        Row {
+          Text { text: "клики "; style: label; fontSize: 10 }
+          Text { text: fmtNum(hitsToday); style: title }
+          Text { text: " ${dHitsText}"; fontSize: 10; color: dHitsColor }
+        }
+        Spacer { weight: 1 }
+        Row {
+          Text { text: "показы "; style: label; fontSize: 10 }
+          Text { text: fmtNum(showsToday); style: title }
+          Text { text: " ${dShowsText}"; fontSize: 10; color: dShowsColor }
+        }
+      }
+
+      if err != null {
+        Column {
+          gap: 2
+          Text { text: err; color: red; fontSize: 11; maxLines: 3 }
+          Text { text: "сменить токен"; style: muted; fontSize: 11; onTap: token = null }
+        }
+      } else if best != null {
+        Row {
+          Text { text: "лучший день"; style: label; fontSize: 10 }
+          Spacer { weight: 1 }
+          Text { text: "${sub(best.day, 8, 10)}.${sub(best.day, 5, 7)} · ${fmtNum(best.income, 0)} ₽"; style: muted; fontSize: 10; font: sans }
+        }
+      }
+
+      Spacer { weight: 1 }
+      Row {
+        Text { text: "нажми — периоды и все дни"; style: muted; fontSize: 10 }
+        Spacer { weight: 1 }
+        Text { text: "обновлено ${clockLabel}"; style: muted; fontSize: 10 }
+      }
+    }
+  }
+
+  screen {
+    title: "РСЯ · ${periodLabel}"
+    Column {
+      scroll: true
+      gap: 10
+      padding: 12
+
+      Row {
+        gap: 6
+        Text {
+          text: "7д"; fontSize: 12; padding: [10, 4]; radius: 4 * corners
+          color: period == "7d" ? accent : muted
+          background: period == "7d" ? alpha(accent, 0.2) : transparent
+          onTap: period = "7d"
+        }
+        Text {
+          text: "30д"; fontSize: 12; padding: [10, 4]; radius: 4 * corners
+          color: period == "30d" ? accent : muted
+          background: period == "30d" ? alpha(accent, 0.2) : transparent
+          onTap: period = "30d"
+        }
+        Text {
+          text: "90д"; fontSize: 12; padding: [10, 4]; radius: 4 * corners
+          color: period == "90d" ? accent : muted
+          background: period == "90d" ? alpha(accent, 0.2) : transparent
+          onTap: period = "90d"
+        }
+        Text {
+          text: "месяц"; fontSize: 12; padding: [10, 4]; radius: 4 * corners
+          color: period == "month" ? accent : muted
+          background: period == "month" ? alpha(accent, 0.2) : transparent
+          onTap: period = "month"
+        }
+        Text {
+          text: "год"; fontSize: 12; padding: [10, 4]; radius: 4 * corners
+          color: period == "year" ? accent : muted
+          background: period == "year" ? alpha(accent, 0.2) : transparent
+          onTap: period = "year"
+        }
+      }
+
+      if period == "month" {
+        Row {
+          gap: 10
+          Text { text: "‹"; fontSize: 22; color: accent; padding: [6, 0]; onTap: selMonth = fmtTime(mStart - 86400, "yyyy-MM", tz) }
+          Text { text: fmtTime(mStart, "LLLL yyyy", tz); weight: 1; align: center; onTap: selMonth = null }
+          Text { text: "›"; fontSize: 22; color: accent; padding: [6, 0]; onTap: selMonth = fmtTime(mEnd + 86400, "yyyy-MM", tz) }
+        }
+      }
+
+      Row {
+        gap: 10
+        Column {
+          weight: 2
+          Text { text: "доход"; style: label; fontSize: 10 }
+          Text { text: "${fmtNum(sTotals.income, 0)} ₽"; style: title; font: sans; maxLines: 1 }
+        }
+        Column {
+          weight: 1
+          Text { text: "в день"; style: label; fontSize: 10 }
+          Text { text: sAvg == null ? "—" : "${fmtNum(sAvg, 0)} ₽"; style: small; font: sans }
+        }
+        Column {
+          weight: 1
+          Text { text: "CTR"; style: label; fontSize: 10 }
+          Text { text: sCtr == null ? "—" : "${fmtNum(sCtr, 1)}%"; style: small; font: sans }
+        }
+        Column {
+          weight: 1
+          Text { text: "клики"; style: label; fontSize: 10 }
+          Text { text: fmtNum(sTotals.hits); style: small; font: sans }
+        }
+        Column {
+          weight: 1
+          Text { text: "показы"; style: label; fontSize: 10 }
+          Text { text: fmtNum(sTotals.shows); style: small; font: sans }
+        }
+      }
+
+      if period == "month" {
+        Row {
+          Text { text: cmpLabel; style: label; fontSize: 10 }
+          Spacer { weight: 1 }
+          Text { text: cmpNoData ? "${cmpMonthLabel}: нет данных" : "${cmpMonthLabel}: ${fmtNum(cmpSum, 0)} ₽"; style: muted; fontSize: 11; font: sans }
+          if !cmpNoData {
+            Text { text: "  ${cmpDeltaText}"; fontSize: 11; color: cmpDeltaColor; font: sans }
+          }
+        }
+      }
+
+      if len(chart) > 0 {
+      Canvas {
+        fill: width
+        height: 118
+        let n = len(chart)
+        let bw = min(width / max(n, 1), 56)
+        let labelEvery = n <= 14 ? 1 : n <= 31 ? 1 : 7
+        for i in range(n) {
+          let c = chart[i]
+          let bh = c.income / chartPeak * (height - 22)
+          rect((width - bw * n) / 2 + i * bw + bw * 0.18, height - 13 - bh, bw * 0.64, bh, radius: 2 * corners, fill: alpha(accent, 0.6))
+          if n <= 14 {
+            text(fmtNum(c.income, 0), (width - bw * n) / 2 + i * bw + bw / 2, height - 13 - bh - 8, size: 8, align: center, color: muted)
+          }
+          if i % labelEvery == 0 || i == n - 1 {
+            text(c.label, (width - bw * n) / 2 + i * bw + bw / 2, height - 5, size: 8, align: center, color: muted)
+          }
+        }
+      }
+      }
+
+      if serr != null {
+        Text { text: serr; color: red; fontSize: 12 }
+      }
+
+      Row {
+        Text { text: period == "year" ? "месяц" : "день"; style: label; weight: 1 }
+        Text { text: "₽"; style: label; width: 84; align: end; font: sans }
+        Text { text: "клики"; style: label; width: 64; align: end }
+        Text { text: "показы"; style: label; width: 72; align: end }
+        Text { text: "CTR"; style: label; width: 52; align: end }
+      }
+
+      if len(list) == 0 {
+        Text { text: srep == null ? "загружаю…" : serr ?? "нет данных за этот период"; style: muted }
+      }
+
+      if period == "year" {
+        for m in reverse(monthRows) key m.month {
+          Row {
+            Text { text: m.full; style: small; weight: 1 }
+            Text { text: fmtNum(m.income, 2); style: small; width: 84; align: end }
+            Text { text: fmtNum(m.hits); style: small; width: 64; align: end }
+            Text { text: fmtNum(m.shows); style: small; width: 72; align: end }
+            Text { text: m.shows > 0 ? fmtNum(m.hits / m.shows * 100, 1) : "—"; style: small; width: 52; align: end; color: muted }
+          }
+        }
+      } else {
+        for d in reverse(list) key d.day {
+          Row {
+            Text { text: len(d.day) == 10 ? sub(d.day, 8, 10) + "." + sub(d.day, 5, 7) : d.day; style: small; weight: 1 }
+            Text { text: fmtNum(d.income, 2); style: small; width: 84; align: end }
+            Text { text: fmtNum(d.hits); style: small; width: 64; align: end }
+            Text { text: fmtNum(d.shows); style: small; width: 72; align: end }
+            Text { text: d.shows > 0 ? fmtNum(d.hits / d.shows * 100, 1) : "—"; style: small; width: 52; align: end; color: muted }
+          }
+        }
+      }
+
+      Row {
+        Text { text: "итого"; weight: 1; bold: true }
+        Text { text: fmtNum(sTotals.income, 2); width: 84; align: end; bold: true }
+        Text { text: fmtNum(sTotals.hits); width: 64; align: end; bold: true }
+        Text { text: fmtNum(sTotals.shows); width: 72; align: end; bold: true }
+        Text { text: sCtr == null ? "—" : fmtNum(sCtr, 1); width: 52; align: end; bold: true }
+      }
+
+      Row {
+        gap: 8
+        Button { text: "обновить"; onTap: refresh() }
+        Button { text: "выйти"; onTap: token = null }
+      }
+    }
+  }
+}
