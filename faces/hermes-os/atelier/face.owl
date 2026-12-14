@@ -65,8 +65,7 @@ face "atelier" {
   let aiCode = """
 #!/usr/bin/env bash
 # The AI behind Atelier, the seven home pages in ~/.config/omalauncher/widgets/atelier*.owl. One assistant
-# for all of them: answers come from the launcher's default coding agent (~/.config/omalauncher/agent:
-# agy, claude, codex or hermes; claude if unset), and its voice from RHVoice or, where they are
+# for all of them: answers come from Claude Code (claude -p), and its voice from RHVoice or, where they are
 # set up (voices-setup), from the neural voices in ./voices, played on the phone through PulseAudio.
 #   ai ask <id> <text> [notifications-json]        answer something said (or Brief me); read it aloud
 #   ai draft <id> <app> <who> <message> [tone] [avoid]
@@ -94,17 +93,7 @@ D="${ATELIER_DIR:-$HOME/.local/share/atelier}"
 T="$D/turns"
 mkdir -p "$T" "$D/done"
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
-AGENT_FILE="${OMALAUNCHER_AGENT_FILE:-$HOME/.config/omalauncher/agent}"
 CLAUDE="$(command -v claude || echo "$HOME/.local/share/mise/installs/claude/latest/claude")"
-AGY="$(command -v agy || echo "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")"
-CODEX="$(command -v codex || echo "$HOME/.local/share/mise/installs/codex/latest/bin/codex")"
-HERMES="$(command -v hermes || echo "$HOME/.local/bin/hermes")"
-
-active_agent() {
-  local a=""
-  [ -f "$AGENT_FILE" ] && a="$(tr -d ' \t\r\n' < "$AGENT_FILE" | tr '[:upper:]' '[:lower:]')"
-  echo "${a:-claude}"
-}
 
 put() { # put <file> <json>: write atomically, so a page never reads half a file
   local tmp; tmp="$(mktemp "$D/.w.XXXXXX")" && printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
@@ -137,118 +126,29 @@ once() { # once <kind> <id>: true the first time this id is seen
   return 0
 }
 
-extract_json() { # pull a JSON object out of raw text (even if wrapped in code fences)
-  python3 -I -c '
-import json, re, sys
-s = sys.stdin.read().strip()
-s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S).strip()
-try:
-    obj = json.loads(s)
-    if isinstance(obj, dict):
-        print(json.dumps(obj))
-        sys.exit(0)
-except Exception:
-    pass
-dec = json.JSONDecoder()
-for i, ch in enumerate(s):
-    if ch == "{":
-        try:
-            obj, _ = dec.raw_decode(s[i:])
-            if isinstance(obj, dict):
-                print(json.dumps(obj))
-                sys.exit(0)
-        except Exception:
-            pass
-sys.exit(1)
-'
+claude_json() { # claude_json <system> <schema> <tools> <prompt>: prints the structured answer, or nothing
+  local model out
+  if ! [ -x "$CLAUDE" ]; then
+    echo "Claude Code isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
+    return 1
+  fi
+  model="$(cat "$D/model" 2>/dev/null || echo sonnet)"
+  if [ -n "$3" ]; then
+    out="$(cd "$D" && printf '%s' "$4" | timeout 170 "$CLAUDE" -p --safe-mode --no-session-persistence \
+      --model "$model" --tools $3 --allowedTools $3 \
+      --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
+  else
+    out="$(cd "$D" && printf '%s' "$4" | timeout 150 "$CLAUDE" -p --safe-mode --no-session-persistence \
+      --model "$model" --tools "" \
+      --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
+  fi
+  jq -ce '.structured_output // (.result | fromjson)' <<<"$out" 2>/dev/null || {
+    jq -r '.result // empty' <<<"$out" 2>/dev/null | head -c 160 > "$T/last.why"
+    return 1
+  }
 }
 
-agent_json() { # agent_json <system> <schema> <tools> <prompt>: prints the structured answer, or nothing
-  local agent model out full_prompt sfile ofile
-  rm -f "$T/last.why" "$T/last.err"
-  agent="$(active_agent)"
-  model=""
-  [ -f "$D/model" ] && model="$(tr -d ' \t\r\n' < "$D/model")"
-  case "$agent" in
-    agy|antigravity)
-      if ! [ -x "$AGY" ]; then
-        echo "Antigravity (agy) isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
-        return 1
-      fi
-      if [ -n "$3" ]; then
-        full_prompt="$1"$'\n\n'"Use web search only if needed for current facts; do not edit files or run shell commands."$'\n\n'"$4"
-      else
-        full_prompt="$1"$'\n\n'"Do not call any tools or run any commands; reply directly with the JSON object."$'\n\n'"$4"
-      fi
-      local args=(--disable-slash-commands --mode plan --output-format json --json-schema "$2" --print-timeout 160s)
-      if [ -n "$model" ] && [[ ! "$model" =~ ^(haiku|sonnet|opus)$ ]]; then
-        args+=(--model "$model")
-      fi
-      out="$(cd "$D" && timeout 170 "$AGY" "${args[@]}" --print="$full_prompt" </dev/null 2>"$T/last.err")"
-      local cid
-      cid="$(jq -r '.conversation_id // empty' <<<"$out" 2>/dev/null || true)"
-      [ -n "$cid" ] && "$AGY" conversations clean --yes "$cid" </dev/null >/dev/null 2>&1 || true
-      jq -ce '.structured_output // ((.response // empty) | fromjson)' <<<"$out" 2>/dev/null || {
-        jq -r '.structured_output // .response // empty' <<<"$out" 2>/dev/null | extract_json && return 0
-        jq -r '.error // .message // .response // empty' <<<"$out" 2>/dev/null | head -c 160 > "$T/last.why"
-        return 1
-      }
-      ;;
-    codex)
-      if ! [ -x "$CODEX" ]; then
-        echo "Codex isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
-        return 1
-      fi
-      sfile="$T/schema.$$.json"; ofile="$T/out.$$.json"
-      printf '%s' "$2" > "$sfile"
-      full_prompt="$1"$'\n\n'"$4"
-      local args=(exec --ephemeral --skip-git-repo-check --sandbox read-only --output-schema "$sfile" -o "$ofile")
-      if [ -n "$model" ] && [[ ! "$model" =~ ^(haiku|sonnet|opus)$ ]]; then
-        args+=(-m "$model")
-      fi
-      (cd "$D" && printf '%s' "$full_prompt" | timeout 170 "$CODEX" "${args[@]}" - >/dev/null 2>"$T/last.err")
-      out="$(cat "$ofile" 2>/dev/null)"
-      rm -f "$sfile" "$ofile"
-      jq -ce '.' <<<"$out" 2>/dev/null || { extract_json <<<"$out" && return 0; head -c 160 <<<"$out" > "$T/last.why"; return 1; }
-      ;;
-    hermes)
-      if ! [ -x "$HERMES" ]; then
-        echo "Hermes isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
-        return 1
-      fi
-      full_prompt="$1"$'\n\n'"Reply with ONLY a valid JSON object matching this JSON Schema (no markdown fences, no extra text): $2"$'\n\n'"$4"
-      local args=(chat --query-file - --oneshot -Q --safe-mode)
-      if [ -n "$model" ] && [[ ! "$model" =~ ^(haiku|sonnet|opus)$ ]]; then
-        args+=(-m "$model")
-      fi
-      [ -z "$3" ] && args+=(-t "")
-      out="$(cd "$D" && printf '%s' "$full_prompt" | timeout 170 "$HERMES" "${args[@]}" 2>"$T/last.err")"
-      extract_json <<<"$out" || { head -c 160 <<<"$out" > "$T/last.why"; return 1; }
-      ;;
-    *)
-      if ! [ -x "$CLAUDE" ]; then
-        echo "Claude Code isn't set up in Linux yet. Install it from the launcher's agents, sign in, and ask again." > "$T/last.why"
-        return 1
-      fi
-      model="${model:-sonnet}"
-      if [ -n "$3" ]; then
-        out="$(cd "$D" && printf '%s' "$4" | timeout 170 "$CLAUDE" -p --safe-mode --no-session-persistence \
-          --model "$model" --tools $3 --allowedTools $3 \
-          --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
-      else
-        out="$(cd "$D" && printf '%s' "$4" | timeout 150 "$CLAUDE" -p --safe-mode --no-session-persistence \
-          --model "$model" --tools "" \
-          --system-prompt "$1" --json-schema "$2" --output-format json 2>"$T/last.err")"
-      fi
-      jq -ce '.structured_output // (.result | fromjson)' <<<"$out" 2>/dev/null || {
-        jq -r '.result // empty' <<<"$out" 2>/dev/null | head -c 160 > "$T/last.why"
-        return 1
-      }
-      ;;
-  esac
-}
-
-why() { local w; w="$(cat "$T/last.why" 2>/dev/null)"; [ -z "$w" ] && w="$(tail -c 160 "$T/last.err" 2>/dev/null)"; echo "${w:-The AI did not answer.}"; }
+why() { local w; w="$(cat "$T/last.why" 2>/dev/null)"; [ -z "$w" ] && w="$(tail -c 160 "$T/last.err" 2>/dev/null)"; echo "${w:-Claude did not answer.}"; }
 
 context() { # what the AI knows besides what was said
   local loc lat="" lon="" wx cal
@@ -721,7 +621,7 @@ ask_work() {
   fi
   [ -n "$hist" ] && prompt+=$'\n\n'"Earlier in this conversation:"$'\n'"$hist"
   prompt+=$'\n\n'"User said: $q"
-  if so="$(agent_json "$ASK_SYS" "$ASK_SCHEMA" "$tools" "$prompt")" && jq -e '.say' <<<"$so" >/dev/null 2>&1; then
+  if so="$(claude_json "$ASK_SYS" "$ASK_SCHEMA" "$tools" "$prompt")" && jq -e '.say' <<<"$so" >/dev/null 2>&1; then
     put "$D/ask.json" "$(jq -c --arg id "$id" --arg q "$q" '{id: $id, status: "done", q: $q, at: (now | floor), say, detail}' <<<"$so")"
     local turn; turn="$(jq -c --arg q "$q" '{q: $q, say, detail, at: (now | floor)}' <<<"$so")"
     if jq -e 'type == "array"' "$D/history.json" >/dev/null 2>&1; then
@@ -764,7 +664,7 @@ draft_work() {
   prompt="$(context)"$'\n\n'"In $app, $who wrote: $msg"
   [ -n "$says" ] && prompt+=$'\n\n'"Tone the user picked: $tone ($says)."
   [ -n "$avoid" ] && prompt+=$'\n\n'"The user asked for a different reply this time: something different from: $avoid"
-  if so="$(agent_json "$DRAFT_SYS" "$DRAFT_SCHEMA" "" "$prompt")" && jq -e '.draft' <<<"$so" >/dev/null 2>&1; then
+  if so="$(claude_json "$DRAFT_SYS" "$DRAFT_SCHEMA" "" "$prompt")" && jq -e '.draft' <<<"$so" >/dev/null 2>&1; then
     finish draft.json "$id" done "$(jq -c '{draft, alt, tone}' <<<"$so")"
   else
     finish draft.json "$id" error "$(jq -cn --arg e "$(why)" '{draft: "", alt: "", tone: "", why: $e}')"
@@ -784,7 +684,7 @@ day_work() {
   wx="$(curl -sf --max-time 8 'https://wttr.in/?format=j1' 2>/dev/null)"
   [ -n "$wx" ] && prompt+=$'\n'"Weather: $(jq -r '.current_condition[0] | "\(.temp_F)°F, \(.weatherDesc[0].value | ascii_downcase)"' <<<"$wx"); today high $(jq -r '.weather[0].maxtempF' <<<"$wx")°F, low $(jq -r '.weather[0].mintempF' <<<"$wx")°F; $(jq -r '[.weather[0].hourly[] | select((.time | tonumber) >= 900 and (.time | tonumber) <= 1800) | (.chanceofrain | tonumber)] | max // 0' <<<"$wx")% chance of rain in the daytime."
   prompt+=$'\n'"Today's events (start-end, title): $(jq -r 'if length == 0 then "none" else map("\(.s)-\(.e) \(.t)") | join("; ") end' <<<"$ev" 2>/dev/null || echo none)"
-  if so="$(agent_json "$DAY_SYS" "$DAY_SCHEMA" "" "$prompt")" && jq -e '.items' <<<"$so" >/dev/null 2>&1; then
+  if so="$(claude_json "$DAY_SYS" "$DAY_SCHEMA" "" "$prompt")" && jq -e '.items' <<<"$so" >/dev/null 2>&1; then
     finish day.json "$id" done "$(jq -c '{items, mood}' <<<"$so")"
   else
     finish day.json "$id" error "$(jq -cn --arg e "$(why)" '{items: [], mood: "", why: $e}')"
@@ -836,13 +736,12 @@ case "${1:-}" in
   _draft) draft_work "$2" ;;
   _day) day_work "$2" ;;
   reset) rm -f "$D/history.json"; hush; put "$D/ask.json" '{"id":"","status":"idle","at":0}' ;;
-  agent) active_agent ;;
   model) if [ -n "${2:-}" ]; then echo "$2" > "$D/model"; fi; cat "$D/model" 2>/dev/null || echo sonnet ;;
   units) case "${2:-}" in us|metric) echo "$2" > "$D/units" ;; auto) rm -f "$D/units" ;; esac; cat "$D/units" 2>/dev/null || echo auto ;;
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac
 """
-  source aiSetup = cmd("d=~/.local/share/atelier; [ \"$(cat $d/ai 2>/dev/null | sha256sum | cut -c1-16)\" = d3923f1e93c5df11 ] || { mkdir -p $d && printf '%s\n' ${sh(aiCode)} > $d/.ai.new && mv -f $d/.ai.new $d/ai; }") every 6h optional
+  source aiSetup = cmd("d=~/.local/share/atelier; [ \"$(cat $d/ai 2>/dev/null | sha256sum | cut -c1-16)\" = 80cbd4fbd9f91dcd ] || { mkdir -p $d && printf '%s\n' ${sh(aiCode)} > $d/.ai.new && mv -f $d/.ai.new $d/ai; }") every 6h optional
   let vellumCode = """
 #!/usr/bin/env python3
 # vellum: the colours of the home screen's wallpaper, for Atelier's Folio when its paper is vellum (frosted glass).
@@ -1206,9 +1105,9 @@ if __name__ == "__main__":
   let oat = #E3DACC
   let manilla = #EBDBBC
   let kraft = #D4A27F
-  let clay = #E05B5B
-  let clayD = #B83B3B
-  let clayL = #EE8282
+  let clay = #D97757
+  let clayD = #BD5D3A
+  let clayL = #E8A283
   let ink = atDark ? inkN : inkL
   let ink2 = atDark ? ink2N : ink2L
   let ink3 = atDark ? ink3N : ink3L
@@ -2199,13 +2098,13 @@ if __name__ == "__main__":
   // sky after sunset, the sea at night, a dark room, kraft by lamplight and dusk in the workshop; the nearest
   // hill on the AI page and Switches is clay in the dark
   let looksN = {
-    ai: {paper: #1B1916, h1: #25211C, h2: #312820, h3: #572323, land: 0.8, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
+    ai: {paper: #1B1916, h1: #25211C, h2: #312820, h3: #55301F, land: 0.8, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     today: {paper: #1D1B18, h1: #27231E, h2: #312B23, h3: #3D3228, land: 0.85, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     day: {paper: #1D2517, h1: #182012, h2: #28321E, h3: #454333, land: 0.82, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     reply: {paper: #17273D, h1: #1C2F48, h2: #15253B, h3: #0F1B2E, land: 0.86, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     journey: {paper: #141D1D, h1: #27231E, h2: #312B23, h3: #3D3228, land: 1.3, swell: 0, sea: 1, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     focus: {paper: #121212, h1: #1A1A19, h2: #21211F, h3: #2A2927, land: 0.87, swell: 0, sea: 0, card: #2A2A28, mark: cloud, shade: #000000, txt: inkN},
-    switches: {paper: #251D15, h1: #30251B, h2: #4A2525, h3: #682B2B, land: 0.84, swell: 0.2, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
+    switches: {paper: #251D15, h1: #30251B, h2: #472F21, h3: #653724, land: 0.84, swell: 0.2, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN},
     bench: {paper: #1B1A24, h1: #22212D, h2: #2A2937, h3: #343345, land: 0.86, swell: 0, sea: 0, card: ivoryN, mark: ink2N, shade: #000000, txt: inkN}
   }
   // tgt: the page the sheet is (or is turning into); view: the page whose things are on it, which follows tgt
@@ -2346,7 +2245,7 @@ if __name__ == "__main__":
   let txtNow = mix(lkA.txt, lkB.txt, mk)
   let waveNow = mix(nightFrom ? #2A4340 : #9CB9AD, nightTo ? #2A4340 : #9CB9AD, mk)
   // clay for words on a card: the darker by day, the lighter by night
-  let clayT = atDark ? #F28B8B : clayD
+  let clayT = atDark ? #EA9476 : clayD
   let fbTone = mix(lkA.card, lkB.card, mk)
   let fbMark = mix(lkA.mark, lkB.mark, mk)
   let fbShade = mix(lkA.shade, lkB.shade, mk)
@@ -2590,7 +2489,7 @@ if __name__ == "__main__":
   }
   // the clock's box keeps one height whatever its look, and the picker hangs under it
   let clockH = clockS * 1.3
-  let neonCore = atDark ? #FFE4E4 : clayD
+  let neonCore = atDark ? #FFEADF : clayD
   // the drawn clocks' digits: 5 by 7 dots (matrix), 7 by 11 in one-dot strokes (dot, stack), 10 by 15 sized
   // 0 to 9 by how much of Outfit's digit each covers (halftone), and which of the 7 segments (top, upper right,
   // lower right, bottom, lower left, upper left, middle) each lights, the segments' ends in a digit 1 by 2
@@ -2772,7 +2671,7 @@ if __name__ == "__main__":
           let hx = c0 + R * 0.47 * sin(ah)
           let hy = c0 - R * 0.47 * cos(ah)
           line(c0 + R * 0.16 * sin(ah), c0 - R * 0.16 * cos(ah), hx, hy, stroke: alpha(#F5C97B, 0.35), width: max(0.7, sz * 0.014))
-          circle(hx, hy, sz * 0.14, fill: radial(hx, hy, sz * 0.14, [alpha(#FFB067, 0.7), alpha(#E05B5B, 0.22), alpha(#E05B5B, 0)]))
+          circle(hx, hy, sz * 0.14, fill: radial(hx, hy, sz * 0.14, [alpha(#FFB067, 0.7), alpha(glow, 0.22), alpha(glow, 0)]))
           circle(hx, hy, sz * 0.072, fill: #F7CA79)
           circle(hx, hy, sz * 0.038, fill: #FFF6DC)
           // orbiting silver Crescent Moon for the minute
@@ -4183,40 +4082,16 @@ if __name__ == "__main__":
     done
     printf ']\n'
   """
-  // the latest Antigravity (agy) conversations, and how many are currently active
+  // the latest Codex sessions, from its rollout logs, and how many codex processes run
   let bXsCmd = """
-    export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
-    AGY="$(command -v agy || echo "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")"
-    [ -x "$AGY" ] || { printf '{"running":0,"sessions":[]}\n'; exit 0; }
-    timeout 10 "$AGY" conversations list --limit 0 </dev/null 2>/dev/null | python3 -I -c '
-import json, re, sys, time
-skip = (
-    "You are the AI on the home screen",
-    "You draft text-message replies",
-    "You help lay out the user",
-    "Reply with say=",
-)
-pat = re.compile(r"^([0-9a-f-]{36})\s+\S+\s+\S+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(active|idle)\s+(.*)$")
-rows = []
-running = 0
-for line in sys.stdin:
-    m = pat.match(line.rstrip("\r\n"))
-    if not m:
-        continue
-    cid, ts, st, title = m.group(1), m.group(2), m.group(3), m.group(4).strip()
-    if any(title.startswith(p) for p in skip):
-        continue
-    try:
-        mt = int(time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M")))
-    except Exception:
-        mt = 0
-    act = (st == "active")
-    if act:
-        running += 1
-    rows.append({"id": cid, "title": title or "Antigravity session", "mtime": mt, "active": act})
-rows.sort(key=lambda r: (1 if r["active"] else 0, r["mtime"]), reverse=True)
-print(json.dumps({"running": running, "sessions": rows[:6]}))
-'
+    n=$(pgrep -x codex 2>/dev/null | wc -l)
+    ls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -4 | while read -r f; do
+      jq -cs --arg m "$(stat -c %Y "$f")" '
+        (map(select(.type == "session_meta"))[0].payload) as $s |
+        {id: $s.id, cwd: $s.cwd,
+         title: ([.[] | select(.type == "event_msg" and .payload.type == "user_message") | .payload.message][0] // null),
+         mtime: ($m | tonumber)}' "$f" 2>/dev/null
+    done | jq -cs --argjson n "$n" '{running: $n, sessions: .}'
   """
   source bLxS = cmd(benchOn ? bLxCmd : null) every 30m json optional
   source bCsS = cmd(benchOn ? bCsCmd : null) every 10s json optional
@@ -4224,9 +4099,9 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
   source bXsS = cmd(benchOn ? bXsCmd : null) every 30s json timeout 20s optional
   let bAgents = ag.installed ?? []
   let bUpdates = num(drawer.updates, 0)
-  // (the limits are left out of this copy: they need the logins Claude Code and Antigravity keep)
+  // (the limits are left out of this copy: they need the logins Claude Code and Codex keep)
   let bClS = null
-  let bAgUS = null
+  let bCxUS = null
   // what each last said is kept, so the Workbench opens on what it showed before and updates over it, rather
   // than starting empty while its commands run (they run only while it shows, and answer "null" otherwise)
   state bLxK = null persist
@@ -4234,7 +4109,7 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
   state bChK = null persist
   state bXsK = null persist
   state bClK = null persist
-  state bAgUK = null persist
+  state bCxUK = null persist
   on bLxS { if bLxS != null { bLxK = bLxS } }
   on bCsS { if bCsS != null { bCsK = bCsS } }
   on bChS { if bChS != null { bChK = bChS } }
@@ -4244,15 +4119,13 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
   let bCh = bChS ?? bChK
   let bXs = bXsS ?? bXsK
   let bCl = bClS ?? bClK
-  let bAgU = bAgUS ?? bAgUK
+  let bCxU = bCxUS ?? bCxUK
   let bClL = bCl.limits ?? []
   let bCl5 = bCl == null ? null : bCl.five_hour != null ? {pct: num(bCl.five_hour.utilization, 0), at: parseTime(bCl.five_hour.resets_at ?? "")} : first(bClL.filter(l => l.kind == "session").map(l => {pct: num(l.percent, 0), at: parseTime(l.resets_at ?? "")}))
   let bClW = bCl == null ? null : bCl.seven_day != null ? {pct: num(bCl.seven_day.utilization, 0), at: parseTime(bCl.seven_day.resets_at ?? "")} : first(bClL.filter(l => l.kind == "weekly_all").map(l => {pct: num(l.percent, 0), at: parseTime(l.resets_at ?? "")}))
-  let bAg5 = bAgU == null || bAgU.five_hour == null ? null : {pct: num(bAgU.five_hour.used_percent, 0), at: parseTime(bAgU.five_hour.resets_at ?? "")}
-  let bAgW = bAgU == null || bAgU.seven_day == null ? null : {pct: num(bAgU.seven_day.used_percent, 0), at: parseTime(bAgU.seven_day.resets_at ?? "")}
-  let bAgX = bAgU == null ? null : bAgU.extra
-  let bAgX5 = bAgX == null || bAgX.five_hour == null ? null : {pct: num(bAgX.five_hour.used_percent, 0), at: parseTime(bAgX.five_hour.resets_at ?? "")}
-  let bAgXW = bAgX == null || bAgX.seven_day == null ? null : {pct: num(bAgX.seven_day.used_percent, 0), at: parseTime(bAgX.seven_day.resets_at ?? "")}
+  let bRl = bCxU.rate_limit
+  let bCx5 = bRl.primary_window == null ? null : {pct: num(bRl.primary_window.used_percent, 0), at: bRl.primary_window.reset_at ?? (bRl.primary_window.reset_after_seconds == null ? null : now + bRl.primary_window.reset_after_seconds)}
+  let bCxW = bRl.secondary_window == null ? null : {pct: num(bRl.secondary_window.used_percent, 0), at: bRl.secondary_window.reset_at ?? (bRl.secondary_window.reset_after_seconds == null ? null : now + bRl.secondary_window.reset_after_seconds)}
   let bLimRows = []
   // Claude's last long turn, as the claude-done hook noted it: the Workbench's mark has a dot until you look
   source doneF = file("~/.local/share/atelier/claude-done.json") json optional
@@ -4262,15 +4135,12 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
   let bUpgraded = parseTime(bLx.upgraded ?? "")
   let bSess = (bCs ?? []).sortBy(s => s.status == "idle" ? 1 : 0)
   let bBusy = len(bSess.filter(s => s.status != "idle"))
-  let bAgRun = num(bXs.running, 0)
-  let bOpenTotal = len(bSess) + bAgRun
-  let bBusyTotal = bBusy + bAgRun
   let bCC = bAgents.find(a => a.bin == "claude")
-  let bAG = bAgents.find(a => a.bin == "agy")
+  let bCX = bAgents.find(a => a.bin == "codex")
   let bXsess = (bXs.sessions ?? []).filter(x => x != null && x.id != null)
   let bHist = (bCh ?? []).filter(h => h != null && h.id != null)
   let bPast = bHist.filter(h => !bSess.any(s => s.sessionId == h.id))
-  // the running sessions first, then the latest past ones of Claude Code and Antigravity, newest first
+  // the running sessions first, then the latest past ones of Claude Code and Codex, newest first
   let bRunning = bSess.map(s => {
     kind: "claude",
     run: true,
@@ -4279,15 +4149,6 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
     note: s.status == "idle" ? "open, idle" : "${s.status} ${fmtDuration(max(0, now - num(s.statusUpdatedAt, 0) / 1000))}",
     hot: s.status != "idle",
     id: s.sessionId,
-    last: now
-  }) + bXsess.filter(x => x.active == true).map(x => {
-    kind: "agy",
-    run: true,
-    name: trim(first(lines(x.title ?? "")) ?? "") == "" ? "An Antigravity session" : trim(first(lines(x.title))),
-    cwd: "Antigravity",
-    note: "active",
-    hot: true,
-    id: x.id,
     last: now
   })
   let bResumable = (bPast.map(h => {
@@ -4299,28 +4160,28 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
     hot: false,
     id: h.id,
     last: num(h.mtime, 0)
-  }) + bXsess.filter(x => x.active != true).map(x => {
-    kind: "agy",
+  }) + bXsess.map(x => {
+    kind: "codex",
     run: false,
-    name: trim(first(lines(x.title ?? "")) ?? "") == "" ? "An Antigravity session" : trim(first(lines(x.title))),
-    cwd: "Antigravity",
-    note: x.mtime == null ? "" : "${fmtAgo(x.mtime, now)} ago",
-    hot: false,
+    name: trim(first(lines(x.title ?? "")) ?? "") == "" ? "A Codex session" : trim(first(lines(x.title))),
+    cwd: x.cwd ?? "",
+    note: x.mtime == null ? "" : now - x.mtime < 180 ? "active" : "${fmtAgo(x.mtime, now)} ago",
+    hot: x.mtime != null && now - x.mtime < 180,
     id: x.id,
     last: num(x.mtime, 0)
   })).sortBy(r => -r.last)
   let bStrips = (bRunning + bResumable).take(4)
-  let bNote = !linux ? "Linux isn't running." : bBusy > 0 ? (bBusy == 1 ? "Claude is at work on something." : "${bBusy} sessions are at work.") : bAgRun > 0 ? (bAgRun == 1 ? "Antigravity is active." : "${bAgRun} Antigravity sessions active.") : bDoneRecent ? "Claude finished “${doneF.title ?? "a session"}” ${fmtAgo(doneF.at, now)} ago." : bUpdates > 0 ? (bUpdates == 1 ? "One update waits for Arch." : "${bUpdates} updates wait for Arch.") : "All quiet at the bench."
+  let bNote = !linux ? "Linux isn't running." : bBusy > 0 ? (bBusy == 1 ? "Claude is at work on something." : "${bBusy} sessions are at work.") : bDoneRecent ? "Claude finished “${doneF.title ?? "a session"}” ${fmtAgo(doneF.at, now)} ago." : bUpdates > 0 ? (bUpdates == 1 ? "One update waits for Arch." : "${bUpdates} updates wait for Arch.") : "All quiet at the bench."
   let bTop = land ? headY - 8 : headY + 84
   let bHeadH = 66
   let bRowH = 50
   let bSessH = bHeadH + 2 + (len(bStrips) == 0 ? 46 : len(bStrips) * bRowH) + 8
   let bArchH = 84
-  let bPills = [{k: "claude", label: "Claude", ic: ic_plus}, {k: "agy", label: "AGY", ic: ic_plus}, {k: "shell", label: "Shell", ic: ic_square_terminal}, {k: "files", label: "Files", ic: ic_folder}]
+  let bPills = [{k: "claude", label: "Claude", ic: ic_plus}, {k: "codex", label: "Codex", ic: ic_plus}, {k: "shell", label: "Shell", ic: ic_square_terminal}, {k: "files", label: "Files", ic: ic_folder}]
   let bPillW = (cw + mg * 2) / 4
   let bLimRowH = 58
   let bLimH = 22 + len(bLimRows) * bLimRowH + (len(bLimRows) - 1) * 8
-  let bGW = (cw - 40 - 82 - 24) / 2
+  let bGW = (cw - 40 - 62 - 28) / 2
   // a limit: what it's for and how much is used (clay from 80%), its groove filling with clay, and when it resets
   component BGauge(lbl, g, wd, sd = 0) {
     Column {
@@ -4400,8 +4261,8 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
               haptic("light")
               if p.k == "claude" {
                 if bCC != null { open(bCC.key) } else { launcher("agents") }
-              } else if p.k == "agy" {
-                if bAG != null { open(bAG.key) } else { launcher("agents") }
+              } else if p.k == "codex" {
+                if bCX != null { open(bCX.key) } else { launcher("agents") }
               } else if p.k == "shell" {
                 terminal("bash -l", "arch")
               } else {
@@ -6627,7 +6488,7 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
             Box {
               width: cw + mg * 2
               height: bSessH + mg * 2
-              Slab { wd: cw + mg * 2; ht: bSessH + mg * 2; mg: mg; strip: bBusyTotal > 0 ? 5 : 0; seq: 0; shadeTone: #1F1E2A; ox: 29; oy: 13 }
+              Slab { wd: cw + mg * 2; ht: bSessH + mg * 2; mg: mg; strip: bBusy > 0 ? 5 : 0; seq: 0; shadeTone: #1F1E2A; ox: 29; oy: 13 }
               Column {
                 offset: [mg, mg * 0.55]
                 width: cw
@@ -6640,21 +6501,21 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
                   ripple: false
                   onPress: down = "bcc"
                   onRelease: down = ""
-                  onTap: { haptic("light"); if ag.default != null { open(ag.default.key) } else if bAG != null { open(bAG.key) } else if bCC != null { open(bCC.key) } else { launcher("agents") } }
+                  onTap: { haptic("light"); if bCC != null { open(bCC.key) } else { launcher("agents") } }
                   onLongPress: launcher("agents")
                   Row {
                     fill: true
                     padding: [20, 0, 20, 0]
                     align: center
                     gap: 14
-                    Icon { ic: ic_bot; sz: 28; tone: bBusyTotal > 0 ? clay : ink }
+                    Icon { ic: ic_bot; sz: 28; tone: bBusy > 0 ? clay : ink }
                     Column {
                       weight: 1
                       gap: 1
-                      Text { text: "Sessions"; font: serifF; fontSize: 20; fontWeight: 500; color: ink; maxLines: 1 }
-                      Text { text: !linux ? "Linux isn't running" : bCs == null && bXs == null ? "Looking…" : bBusyTotal > 0 ? "${bBusyTotal} active · ${bOpenTotal} open" : bOpenTotal > 0 ? (bOpenTotal == 1 ? "One session open, idle" : "${bOpenTotal} sessions open, idle") : "No sessions open"; font: serifF; fontSize: 15; color: ink2; maxLines: 1 }
+                      Text { text: "Claude Code"; font: serifF; fontSize: 20; fontWeight: 500; color: ink; maxLines: 1 }
+                      Text { text: !linux ? "Linux isn't running" : bCs == null ? "Looking…" : bBusy > 0 ? "${bBusy} at work · ${len(bSess)} open" : len(bSess) > 0 ? (len(bSess) == 1 ? "One session open, idle" : "${len(bSess)} sessions open, idle") : "No sessions open"; font: serifF; fontSize: 15; color: ink2; maxLines: 1 }
                     }
-                    Text { text: linux && (bCs != null || bXs != null) ? str(bOpenTotal) : "—"; font: serifF; fontSize: 34; fontWeight: 400; color: bBusyTotal > 0 ? clay : ink; maxLines: 1 }
+                    Text { text: linux && bCs != null ? str(len(bSess)) : "—"; font: serifF; fontSize: 34; fontWeight: 400; color: bBusy > 0 ? clay : ink; maxLines: 1 }
                   }
                 }
                 Box {
@@ -6675,14 +6536,14 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
                       ripple: false
                       onPress: down = "bs${si}"
                       onRelease: down = ""
-                      onTap: { haptic("light"); if s.kind == "agy" { terminal("agy --resume ${sh(s.id)}", "agy") } else if s.run { terminal("cd ${sh(s.cwd)}", "shell") } else { terminal("cd ${sh(s.cwd)} && claude --resume ${sh(s.id)}", "claude") } }
+                      onTap: { haptic("light"); if s.kind == "codex" { terminal("cd ${sh(s.cwd)} && codex resume ${sh(s.id)}", "codex") } else if s.run { terminal("cd ${sh(s.cwd)}", "shell") } else { terminal("cd ${sh(s.cwd)} && claude --resume ${sh(s.id)}", "claude") } }
                       onLongPress: launcher("agents")
                       Box {
                         width: 38
                         height: 38
                         align: center
                         Groove { wd: 38; ht: 38; mg: 3; tone: ivory; ox: 7 + si * 31; oy: 3 + si * 17 }
-                        Text { text: s.kind == "agy" ? "Ag" : "Cc"; font: serifF; fontSize: 15; fontWeight: 600; color: s.hot ? clay : ink2; align: center }
+                        Text { text: s.kind == "codex" ? "Cx" : "Cc"; font: serifF; fontSize: 15; fontWeight: 600; color: s.hot ? clay : ink2; align: center }
                       }
                       Column {
                         weight: 1
@@ -6714,11 +6575,11 @@ print(json.dumps({"running": running, "sessions": rows[:6]}))
                       width: cw - 40
                       height: bLimRowH
                       align: center
-                      gap: 12
+                      gap: 14
                       Column {
-                        width: 82
+                        width: 62
                         gap: 1
-                        Text { text: r.name; font: serifF; fontSize: 16; fontWeight: 500; color: ink; maxLines: 1 }
+                        Text { text: r.name; font: serifF; fontSize: 17; fontWeight: 500; color: ink; maxLines: 1 }
                         Text { text: r.sub; font: serifF; fontSize: 13; color: ink3; maxLines: 1 }
                       }
                       BGauge { lbl: "5 hours"; g: r.a; wd: bGW; sd: ri * 2 }
