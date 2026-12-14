@@ -1,0 +1,1112 @@
+widget "weather window" {
+  page: 1
+  order: 2
+  size: 9x5 // ancho completo; en home, layout.toml manda
+  minSize: 3x2
+  padding: 0
+
+  meta {
+    owl: 27
+    description: "Transparent real-time weather widget: METAR station, ECMWF 12h/24h forecast chart, sun path, interactive 5-day forecast and weather alerts"
+    version: "2.13"
+    author: "M.A.R.C."
+    license: "MIT"
+    category: "world"
+  }
+
+  source now = clock every 1m
+  source here = android.location
+  source apps = android.apps
+
+  state city = "" persist
+  state unit = "C" persist
+  state selDay = -1
+  state syncAck = null
+
+  // Ubicación automática: ciudad escrita -> GPS del teléfono -> IP aproximada.
+  source geoIp = http(city == "" && here != null && !here.available ? "https://get.geojs.io/v1/ip/geo.json" : null) every 6h timeout 10s json
+  source found = http(city != "" ? "https://geocoding-api.open-meteo.com/v1/search?name=${enc(trim(split(city, ",")[0]))}&count=1&language=es&format=json" : null) every 24h timeout 10s json
+  source revGeo = http(city == "" && here != null && here.available ? "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${fixed(here.lat, 2)}&longitude=${fixed(here.lon, 2)}&localityLanguage=es" : null) every 6h timeout 10s json
+
+  let hit = found.results[0]
+  let spot = city != ""
+    ? (hit == null ? null : {lat: hit.latitude, lon: hit.longitude, name: hit.name, region: hit.admin1 ?? "", country: hit.country ?? ""})
+    : here == null ? null
+    : here.available
+      ? {lat: here.lat, lon: here.lon, name: revGeo.locality || revGeo.city || revGeo.principalSubdivision || "Mi ubicación", region: revGeo.principalSubdivision ?? "", country: revGeo.countryName ?? ""}
+      : geoIp == null || geoIp.latitude == null ? null
+      : {lat: num(geoIp.latitude), lon: num(geoIp.longitude), name: geoIp.city || geoIp.region || "Mi ubicación", region: geoIp.region ?? "", country: geoIp.country ?? ""}
+
+  // Pronóstico ECMWF IFS (modelo global más certero en Sudamérica) + UV (Open-Meteo, 100% nativo Android).
+  source meteo = http(
+    spot == null ? null
+    : "https://api.open-meteo.com/v1/forecast?latitude=${fixed(spot.lat, 2)}&longitude=${fixed(spot.lon, 2)}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,rain,showers,snowfall,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,uv_index&hourly=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,precipitation,weather_code,cloud_cover,wind_speed_10m,is_day,cape&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max&timezone=auto&forecast_days=5"
+  ) every 10m timeout 20s json
+
+  // Observación real en superficie de la estación oficial SMN/WMO más cercana (METAR/SPECI en tiempo real).
+  source metarRes = http(
+    spot == null ? null
+    : "https://aviationweather.gov/api/data/metar?bbox=${fixed(spot.lat - 0.8, 2)},${fixed(spot.lon - 0.8, 2)},${fixed(spot.lat + 0.8, 2)},${fixed(spot.lon + 0.8, 2)}&format=json"
+  ) every 5m timeout 10s json status
+
+  // Avisos a Muy Corto Plazo oficiales del SMN (solo cuando la ubicación está en Argentina).
+  let inArgentina = spot != null && (
+    contains(lower(spot.country ?? ""), "argentina") ||
+    (spot.lat <= -21.5 && spot.lat >= -55.5 && spot.lon <= -53.5 && spot.lon >= -73.6)
+  )
+  source smnAcpRes = http(
+    inArgentina ? "https://ssl.smn.gob.ar/feeds/CAP/avisocortoplazo/rss_acpCAP.xml" : null
+  ) every 15m timeout 10s status
+
+  let liveApp = (apps ?? []).find(a => a.package == "com.omalauncher.climavivo")
+  let hasLiveApp = liveApp != null
+
+  let oc = meteo.current
+  let oh = meteo.hourly
+  let od = meteo.daily
+  let ready = oc != null && od != null && oh != null
+
+  // Estación METAR/SPECI oficial más cercana (< 80 km y dato < 2 h).
+  let metarList = (metarRes != null && metarRes.ok && metarRes.code == 200 && metarRes.out != null) ? metarRes.out : []
+  let nearMetars = spot == null ? [] : metarList
+    .filter(s => s != null && s.temp != null && s.lat != null && s.lon != null && (s.obsTime == null || (now - num(s.obsTime, now)) < 7200))
+    .map(s => merge(s, {
+      distKm: sqrt(pow((num(s.lat) - spot.lat) * 111, 2) + pow((num(s.lon) - spot.lon) * 111 * cos(rad(spot.lat)), 2))
+    }))
+    .filter(s => s.distKm <= 80)
+    .sortBy(s => s.distKm)
+  let st = nearMetars[0]
+  let hasStation = st != null
+
+  // Procesamiento de avisos oficiales a corto plazo del SMN para la provincia/ciudad actual.
+  let acpText = (smnAcpRes != null && smnAcpRes.ok && smnAcpRes.out != null) ? replace(replace(smnAcpRes.out, "\r", " "), "\n", " ") : ""
+  let acpNormRegion = spot == null ? "" : replace(replace(replace(replace(replace(replace(lower(spot.region != "" ? spot.region : spot.name), "á", "a"), "é", "e"), "í", "i"), "ó", "o"), "ú", "u"), "ü", "u")
+  let acpNormCity = spot == null ? "" : replace(replace(replace(replace(replace(replace(lower(spot.name), "á", "a"), "é", "e"), "í", "i"), "ó", "o"), "ú", "u"), "ü", "u")
+  let acpItems = acpText == "" ? [] : matchAll(acpText, "<item>(.*?)</item>").map(m => ({
+    title: trim(match(m[1] ?? "", "<title>(.*?)</title>")[1] ?? "Aviso SMN"),
+    desc: trim(match(m[1] ?? "", "<description>(.*?)</description>")[1] ?? ""),
+    dNorm: replace(replace(replace(replace(replace(replace(lower(trim(match(m[1] ?? "", "<description>(.*?)</description>")[1] ?? "")), "á", "a"), "é", "e"), "í", "i"), "ó", "o"), "ú", "u"), "ü", "u")
+  })).filter(it => it.desc != "" && !contains(it.dNorm, "no se han emitido"))
+  let localAlerts = acpItems.filter(it => (acpNormRegion != "" && contains(it.dNorm, acpNormRegion)) || (acpNormCity != "" && contains(it.dNorm, acpNormCity)))
+  let activeAlert = localAlerts[0]
+  let hasAlert = activeAlert != null
+
+  let perC = unit == "F" ? 1.8 : 1
+  let zeroC = unit == "F" ? 32 : 0
+
+  let curTimeStr = oc.time ?? fmtTime(now, "yyyy-MM-dd'T'HH:mm")
+  let curHourInt = num(sub(curTimeStr, 11, 13), num(fmtTime(now, "H")))
+  let curMinInt = num(sub(curTimeStr, 14, 16), num(fmtTime(now, "m")))
+  let effHourStr = hasStation && st.obsTime != null ? fmtTime(num(st.obsTime), "HH:mm") : "${pad(curHourInt % 24, 2, "0")}:${pad(curMinInt, 2, "0")}"
+
+  // Índice horario exacto buscando el timestamp actual en oh.time (robusto ante medianoche / zonas horarias).
+  let ohTimes = oh.time ?? []
+  let ohLen = len(ohTimes)
+  let curHourKey = "${sub(curTimeStr, 0, 13)}:00"
+  let exactHIdx = indexOf(ohTimes, curHourKey)
+  let hIdx = (exactHIdx != null && exactHIdx >= 0) ? exactHIdx : clamp(curHourInt, 0, max(ohLen - 1, 0))
+
+  // Amanecer, atardecer y recorrido solar del día.
+  let sunriseStr = sub(od.sunrise[0] ?? "2026-01-01T06:30", 11, 16)
+  let sunsetStr = sub(od.sunset[0] ?? "2026-01-01T19:30", 11, 16)
+  let srMin = num(sub(sunriseStr, 0, 2), 6) * 60 + num(sub(sunriseStr, 3, 5), 30)
+  let ssMin = num(sub(sunsetStr, 0, 2), 19) * 60 + num(sub(sunsetStr, 3, 5), 30)
+  let sunNowMin = city == "" ? (num(fmtTime(now, "H")) * 60 + num(fmtTime(now, "m"))) : (curHourInt * 60 + curMinInt)
+  let daySpanMin = max(ssMin - srMin, 1)
+  let dayLenStr = "${int(daySpanMin / 60)}h ${pad(int(daySpanMin % 60), 2, "0")}m"
+  let isDaylightNow = sunNowMin >= srMin && sunNowMin < ssMin
+  let sunPct = isDaylightNow ? clamp((sunNowMin - srMin) / daySpanMin, 0, 1) : (sunNowMin < srMin ? 0 : 1)
+  let remToSunset = max(ssMin - sunNowMin, 0)
+  let remToSunrise = sunNowMin < srMin ? (srMin - sunNowMin) : (1440 - sunNowMin + srMin)
+  let sunStatus = isDaylightNow
+    ? "Quedan ${int(remToSunset / 60)}h ${pad(int(remToSunset % 60), 2, "0")}m de luz"
+    : "Amanece en ${int(remToSunrise / 60)}h ${pad(int(remToSunrise % 60), 2, "0")}m"
+
+  // Traducción de observación METAR (wxString / nubes) a código WMO y texto en español.
+  let metarWx = hasStation ? upper(trim(st.wxString ?? "")) : ""
+  let metarClouds = (hasStation && st.clouds != null) ? st.clouds : []
+  let metarTopCover = !hasStation ? ""
+    : any(metarClouds, c => c.cover == "OVC" || c.cover == "OVX") ? "OVC"
+    : any(metarClouds, c => c.cover == "BKN") ? "BKN"
+    : any(metarClouds, c => c.cover == "SCT") ? "SCT"
+    : any(metarClouds, c => c.cover == "FEW") ? "FEW"
+    : upper(st.cover ?? "")
+
+  let metarWmo = !hasStation ? null
+    : contains(metarWx, "TS") ? ((contains(metarWx, "GR") || contains(metarWx, "GS")) ? 96 : 95)
+    : (contains(metarWx, "GR") || contains(metarWx, "GS")) ? 96
+    : contains(metarWx, "SHSN") ? (startsWith(metarWx, "+") ? 75 : startsWith(metarWx, "-") ? 71 : 73)
+    : contains(metarWx, "SHRA") ? (startsWith(metarWx, "+") ? 82 : startsWith(metarWx, "-") ? 80 : 81)
+    : (contains(metarWx, "SHPL") || contains(metarWx, "PL")) ? 66
+    : contains(metarWx, "FZRA") ? 66
+    : contains(metarWx, "FZDZ") ? (startsWith(metarWx, "+") ? 57 : 56)
+    : contains(metarWx, "RA") ? (startsWith(metarWx, "+") ? 65 : startsWith(metarWx, "-") ? 61 : 63)
+    : contains(metarWx, "DZ") ? (startsWith(metarWx, "+") ? 55 : startsWith(metarWx, "-") ? 51 : 53)
+    : contains(metarWx, "SG") ? 77
+    : contains(metarWx, "IC") ? 77
+    : contains(metarWx, "UP") ? 61
+    : contains(metarWx, "SN") ? (startsWith(metarWx, "+") ? 75 : startsWith(metarWx, "-") ? 71 : 73)
+    : contains(metarWx, "FZFG") ? 48
+    : (contains(metarWx, "FG") || contains(metarWx, "BR") || contains(metarWx, "HZ") || contains(metarWx, "DU") || contains(metarWx, "SA") || contains(metarWx, "FU") || contains(metarWx, "VA") || contains(metarWx, "SS") || contains(metarWx, "DS") || contains(metarWx, "PO")) ? 45
+    : contains(metarWx, "NSW") ? null
+    : (metarTopCover == "CLR" || metarTopCover == "SKC" || metarTopCover == "CAVOK") ? 0
+    : metarTopCover == "FEW" ? 1
+    : metarTopCover == "SCT" ? 2
+    : (metarTopCover == "BKN" || metarTopCover == "OVC" || metarTopCover == "OVX") ? 3
+    : null
+
+  let metarCondEs = !hasStation ? null
+    : contains(metarWx, "TS") ? (
+        (contains(metarWx, "GR") || contains(metarWx, "GS")) ? "Tormenta con granizo"
+        : startsWith(metarWx, "VCTS") ? "Tormenta cercana"
+        : startsWith(metarWx, "+") ? "Tormenta fuerte"
+        : (contains(metarWx, "SN") || contains(metarWx, "SG")) ? "Tormenta con nieve"
+        : (contains(metarWx, "RA") && startsWith(metarWx, "-")) ? "Tormenta y lluvia ligera"
+        : contains(metarWx, "RA") ? "Tormenta con lluvia"
+        : "Tormenta eléctrica"
+      )
+    : (contains(metarWx, "GR") || contains(metarWx, "GS")) ? "Granizo"
+    : contains(metarWx, "SHSN") ? (startsWith(metarWx, "+") ? "Chubascos de nieve intensos" : startsWith(metarWx, "-") ? "Chubascos de nieve ligeros" : "Chubascos de nieve")
+    : contains(metarWx, "SHRA") ? (startsWith(metarWx, "+") ? "Chubascos intensos" : startsWith(metarWx, "-") ? "Chubascos ligeros" : "Chubascos")
+    : (contains(metarWx, "SHPL") || contains(metarWx, "PL")) ? "Granos de hielo"
+    : contains(metarWx, "FZRA") ? "Lluvia helada"
+    : contains(metarWx, "FZDZ") ? "Llovizna helada"
+    : contains(metarWx, "RA") ? (startsWith(metarWx, "+") ? "Lluvia fuerte" : startsWith(metarWx, "-") ? "Lluvia ligera" : "Lluvia moderada")
+    : contains(metarWx, "DZ") ? (startsWith(metarWx, "+") ? "Llovizna intensa" : startsWith(metarWx, "-") ? "Llovizna ligera" : "Llovizna")
+    : contains(metarWx, "SG") ? "Granos de nieve"
+    : contains(metarWx, "IC") ? "Cristales de hielo"
+    : contains(metarWx, "UP") ? "Precipitación sin identificar"
+    : (contains(metarWx, "BLSN") || contains(metarWx, "DRSN")) ? "Nieve arrastrada por el viento"
+    : contains(metarWx, "SN") ? (startsWith(metarWx, "+") ? "Nieve fuerte" : startsWith(metarWx, "-") ? "Nieve ligera" : "Nieve")
+    : contains(metarWx, "FZFG") ? "Niebla helada"
+    : contains(metarWx, "FG") ? "Niebla"
+    : contains(metarWx, "BR") ? "Neblina"
+    : contains(metarWx, "HZ") ? "Bruma"
+    : (contains(metarWx, "DU") || contains(metarWx, "SA") || contains(metarWx, "PO")) ? "Polvo en suspensión"
+    : contains(metarWx, "FU") || contains(metarWx, "VA") ? (contains(metarWx, "VA") ? "Ceniza volcánica" : "Humo")
+    : contains(metarWx, "SS") ? "Tormenta de arena"
+    : contains(metarWx, "DS") ? "Tormenta de polvo"
+    : contains(metarWx, "NSW") ? "Sin fenómenos significativos"
+    : (metarTopCover == "CLR" || metarTopCover == "SKC" || metarTopCover == "CAVOK") ? "Despejado"
+    : metarTopCover == "FEW" ? "Mayormente despejado"
+    : metarTopCover == "SCT" ? "Parcialmente nublado"
+    : metarTopCover == "BKN" ? "Mayormente nublado"
+    : (metarTopCover == "OVC" || metarTopCover == "OVX") ? "Nublado"
+    : null
+
+  let effWmo = metarWmo != null ? metarWmo : int(num(oc.weather_code, 0))
+  let isNight = num(oc.is_day, 1) == 0
+  let rawCloud = num(oc.cloud_cover, 0)
+
+  // Variables actuales: prioriza medición real de estación oficial SMN/WMO, con fallback ECMWF.
+  let rawTempC = hasStation ? num(st.temp, num(oc.temperature_2m, 20)) : num(oc.temperature_2m, 20)
+  let rawHumidity = (hasStation && st.dewp != null)
+    ? clamp(round(100 * pow(2.718281828, 17.625 * num(st.dewp) / (243.04 + num(st.dewp))) / pow(2.718281828, 17.625 * rawTempC / (243.04 + rawTempC))), 0, 100)
+    : num(oc.relative_humidity_2m, 0)
+  let rawWind = (hasStation && st.wspd != null) ? (num(st.wspd, 0) * 1.852) : num(oc.wind_speed_10m, 0)
+  let rawGust = (hasStation && st.wgst != null) ? (num(st.wgst, 0) * 1.852) : num(oc.wind_gusts_10m, 0)
+  let hasGust = rawGust > rawWind + 8 && rawGust >= 25
+  let vaporPress = (rawHumidity / 100) * 6.105 * pow(2.718281828, 17.27 * rawTempC / (237.7 + rawTempC))
+  let rawFeelsC = hasStation
+    ? (rawTempC + 0.33 * vaporPress - 0.70 * (rawWind / 3.6) - 4.0)
+    : num(oc.apparent_temperature, rawTempC)
+  let rawPrecipProb = int(num(oh.precipitation_probability[hIdx], num(od.precipitation_probability_max[0], 0)))
+  let rawUv = num(oc.uv_index, 0)
+  let uvTint = rawUv >= 8 ? red : rawUv >= 6 ? orange : rawUv >= 3 ? yellow : green
+
+  let wmoWttr = {
+    "0": "113", "1": "116", "2": "116", "3": "122", "45": "248", "48": "260",
+    "51": "266", "53": "266", "55": "266", "56": "281", "57": "284",
+    "61": "296", "63": "302", "65": "308", "66": "311", "67": "314",
+    "71": "326", "73": "332", "75": "338", "77": "326",
+    "80": "353", "81": "356", "82": "359", "85": "368", "86": "371",
+    "95": "389", "96": "389", "99": "389"
+  }
+  let wmoEs = {
+    "0": "Despejado", "1": "Mayormente despejado", "2": "Parcialmente nublado", "3": "Nublado",
+    "45": "Niebla", "48": "Niebla helada",
+    "51": "Llovizna ligera", "53": "Llovizna", "55": "Llovizna intensa",
+    "56": "Llovizna helada", "57": "Llovizna helada intensa",
+    "61": "Lluvia ligera", "63": "Lluvia moderada", "65": "Lluvia fuerte",
+    "66": "Lluvia helada ligera", "67": "Lluvia helada fuerte",
+    "71": "Nieve ligera", "73": "Nieve moderada", "75": "Nieve fuerte", "77": "Granos de nieve",
+    "80": "Chubascos ligeros", "81": "Chubascos", "82": "Chubascos intensos",
+    "85": "Chubascos de nieve", "86": "Chubascos fuertes de nieve",
+    "95": "Tormenta eléctrica", "96": "Tormenta con granizo", "99": "Tormenta fuerte con granizo"
+  }
+  // Tinte semántico por tipo de fenómeno (sol/nubes/lluvia/nieve/tormenta).
+  let wmoTintDay = {
+    "0": yellow, "1": yellow, "2": yellow, "3": alpha(foreground, 0.82),
+    "45": muted, "48": muted,
+    "51": cyan, "53": cyan, "55": cyan, "56": cyan, "57": cyan,
+    "61": cyan, "63": blue, "65": blue, "66": cyan, "67": blue,
+    "71": bright_cyan, "73": bright_cyan, "75": white, "77": bright_cyan,
+    "80": cyan, "81": blue, "82": blue, "85": bright_cyan, "86": white,
+    "95": orange, "96": red, "99": red
+  }
+
+  let iconCode = get(wmoWttr, str(effWmo), "122")
+  let condText = metarCondEs ?? get(wmoEs, str(effWmo), "Nublado")
+  let curIconTint = (isNight && effWmo <= 2) ? blue : get(wmoTintDay, str(effWmo), foreground)
+
+  // Coherencia entre estación real y máxima/mínima del día.
+  let tempDisp = ready ? round(rawTempC * perC + zeroC) : null
+  let feelsDisp = ready ? round(rawFeelsC * perC + zeroC) : null
+  let modelHi = ready ? round(num(od.temperature_2m_max[0], rawTempC) * perC + zeroC) : null
+  let modelLo = ready ? round(num(od.temperature_2m_min[0], rawTempC) * perC + zeroC) : null
+  let todayHi = ready ? max(modelHi, tempDisp) : null
+  let todayLo = ready ? min(modelLo, tempDisp) : null
+
+  let windDirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"]
+  let rawWindDirNum = hasStation ? num(st.wdir, -1) : num(oc.wind_direction_10m, 0)
+  let windDirText = (hasStation && upper(str(st.wdir ?? "")) == "VRB") ? "VRB"
+    : (hasStation && round(rawWind) == 0) ? "Calma"
+    : get(windDirs, int(((rawWindDirNum >= 0 ? rawWindDirNum : num(oc.wind_direction_10m, 0)) + 11.25) / 22.5) % 16, "N")
+  let tileW = tileWidth ?? 350
+  let narrowTile = tileW < 220
+  let wideTile = tileW >= 300
+  // Tamaños según el alto real del tile: en un tile alto (el actual, 5 filas) no se
+  // desperdicia el espacio central; en uno bajo se vuelve a la escala compacta.
+  let tileH = tileHeight ?? 210
+  let tallTile = tileH >= 175
+  let bigIconFs = narrowTile ? 30 : (wideTile ? (tallTile ? 42 : 38) : (tallTile ? 40 : 30))
+  let bigTempFs = narrowTile ? 30 : (wideTile ? (tallTile ? 48 : 42) : (tallTile ? 44 : 30))
+  let subFs = tallTile && !narrowTile ? 10 : 9.5
+  let headFs = tallTile && !narrowTile ? 15 : 12
+  let chipFs = tallTile ? 11 : 9
+  let fcHourFs = tallTile ? 10 : 9
+  let fcIconFs = tallTile ? 16 : (wideTile ? 14 : 13)
+  let fcTempFs = tallTile ? 12 : 11
+  let fcRainFs = tallTile ? 10 : 9
+  let statFs = tallTile && wideTile ? 9.5 : 9
+  let statIconFs = tallTile && wideTile ? 10 : 9
+  let sunFs = 9
+  let sepH = tallTile ? 80 : (wideTile ? 58 : 44)
+  let curveH = tallTile ? clamp(round(tileH * 0.16), 26, 38) : 0
+  let windDisp = hasGust ? "${round(rawWind)}–${round(rawGust)} km/h" : "${round(rawWind)} km/h"
+  let tileWindDisp = hasGust ? "${round(rawWind)}–${round(rawGust)}${wideTile ? " km/h" : ""} ${windDirText}" : "${round(rawWind)} km/h ${windDirText}"
+  let windTitle = hasGust ? "Viento/Ráf ${windDirText}" : "Viento ${windDirText}"
+  let pressureDisp = (hasStation && st.altim != null) ? "${round(num(st.altim))} hPa" : (ready ? "${round(num(oc.pressure_msl, 1013))} hPa" : "…")
+  let metarVisStr = hasStation && st.visib != null ? str(st.visib) : ""
+  let visDisp = (hasStation && metarVisStr != "")
+    ? (contains(metarVisStr, "+") ? "10+ km" : "${round(num(metarVisStr, 6) * 1.60934)} km")
+    : (ready ? "${round(num(oc.visibility, 10000) / 1000)} km" : "…")
+  let uvDisp = ready ? fixed(rawUv, 1) : "…"
+  let uvCat = !ready ? "" : rawUv < 3 ? "Bajo" : rawUv < 6 ? "Moderado" : rawUv < 8 ? "Alto" : rawUv < 11 ? "Muy alto" : "Extremo"
+
+  let stationAgo = (hasStation && st.obsTime != null) ? fmtAgo(num(st.obsTime), now) : ""
+  let stationTag = hasStation ? (inArgentina ? "SMN ${st.icaoId}" : st.icaoId) : ""
+  let sourceSummary = hasStation
+    ? "${stationTag} (${round(st.distKm)} km${stationAgo != "" ? " · " + stationAgo : ""}) · ECMWF"
+    : "Modelo ECMWF (Open-Meteo)"
+
+  let placeLabel = spot == null ? "Ubicando…" : spot.name
+
+  // Clima para Clima Vivo (el fondo animado): se manda al propio teléfono, donde la app
+  // lo aplica al instante, sin red ni permisos. Si no contesta, el widget lo dice.
+  let syncWdir = rawWindDirNum >= 0 ? rawWindDirNum : 0
+  // Fase 1 (app 5.5): tasa e historia de lluvia (mm de los cubos horarios) y visibilidad (m).
+  let syncMmH = num(oc.precipitation, 0)
+  let syncP1 = num(oh.precipitation[hIdx], 0) + (hIdx >= 1 ? num(oh.precipitation[hIdx - 1], 0) : 0)
+  let syncP6 = syncP1 + (hIdx >= 2 ? num(oh.precipitation[hIdx - 2], 0) : 0) + (hIdx >= 3 ? num(oh.precipitation[hIdx - 3], 0) : 0) + (hIdx >= 4 ? num(oh.precipitation[hIdx - 4], 0) : 0) + (hIdx >= 5 ? num(oh.precipitation[hIdx - 5], 0) : 0)
+  let syncFw6 = (hIdx + 1 < ohLen ? num(oh.precipitation[hIdx + 1], 0) : 0) + (hIdx + 2 < ohLen ? num(oh.precipitation[hIdx + 2], 0) : 0) + (hIdx + 3 < ohLen ? num(oh.precipitation[hIdx + 3], 0) : 0) + (hIdx + 4 < ohLen ? num(oh.precipitation[hIdx + 4], 0) : 0) + (hIdx + 5 < ohLen ? num(oh.precipitation[hIdx + 5], 0) : 0) + (hIdx + 6 < ohLen ? num(oh.precipitation[hIdx + 6], 0) : 0)
+  let syncVisM = hasStation && st.visib != null ? (contains(str(st.visib), "+") ? 16093 : num(st.visib, 9999) * 1609.34) : num(oc.visibility, -1)
+  // Fase 2 (sync v3): CAPE horario (J/kg) para anticipar desarrollo convectivo en el fondo.
+  let syncCape = num(oh.cape[hIdx], -1)
+  let syncBody = ready ? {
+    v: 3,
+    t: rawTempC,
+    f: rawFeelsC,
+    h: rawHumidity,
+    c: rawCloud,
+    w: effWmo,
+    ws: rawWind,
+    wg: rawGust,
+    wd: syncWdir,
+    p: num(oc.precipitation, 0),
+    mmh: syncMmH,
+    p1: syncP1,
+    p6: syncP6,
+    vis: syncVisM,
+    fw6: syncFw6,
+    pp: rawPrecipProb,
+    cape: syncCape,
+    alert: hasAlert ? 1 : 0,
+    sr: srMin / 60,
+    ss: ssMin / 60,
+    hs: hasStation ? 1 : 0,
+    st: stationTag ?? "",
+    cond: condText ?? "",
+    place: placeLabel
+  } : null
+  when ready { if syncBody != null { syncAck = post("http://127.0.0.1:8765/weather", syncBody) } }
+  every 5m { if syncBody != null { syncAck = post("http://127.0.0.1:8765/weather", syncBody) } }
+  when hasAlert { notify("Aviso SMN a corto plazo", activeAlert.title) }
+
+  // Pronóstico horario (próximas 24h cada 2h, con índice real en oh.time y precipitación en mm).
+  let nextHours = ready ? range(0, 25, 2).map(off => {
+    idx: clamp(hIdx + off, 0, max(ohLen - 1, 0)),
+    off: off
+  }).map(p => ({
+    off: p.off,
+    hr: num(sub(ohTimes[p.idx] ?? "", 11, 13), (curHourInt + p.off) % 24),
+    wmo: p.off == 0 && hasStation ? effWmo : int(num(oh.weather_code[p.idx], 0)),
+    temp: p.off == 0 && hasStation ? tempDisp : round(num(oh.temperature_2m[p.idx], rawTempC) * perC + zeroC),
+    code: p.off == 0 && hasStation ? iconCode : get(wmoWttr, str(int(num(oh.weather_code[p.idx], 0))), "122"),
+    night: p.off == 0 ? isNight : num(oh.is_day[p.idx], 1) == 0,
+    rain: int(num(oh.precipitation_probability[p.idx], 0)),
+    mm: num(oh.precipitation[p.idx], 0)
+  })).map(h => merge(h, {
+    tint: (h.night && h.wmo <= 2) ? blue : get(wmoTintDay, str(h.wmo), foreground)
+  })) : []
+
+  let chartTemps = nextHours.map(h => h.temp)
+  let chartMinT = len(chartTemps) > 0 ? min(chartTemps) : 10
+  let chartMaxT = len(chartTemps) > 0 ? max(chartTemps) : 30
+
+  // Próximas 12h en el tile: 6 bloques cada 2h si es ancho, 4 cada 3h si es chico.
+  let tileForecast = ready ? (wideTile ? [2, 4, 6, 8, 10, 12] : [3, 6, 9, 12]).map(off => ({
+    idx: clamp(hIdx + off, 0, max(ohLen - 1, 0)),
+    off: off
+  })).map(p => ({
+    off: p.off,
+    hr: num(sub(ohTimes[p.idx] ?? "", 11, 13), (curHourInt + p.off) % 24),
+    wmo: int(num(oh.weather_code[p.idx], 0)),
+    temp: round(num(oh.temperature_2m[p.idx], rawTempC) * perC + zeroC),
+    code: get(wmoWttr, str(int(num(oh.weather_code[p.idx], 0))), "122"),
+    night: num(oh.is_day[p.idx], 1) == 0,
+    rain: int(num(oh.precipitation_probability[p.idx], 0))
+  })).map(f => merge(f, {
+    tint: (f.night && f.wmo <= 2) ? blue : get(wmoTintDay, str(f.wmo), foreground)
+  })) : []
+
+  // Pronóstico de 5 días con colores por fenómeno y detalle expandible.
+  let dailyList = ready ? range(len(od.time ?? [])).map(i => ({
+    date: od.time[i],
+    wmo: int(num(od.weather_code[i], 0)),
+    hi: i == 0 ? max(round(num(od.temperature_2m_max[i], 0) * perC + zeroC), tempDisp) : round(num(od.temperature_2m_max[i], 0) * perC + zeroC),
+    lo: i == 0 ? min(round(num(od.temperature_2m_min[i], 0) * perC + zeroC), tempDisp) : round(num(od.temperature_2m_min[i], 0) * perC + zeroC),
+    code: get(wmoWttr, str(int(num(od.weather_code[i], 0))), "122"),
+    cond: get(wmoEs, str(int(num(od.weather_code[i], 0))), "Nublado"),
+    tint: get(wmoTintDay, str(int(num(od.weather_code[i], 0))), foreground),
+    rain: int(num(od.precipitation_probability_max[i], 0)),
+    rainMm: num(od.precipitation_sum[i], 0),
+    windMax: num(od.wind_speed_10m_max[i], 0),
+    uvMax: num(od.uv_index_max[i], 0),
+    sunrise: sub(od.sunrise[i] ?? "2026-01-01T06:30", 11, 16),
+    sunset: sub(od.sunset[i] ?? "2026-01-01T19:30", 11, 16)
+  })) : []
+  let weekMin = len(dailyList) > 0 ? min(dailyList.map(d => d.lo)) : 0
+  let weekMax = len(dailyList) > 0 ? max(dailyList.map(d => d.hi)) : 30
+
+  onTap: screen()
+
+  component StatCard(glyph, title, val, tint = foreground) {
+    Row {
+      gap: 10
+      align: center
+      padding: [10, 8]
+      radius: 10 * corners
+      background: alpha(surface, 0.65)
+      border: 1
+      borderColor: alpha(muted, 0.25)
+      Text { text: glyph; font: icon; fontSize: 20; color: tint; width: 26; align: center }
+      Column {
+        gap: 1
+        weight: 1
+        Text { text: title; style: label; color: muted; maxLines: 1 }
+        Text { text: val; style: body; maxLines: 1 }
+      }
+    }
+  }
+
+  // =========================================================================
+  // TILE AHUMADO TRANSLÚCIDO SOBRE EL FONDO ANIMADO (SIN DESENFOQUE)
+  // =========================================================================
+  Column {
+    fill: true
+    padding: [14, 8]
+    gap: tallTile ? 6 : 2
+    background: linear(0, 0, 0, 1, [alpha(black, 0.30), alpha(black, 0.20), alpha(black, 0.32)])
+
+    // 1) Fila superior: ubicación, condición, aviso SMN activo y chip compacto de fondo.
+    Row {
+      fill: width
+      align: center
+      gap: 5
+
+      Text { text: "●"; fontSize: tallTile ? 9 : 7; color: hasAlert ? orange : (hasStation ? green : cyan) }
+      Text { text: placeLabel; fontSize: headFs; bold: true; color: foreground; maxLines: 1 }
+      if ready && !narrowTile {
+        Text { text: "· ${condText}"; fontSize: headFs; color: alpha(foreground, 0.86); weight: 1; maxLines: 1 }
+      } else {
+        Spacer { weight: 1 }
+      }
+
+      if hasStation && wideTile {
+        Text {
+          text: stationTag
+          fontSize: chipFs
+          bold: true
+          color: green
+          padding: [5, 1]
+          radius: 7 * corners
+          background: alpha(green, 0.18)
+          border: 1
+          borderColor: alpha(green, 0.5)
+        }
+      }
+
+      if hasAlert {
+        Text {
+          text: "⚠ SMN"
+          fontSize: chipFs
+          bold: true
+          color: orange
+          padding: [5, 1]
+          radius: 7 * corners
+          background: alpha(orange, 0.22)
+          border: 1
+          borderColor: alpha(orange, 0.7)
+        }
+      }
+
+    }
+
+    // 2) Fila central: temperatura actual + separador + próximas 12h sin recorte.
+    if ready {
+      Row {
+        fill: width
+        weight: 1
+        align: center
+        gap: 8
+
+        Row {
+          align: center
+          gap: 6
+          Text {
+            text: weatherIcon(iconCode, isNight)
+            font: icon
+            fontSize: bigIconFs
+            color: curIconTint
+          }
+          Column {
+            gap: 0
+            Text { text: "${tempDisp}°"; fontSize: bigTempFs; fontWeight: 300; color: foreground; maxLines: 1 }
+            Text {
+              spans: [
+                {text: "↑${todayHi}° ", color: orange},
+                {text: "↓${todayLo}°", color: cyan},
+                {text: " · ST ${feelsDisp}°", color: alpha(foreground, 0.82)}
+              ]
+              fontSize: subFs
+              maxLines: 1
+            }
+            if hasStation && tallTile && !narrowTile {
+              Text { text: "Obs ${effHourStr}${stationAgo != "" ? " · " + stationAgo : ""}"; fontSize: 9; color: alpha(muted, 0.9); maxLines: 1 }
+            }
+          }
+        }
+
+        if !narrowTile {
+          Box {
+            width: 1
+            height: sepH
+            background: alpha(foreground, 0.16)
+          }
+
+          Column {
+            weight: 1
+            gap: tallTile ? 4 : 0
+            justify: center
+            Row {
+              fill: width
+              gap: 4
+              align: center
+              justify: spaceEvenly
+              for f in tileForecast key f.off {
+                Column {
+                  weight: 1
+                  gap: 0
+                  align: center
+                  Text { text: "${pad(f.hr, 2, "0")}h"; fontSize: fcHourFs; color: alpha(foreground, 0.78); align: center; maxLines: 1 }
+                  Text { text: weatherIcon(f.code, f.night); font: icon; fontSize: fcIconFs; color: f.tint; align: center; maxLines: 1 }
+                  Text { text: "${f.temp}°"; fontSize: fcTempFs; bold: true; color: foreground; align: center; maxLines: 1 }
+                  Text { text: "${f.rain}%"; fontSize: fcRainFs; color: f.rain >= 30 ? cyan : alpha(foreground, 0.7); align: center; maxLines: 1 }
+                }
+              }
+            }
+            // Curva de las próximas 12h bajo las columnas (solo cuando el tile es alto):
+            // usa el espacio que antes quedaba vacío entre el centro y las franjas de abajo.
+            if tallTile {
+              Canvas {
+                fill: width
+                height: curveH
+                let nF = len(tileForecast)
+                if nF >= 2 {
+                  let tLoF = min(tileForecast.map(f => f.temp))
+                  let tHiF = max(max(tileForecast.map(f => f.temp)), tLoF + 2)
+                  let spanF = max(tHiF - tLoF, 1)
+                  let stepF = width / nF
+                  let topF = 4
+                  let botF = height - 3
+                  let plotHF = max(botF - topF, 1)
+                  let ptsF = range(nF).map(i => [
+                    stepF * i + stepF / 2,
+                    botF - ((tileForecast[i].temp - tLoF) / spanF) * plotHF
+                  ])
+                  path(ptsF, stroke: accent, width: 2, cap: round)
+                  for f, i in tileForecast {
+                    let cxP = stepF * i + stepF / 2
+                    let cyP = botF - ((f.temp - tLoF) / spanF) * plotHF
+                    circle(cxP, cyP, 2.6, fill: accent)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 3) Franja inferior: en ancho, cada dato en una celda con peso proporcional a su
+      // texto y entre todos reparten todo el ancho; en angosto, agrupados a la izquierda.
+      if wideTile {
+        Row {
+          fill: width
+          gap: 6
+          align: center
+
+          Row {
+            weight: 1
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: blue }
+            Text { text: "${round(rawHumidity)}%"; fontSize: statFs; color: foreground; maxLines: 1 }
+          }
+          Row {
+            weight: 3
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: hasGust ? orange : cyan }
+            Text { text: windDisp; fontSize: statFs; color: hasGust ? orange : foreground; maxLines: 1 }
+          }
+          Row {
+            weight: 2
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: uvTint }
+            Text { text: "UV ${uvDisp}"; fontSize: statFs; color: rawUv >= 6 ? uvTint : foreground; maxLines: 1 }
+          }
+          if !narrowTile {
+            Text {
+              weight: 4
+              align: end
+              spans: [
+                {text: " ", color: yellow, font: "icon", fontSize: statIconFs},
+                {text: sunriseStr, color: yellow},
+                {text: "–", color: muted},
+                {text: sunsetStr, color: orange},
+                {text: " ", color: orange, font: "icon", fontSize: statIconFs}
+              ]
+              fontSize: sunFs
+              maxLines: 1
+            }
+          }
+        }
+      } else {
+        Row {
+          fill: width
+          gap: 6
+          align: center
+
+          Row {
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: blue }
+            Text { text: "${round(rawHumidity)}%"; fontSize: statFs; color: foreground; maxLines: 1 }
+          }
+          Row {
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: hasGust ? orange : cyan }
+            Text { text: narrowTile ? (hasGust ? "${round(rawWind)}–${round(rawGust)}" : "${round(rawWind)} km/h") : tileWindDisp; fontSize: statFs; color: hasGust ? orange : foreground; maxLines: 1 }
+          }
+          if !narrowTile {
+            Row {
+              gap: 3
+              align: center
+              Text { text: ""; font: icon; fontSize: statIconFs; color: uvTint }
+              Text { text: "UV ${uvDisp}"; fontSize: statFs; color: rawUv >= 6 ? uvTint : foreground; maxLines: 1 }
+            }
+          }
+          Spacer { weight: 1 }
+          if !narrowTile {
+            Text {
+              spans: [
+                {text: " ", color: yellow, font: "icon", fontSize: statIconFs},
+                {text: sunriseStr, color: yellow},
+                {text: "–", color: muted},
+                {text: sunsetStr, color: orange},
+                {text: " ", color: orange, font: "icon", fontSize: statIconFs}
+              ]
+              fontSize: sunFs
+              maxLines: 1
+            }
+          }
+        }
+      }
+
+      // Segunda franja (solo en ancho): presión, visibilidad, nubosidad y lluvia, en cuartos del ancho.
+      if wideTile {
+        Row {
+          fill: width
+          gap: 6
+          align: center
+
+          Row {
+            weight: 2
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: muted }
+            Text { text: pressureDisp; fontSize: statFs; color: foreground; maxLines: 1 }
+          }
+          Row {
+            weight: 2
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: muted }
+            Text { text: visDisp; fontSize: statFs; color: foreground; maxLines: 1 }
+          }
+          Row {
+            weight: 2
+            gap: 3
+            align: center
+            Text { text: "●"; fontSize: statIconFs; color: muted }
+            Text { text: "Nubes ${round(rawCloud)}%"; fontSize: statFs; color: foreground; maxLines: 1 }
+          }
+          Row {
+            weight: 3
+            gap: 3
+            align: center
+            Text { text: ""; font: icon; fontSize: statIconFs; color: cyan }
+            Text { text: "${rawPrecipProb}% · ${fixed(num(oc.precipitation, 0), 1)} mm"; fontSize: statFs; color: foreground; maxLines: 1 }
+          }
+        }
+      }
+    } else {
+      Spacer { weight: 1 }
+      Text { text: "Cargando clima…"; style: small; color: foreground }
+      Spacer { weight: 1 }
+    }
+  }
+
+  // =========================================================================
+  // PANTALLA COMPLETA DE PRONÓSTICO, GRÁFICO 24H, RECORRIDO SOLAR Y 5 DÍAS
+  // =========================================================================
+  screen {
+    title: "Clima · ${placeLabel}"
+
+    Column {
+      scroll: true
+      onPull: refresh()
+      gap: 14
+
+      // Si Clima Vivo todavía NO está instalado, mostrar instrucción arriba.
+      if !hasLiveApp {
+        Column {
+          gap: 8
+          padding: [12, 10]
+          radius: 12 * corners
+          background: alpha(surface, 0.55)
+          border: 1
+          borderColor: alpha(accent, 0.35)
+
+          Text { text: "FONDO ANIMADO EN TODAS LAS PANTALLAS"; style: label; color: accent }
+          Text {
+            text: "Instalá Descargas/ClimaVivo-5.10.2.apk para activar el fondo animado real en todas las pantallas."
+            style: small
+            color: muted
+          }
+          Row {
+            fill: width
+            gap: 8
+            Button { text: "Estilo"; color: muted; onTap: launcher("style") }
+          }
+        }
+      }
+
+      if ready {
+        if hasAlert {
+          Column {
+            gap: 6
+            padding: [12, 10]
+            radius: 12 * corners
+            background: alpha(orange, 0.16)
+            border: 1
+            borderColor: alpha(orange, 0.65)
+            Text { text: "⚠ AVISO SMN A CORTO PLAZO"; style: label; color: orange }
+            Text { text: activeAlert.desc; style: small; color: foreground }
+            Button { text: "Ver alertas del SMN"; color: orange; onTap: url("https://www.smn.gob.ar/alertas") }
+          }
+        }
+
+        // Resumen actual + barra de recorrido solar.
+        Column {
+          gap: 10
+          padding: [14, 12]
+          radius: 12 * corners
+          background: alpha(surface, 0.55)
+          border: 1
+          borderColor: alpha(muted, 0.25)
+
+          Row {
+            fill: width
+            align: center
+            gap: 14
+
+            Text { text: weatherIcon(iconCode, isNight); font: icon; fontSize: 62; color: curIconTint; width: 74; align: center }
+            Column {
+              gap: 2
+              weight: 1
+              Text { text: "${tempDisp}°${unit}"; fontSize: 48; fontWeight: 300; color: foreground; onTap: unit = unit == "C" ? "F" : "C" }
+              Text { text: condText; style: body; maxLines: 1 }
+              Text {
+                spans: [
+                  {text: "↑${todayHi}° ", color: orange},
+                  {text: "↓${todayLo}°", color: cyan},
+                  {text: " · ST ${feelsDisp}° · ${effHourStr}", color: muted}
+                ]
+                style: small
+                maxLines: 1
+              }
+            }
+          }
+
+          Row {
+            fill: width
+            align: center
+            gap: 6
+            Text { text: "●"; fontSize: 7; color: hasStation ? green : cyan }
+            Text { text: sourceSummary; style: label; color: muted; weight: 1; maxLines: 1 }
+            if inArgentina {
+              Text {
+                text: "SMN"
+                style: label
+                color: accent
+                onTap: url("https://www.smn.gob.ar/alertas")
+              }
+            }
+          }
+
+          // Recorrido solar (amanecer -> atardecer).
+          Column {
+            gap: 4
+            padding: [0, 4, 0, 0]
+            Row {
+              fill: width
+              align: center
+              gap: 4
+              Text { text: ""; font: icon; fontSize: 12; color: yellow }
+              Text { text: sunriseStr; style: label; color: yellow }
+              Text { text: sunStatus; style: label; color: muted; weight: 1; align: center; maxLines: 1 }
+              Text { text: sunsetStr; style: label; color: orange }
+              Text { text: ""; font: icon; fontSize: 12; color: orange }
+            }
+            Canvas {
+              fill: width
+              height: 20
+              let padX = 7
+              let barW = max(width - padX * 2, 1)
+              let cy = height / 2
+              let sunX = padX + barW * sunPct
+              rect(padX, cy - 3, barW, 6, radius: 3, fill: alpha(muted, 0.25))
+              if sunPct > 0 {
+                rect(padX, cy - 3, max(barW * sunPct, 6), 6, radius: 3, fill: linear(padX, 0, padX + barW, 0, [yellow, orange]))
+              }
+              if isDaylightNow {
+                circle(sunX, cy, 8, fill: alpha(yellow, 0.28))
+                circle(sunX, cy, 5, fill: yellow)
+              } else {
+                circle(sunX, cy, 5, fill: blue)
+              }
+            }
+            Text { text: "Día ${dayLenStr}"; style: label; color: muted; align: center }
+          }
+        }
+
+        // Próximas 24 horas: gráfico de curva térmica + barras de lluvia + tarjetas desplazables.
+        Column {
+          gap: 8
+
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Text { text: "PRÓXIMAS 24 HORAS"; style: label; color: accent; weight: 1 }
+            Row {
+              gap: 8
+              align: center
+              Text {
+                spans: [{text: "● ", color: accent}, {text: "Temp", color: muted}]
+                fontSize: 10
+              }
+              Text {
+                spans: [{text: "▮ ", color: cyan}, {text: "Lluvia %", color: muted}]
+                fontSize: 10
+              }
+            }
+          }
+
+          // Gráfico combinado en Canvas.
+          Box {
+            fill: width
+            padding: [10, 8]
+            radius: 12 * corners
+            background: alpha(surface, 0.55)
+            border: 1
+            borderColor: alpha(muted, 0.25)
+
+            Canvas {
+              fill: width
+              height: 132
+              let n = len(nextHours)
+              if n >= 2 {
+                let leftM = 34
+                let rightM = 16
+                let topM = 14
+                let botM = 20
+                let plotW = max(width - leftM - rightM, 1)
+                let plotH = max(height - topM - botM, 1)
+                let tLo = chartMinT
+                let tHi = max(chartMaxT, chartMinT + 2)
+                let tSpan = max(tHi - tLo, 1)
+                let stepX = plotW / (n - 1)
+                let baseY = topM + plotH
+
+                // Guías horizontales y etiquetas de temperatura.
+                line(leftM, topM, leftM + plotW, topM, stroke: alpha(muted, 0.18), width: 1)
+                line(leftM, topM + plotH / 2, leftM + plotW, topM + plotH / 2, stroke: alpha(muted, 0.14), width: 1)
+                line(leftM, baseY, leftM + plotW, baseY, stroke: alpha(muted, 0.22), width: 1)
+
+                text("${tHi}°", leftM - 6, topM, size: 9, color: orange, align: end)
+                text("${round((tHi + tLo) / 2)}°", leftM - 6, topM + plotH / 2, size: 9, color: muted, align: end)
+                text("${tLo}°", leftM - 6, baseY, size: 9, color: cyan, align: end)
+
+                // Barras de probabilidad de lluvia.
+                for h, i in nextHours {
+                  let cx = leftM + i * stepX
+                  let bh = (h.rain / 100) * (plotH * 0.72)
+                  if bh > 1 {
+                    let bw = max(min(stepX * 0.42, 10), 4)
+                    rect(cx - bw / 2, baseY - bh, bw, bh, radius: 2, fill: alpha(cyan, h.rain >= 50 ? 0.38 : 0.22))
+                  }
+                }
+
+                // Área suave y curva de temperatura.
+                let tempPts = range(n).map(i => [
+                  leftM + i * stepX,
+                  baseY - ((nextHours[i].temp - tLo) / tSpan) * plotH
+                ])
+                let areaPts = range(n + 2).map(i =>
+                  i < n ? [leftM + i * stepX, baseY - ((nextHours[i].temp - tLo) / tSpan) * plotH]
+                  : i == n ? [leftM + (n - 1) * stepX, baseY]
+                  : [leftM, baseY]
+                )
+                path(areaPts, closed: true, fill: linear(0, topM, 0, baseY, [alpha(accent, 0.24), alpha(accent, 0.0)]))
+                path(tempPts, stroke: accent, width: 2.2, cap: round)
+
+                // Puntos y etiquetas horarias cada 6h.
+                for h, i in nextHours {
+                  let cx = leftM + i * stepX
+                  let cy = baseY - ((h.temp - tLo) / tSpan) * plotH
+                  if i == 0 || i % 3 == 0 {
+                    circle(cx, cy, i == 0 ? 3.5 : 2.6, fill: i == 0 ? foreground : accent)
+                    text(i == 0 ? "Ahora" : "${pad(h.hr, 2, "0")}h", cx, baseY + 11, size: 9, color: i == 0 ? accent : muted, align: center)
+                  }
+                }
+              }
+            }
+          }
+
+          // Tarjetas desplazables por hora (con mm de precipitación si aplica).
+          Row {
+            fill: width
+            scroll: true
+            gap: 8
+            for h in nextHours key h.off {
+              Column {
+                gap: 2
+                align: center
+                padding: [9, 7]
+                radius: 10 * corners
+                background: h.off == 0 ? alpha(accent, 0.20) : alpha(surface, 0.55)
+                border: 1
+                borderColor: h.off == 0 ? accent : alpha(muted, 0.25)
+                Text { text: h.off == 0 ? "Ahora" : "${pad(h.hr, 2, "0")}h"; style: label; color: h.off == 0 ? accent : muted }
+                Text { text: weatherIcon(h.code, h.night); font: icon; fontSize: 18; color: h.tint }
+                Text { text: "${h.temp}°"; style: small; bold: h.off == 0 }
+                Text { text: "${h.rain}%"; style: label; color: h.rain >= 30 ? cyan : muted }
+                Text { text: h.mm >= 0.1 ? "${fixed(h.mm, 1)} mm" : "0 mm"; fontSize: 9; color: h.mm >= 0.1 ? blue : muted }
+              }
+            }
+          }
+        }
+
+        // Métricas detalladas.
+        Grid {
+          columns: 2
+          gap: 8
+          StatCard { glyph: ""; title: windTitle; val: windDisp; tint: hasGust ? orange : cyan }
+          StatCard { glyph: ""; title: "Humedad"; val: "${round(rawHumidity)}%"; tint: blue }
+          StatCard { glyph: ""; title: "Lluvia"; val: "${rawPrecipProb}% · ${fixed(num(oc.precipitation, 0), 1)} mm"; tint: cyan }
+          StatCard { glyph: ""; title: "UV · ${uvCat}"; val: uvDisp; tint: uvTint }
+          StatCard { glyph: ""; title: "Presión"; val: pressureDisp }
+          StatCard { glyph: ""; title: "Visibilidad"; val: visDisp }
+        }
+
+        // Pronóstico de 5 días (tocar un día despliega el detalle completo).
+        Column {
+          gap: 6
+          Row {
+            fill: width
+            align: center
+            Text { text: "PRÓXIMOS 5 DÍAS"; style: label; color: accent; weight: 1 }
+            Text { text: "${weekMin}°–${weekMax}° · Tocá un día"; fontSize: 10; color: muted }
+          }
+          for d, idx in dailyList key d.date {
+            Column {
+              gap: 6
+              padding: [10, 8]
+              radius: 10 * corners
+              background: selDay == idx ? alpha(surface, 0.78) : alpha(surface, 0.42)
+              border: 1
+              borderColor: selDay == idx ? alpha(accent, 0.55) : alpha(muted, 0.18)
+              onTap: selDay = selDay == idx ? -1 : idx
+
+              Row {
+                fill: width
+                gap: 8
+                align: center
+                Text { text: idx == 0 ? "Hoy" : capitalize(fmtTime(parseTime(d.date), "EEE")); style: body; bold: selDay == idx; width: 52; maxLines: 1 }
+                Text { text: weatherIcon(d.code, false); font: icon; fontSize: 18; color: d.tint; width: 24; align: center }
+                Text { text: "${d.rain}%"; style: small; color: d.rain >= 30 ? cyan : muted; width: 34; align: end; maxLines: 1 }
+                Text { text: "${d.lo}°"; style: small; color: muted; width: 30; align: end; maxLines: 1 }
+                Canvas {
+                  height: 10
+                  weight: 1
+                  let span = max(weekMax - weekMin, 1)
+                  let x0 = (d.lo - weekMin) / span * width
+                  let x1 = (d.hi - weekMin) / span * width
+                  rect(0, 0, width, height, radius: 5, fill: alpha(muted, 0.2))
+                  rect(x0, 0, max(x1 - x0, 10), height, radius: 5, fill: linear(0, 0, width, 0, [cyan, orange]))
+                }
+                Text { text: "${d.hi}°"; style: small; width: 30; maxLines: 1 }
+              }
+
+              if selDay == idx {
+                Column {
+                  gap: 6
+                  padding: [0, 4, 0, 0]
+                  Text { text: d.cond; style: small; color: foreground }
+                  Row {
+                    fill: width
+                    gap: 10
+                    wrap: true
+                    Row {
+                      gap: 4
+                      align: center
+                      Text { text: ""; font: icon; fontSize: 12; color: cyan }
+                      Text { text: "${d.rain}% · ${fixed(d.rainMm, 1)} mm"; style: label; color: muted }
+                    }
+                    Row {
+                      gap: 4
+                      align: center
+                      Text { text: ""; font: icon; fontSize: 12; color: cyan }
+                      Text { text: "Máx ${round(d.windMax)} km/h"; style: label; color: muted }
+                    }
+                    Row {
+                      gap: 4
+                      align: center
+                      Text { text: ""; font: icon; fontSize: 12; color: d.uvMax >= 8 ? red : d.uvMax >= 6 ? orange : yellow }
+                      Text { text: "UV ${fixed(d.uvMax, 1)}"; style: label; color: muted }
+                    }
+                    Row {
+                      gap: 4
+                      align: center
+                      Text { text: ""; font: icon; fontSize: 12; color: yellow }
+                      Text { text: "${d.sunrise} – ${d.sunset}"; style: label; color: muted }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Acceso compacto al Live Wallpaper Clima Vivo cuando ya está instalado.
+      if hasLiveApp {
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          padding: [12, 10]
+          radius: 12 * corners
+          background: alpha(surface, 0.5)
+          border: 1
+          borderColor: alpha(accent, 0.3)
+
+          Column {
+            gap: 2
+            weight: 1
+            Text { text: "FONDO ANIMADO · CLIMA VIVO"; style: label; color: accent }
+            Text {
+              text: syncAck == null
+                ? "Sincronizando con el fondo…"
+                : syncAck.ok
+                  ? "Sincronizado ${fmtAgo(syncAck.out.at / 1000, now)} · ${fixed(syncAck.out.temp, 0)}°"
+                  : syncAck.code == -1
+                    ? "Sin respuesta: activá Clima Vivo como fondo"
+                    : "Error ${syncAck.code} · tocá para reintentar"
+              fontSize: 11
+              color: syncAck != null && !syncAck.ok ? orange : muted
+              onTap: { if syncBody != null { syncAck = post("http://127.0.0.1:8765/weather", syncBody) } }
+            }
+          }
+          Button { text: "Abrir"; color: accent; onTap: androidApp("com.omalauncher.climavivo") }
+          Button { text: "Estilo"; color: muted; onTap: launcher("style") }
+        }
+      }
+
+      // Ubicación y unidades.
+      Column {
+        gap: 8
+        padding: [12, 10]
+        radius: 12 * corners
+        background: alpha(surface, 0.5)
+        border: 1
+        borderColor: alpha(muted, 0.25)
+
+        Text { text: "UBICACIÓN Y UNIDADES"; style: label; color: accent }
+        Input {
+          text: city
+          placeholder: "Ciudad (vacío = automática)"
+          onSubmit: { city = trim(value); refresh() }
+        }
+        Row {
+          fill: width
+          gap: 8
+          align: center
+          if here != null && !here.granted {
+            Button { text: "Usar mi GPS"; color: accent; onTap: location("request") }
+          }
+          Button {
+            text: unit == "C" ? "Unidad: °C" : "Unidad: °F"
+            color: muted
+            onTap: unit = unit == "C" ? "F" : "C"
+          }
+        }
+      }
+    }
+  }
+}
