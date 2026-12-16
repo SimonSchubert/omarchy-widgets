@@ -14,7 +14,7 @@ All your apps on one home page, in 8-bit dress.
 
 ## What it sends where
 
-- **Temperature:** Yandex Weather (its public page) or Open-Meteo. With location allowed, coordinates rounded to about 1 km go to the one you picked; without it, Yandex places you by IP. If Yandex can't be read, Open-Meteo answers.
+- **Temperature:** Open-Meteo gets the coordinates, rounded to about 1 km, of where the phone is (once location is allowed) or of the city you searched for. With neither, there's no temperature.
 - **City search** goes to OpenStreetMap Nominatim, when you press Enter.
 - **The name of where you are**, shown in settings, comes from Nominatim too, and only while settings are open.
 
