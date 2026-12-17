@@ -1,7 +1,7 @@
 widget "auto theme switcher" {
   meta {
     description: "Switches the Omarchy theme at local sunrise and sunset, computed offline"
-    version: "1.4.1"
+    version: "1.4.2"
     license: "MIT"
     category: "system"
     owl: 18
@@ -115,7 +115,9 @@ tmp="$engine.new"
 cat > "$tmp" <<'END_SUN_THEME'
 #!/usr/bin/env python3
 # Sunrise/sunset theme switching for Omalauncher.
-# NOAA solar position locally; edits only the theme key in style.toml. Stdlib only.
+# NOAA solar position locally. Edits the theme key in style.toml. On a theme change,
+# clears background the way the launcher's theme picker does, so a background chosen
+# in theme settings does not stay behind and get reported as missing. Stdlib only.
 # This file must not contain triple-quoted strings: it is embedded in an OWL raw cmd.
 
 from __future__ import annotations
@@ -410,6 +412,168 @@ def write_applied(token: str) -> None:
         pass
 
 
+# Launcher Style.withTheme clears background when the theme changes, and resets a lock
+# image to the word "background". Image names the theme does not have are reported in
+# style/errors.txt: background: "…" isn't one of <theme>'s backgrounds.
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+NUMBERED_BACKGROUND = re.compile(r"^[0-9]+-")
+SECTION_LINE = re.compile(r"^\s*\[")
+ROOT_KEY_LINE = re.compile(
+    r"^(?P<indent>\s*)(?P<key>background|lock-wallpaper)(?P<eq>\s*=\s*)"
+    r"(?:(?P<q>[\"'])(?P<quoted>.*?)(?P=q)|(?P<bare>[^\s#]+))"
+    r"(?P<suffix>\s*(?:#.*)?)?$"
+)
+
+
+def _root_key(text: str, key: str) -> str | None:
+    for line in text.splitlines():
+        if SECTION_LINE.match(line):
+            break
+        match = ROOT_KEY_LINE.match(line)
+        if match and match.group("key") == key:
+            if match.group("quoted") is not None:
+                return match.group("quoted")
+            return match.group("bare")
+    return None
+
+
+def _remove_root_key(text: str, key: str) -> tuple[str, bool]:
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    changed = False
+    in_section = False
+    for line in lines:
+        raw = line[:-1] if line.endswith("\n") else line
+        if SECTION_LINE.match(raw):
+            in_section = True
+        match = None if in_section else ROOT_KEY_LINE.match(raw)
+        if match and match.group("key") == key:
+            changed = True
+            continue
+        out.append(line)
+    return "".join(out), changed
+
+
+def _set_root_key(text: str, key: str, value: str) -> tuple[str, bool]:
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    changed = False
+    found = False
+    in_section = False
+    for line in lines:
+        raw = line[:-1] if line.endswith("\n") else line
+        ended = line.endswith("\n")
+        if SECTION_LINE.match(raw):
+            in_section = True
+        match = None if in_section else ROOT_KEY_LINE.match(raw)
+        if match and match.group("key") == key and not found:
+            found = True
+            current = match.group("quoted")
+            if current is None:
+                current = match.group("bare")
+            quote = match.group("q") or '"'
+            suffix = match.group("suffix") or ""
+            if current == value and match.group("q"):
+                out.append(line)
+            else:
+                new_raw = (
+                    f"{match.group('indent')}{key}{match.group('eq')}"
+                    f"{quote}{value}{quote}{suffix}"
+                )
+                out.append(new_raw + ("\n" if ended else ""))
+                changed = True
+        else:
+            out.append(line)
+    if not found:
+        if out and not out[-1].endswith("\n"):
+            out[-1] = out[-1] + "\n"
+        insert_at = len(out)
+        for i, line in enumerate(out):
+            raw = line[:-1] if line.endswith("\n") else line
+            if SECTION_LINE.match(raw):
+                insert_at = i
+                break
+        out.insert(insert_at, f'{key} = "{value}"\n')
+        changed = True
+    return "".join(out), changed
+
+
+def background_names(theme: str) -> list[str]:
+    safe = sanitize_theme(theme)
+    if safe is None:
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    folders = [Path.home() / ".config" / "omarchy" / "backgrounds" / safe]
+    folders.extend(root / safe / "backgrounds" for root in THEME_DIRS)
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        try:
+            children = list(folder.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_file() or child.is_symlink():
+                continue
+            if child.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            if child.name not in seen:
+                seen.add(child.name)
+                names.append(child.name)
+    return names
+
+
+def background_known(name: str, names: list[str]) -> bool:
+    # Same rule as OmarchyTheme.backgroundNamed, including a renumbered file.
+    if name in names:
+        return True
+    rest = NUMBERED_BACKGROUND.sub("", name, count=1)
+    if rest == name:
+        return False
+    matches = [
+        item for item in names if NUMBERED_BACKGROUND.sub("", item, count=1) == rest
+    ]
+    return len(matches) == 1
+
+
+def align_wallpapers(text: str, theme: str, switched: bool) -> tuple[str, bool]:
+    # switched is true when the theme name is changing: background is cleared even
+    # if the new theme has a file of the same name, matching Style.withTheme.
+    names = background_names(theme)
+    changed = False
+    background = _root_key(text, "background")
+    if background is not None and (switched or not background_known(background, names)):
+        text, did = _remove_root_key(text, "background")
+        changed = changed or did
+    lock = _root_key(text, "lock-wallpaper")
+    if (
+        lock is not None
+        and lock != "background"
+        and not lock.endswith(".owl")
+        and (switched or not background_known(lock, names))
+    ):
+        text, did = _set_root_key(text, "lock-wallpaper", "background")
+        changed = changed or did
+    return text, changed
+
+
+def write_wallpaper_fix(
+    style_path: Path, style_text: str | None, theme: str | None
+) -> tuple[bool, str | None]:
+    safe = sanitize_theme(theme or "")
+    if style_text is None or safe is None:
+        return False, None
+    new_text, changed = align_wallpapers(style_text, safe, switched=False)
+    if not changed:
+        return False, None
+    try:
+        atomic_write(style_path, new_text)
+    except OSError as exc:
+        return False, f"cannot write style.toml: {exc}"
+    return True, None
+
+
 def theme_exists(name: str) -> bool:
     safe = sanitize_theme(name)
     if safe is None:
@@ -472,6 +636,17 @@ class Status:
             "themes": self.themes,
             "upcoming": self.upcoming,
         }
+
+
+def _note_wallpaper_fix(
+    status: Status, style_path: Path, style_text: str | None, theme: str | None
+) -> None:
+    changed, err = write_wallpaper_fix(style_path, style_text, theme)
+    if err:
+        status.ok = False
+        status.error = err
+    elif changed:
+        status.changed = True
 
 
 def _fmt_hm(moment: datetime | None) -> str | None:
@@ -643,11 +818,14 @@ def compute_status(
         return status
     if override_until and int(now.timestamp()) < int(override_until):
         status.skipped = "override"
+        # The theme stays, but a background from another theme still errors.
+        _note_wallpaper_fix(status, style_path, style_text, current)
         return status
     # An empty last_boundary forces the theme; otherwise each boundary applies once, so a
     # theme picked by hand stays until the next one.
     if last_boundary and token in (last_boundary, read_applied()):
         status.skipped = "same-boundary"
+        _note_wallpaper_fix(status, style_path, style_text, current)
         return status
     if desired is None:
         status.ok = False
@@ -663,6 +841,12 @@ def compute_status(
     assert style_text is not None
     try:
         new_text, changed = set_theme_text(style_text, desired)
+        new_text, bg_changed = align_wallpapers(
+            new_text,
+            desired,
+            switched=(current != desired),
+        )
+        changed = changed or bg_changed
     except ValueError as exc:
         status.ok = False
         status.error = str(exc)
@@ -748,6 +932,12 @@ def main(argv: list[str] | None = None) -> int:
         assert text is not None
         try:
             new_text, changed = set_theme_text(text, safe)
+            new_text, bg_changed = align_wallpapers(
+                new_text,
+                safe,
+                switched=(read_theme(text) != safe),
+            )
+            changed = changed or bg_changed
         except ValueError as exc:
             print(json.dumps({"ok": False, "error": str(exc)}))
             return 1
