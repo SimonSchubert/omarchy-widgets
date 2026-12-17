@@ -1,0 +1,444 @@
+// The link and the QR code of an OWL file: pick one and get them, the whole file travelling
+// inside the link.
+//
+// The list of files, and the way each one is read, come from leprosmoar/owl-manager, a widget of
+// this store (widgets/leprosmoar/owl-manager on GitHub): thanks to its author. Beyond that, the
+// link here and the QR code are new.
+app "owl share" {
+  meta {
+    owl: 24
+    description: "Pick a file and get its link or its QR code: the whole OWL file travels inside, and the other phone opens it in the launcher"
+    version: "1.0.1"
+    license: "MIT"
+    category: "system"
+  }
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <rect x="40" y="40" width="64" height="64" rx="14" fill="none" stroke="#7AA2F7" stroke-width="12"/>
+    <rect x="152" y="40" width="64" height="64" rx="14" fill="none" stroke="#7AA2F7" stroke-width="12"/>
+    <rect x="40" y="152" width="64" height="64" rx="14" fill="none" stroke="#7AA2F7" stroke-width="12"/>
+    <rect x="62" y="62" width="20" height="20" rx="4" fill="#7AA2F7"/>
+    <rect x="174" y="62" width="20" height="20" rx="4" fill="#7AA2F7"/>
+    <rect x="62" y="174" width="20" height="20" rx="4" fill="#7AA2F7"/>
+    <rect x="152" y="152" width="26" height="26" rx="6" fill="#BB9AF7"/>
+    <rect x="190" y="190" width="26" height="26" rx="6" fill="#BB9AF7"/>
+    <rect x="152" y="190" width="26" height="26" rx="6" fill="#BB9AF7"/>
+    <rect x="190" y="152" width="26" height="26" rx="6" fill="#BB9AF7"/>
+  </svg>"""
+
+  requires { pacman: ["python", "qrencode"] }
+
+  strings {
+    en {
+      title: "owl share"
+      search: "search: name or file…"
+      scanning: "reading the files…"
+      nothing: "no file by that name"
+      showAll: "show them all"
+      hint: "a tap: its link and QR code"
+      preparing: "making the link…"
+      failed: e => "couldn't make it: ${e}"
+      qrLabel: n => "QR code of the link to ${n}"
+      qrHint: "point another phone's camera at it"
+      qrFailed: e => "no QR code: ${e}"
+      tooBig: n => "too big for one QR code: ${n} characters, the limit is 2953"
+      linkHint: "copy the link and send it in a messenger: it opens in the launcher there"
+      copyLink: "copy the link"
+      shareQr: "share the QR code"
+      sizeKb: n => "${n} KB"
+      sizeB: n => "${n} B"
+      linkChars: n => " → ${n} characters of link"
+      noFile: "the file is gone"
+      noQr: "qrencode isn't installed"
+    }
+    ru {
+      title: "owl share"
+      search: "поиск: имя или файл…"
+      scanning: "читаю файлы…"
+      nothing: "файла с таким именем нет"
+      showAll: "показать все"
+      hint: "нажатие — ссылка и QR-код"
+      preparing: "готовлю ссылку…"
+      failed: e => "не получилось: ${e}"
+      qrLabel: n => "QR-код ссылки на ${n}"
+      qrHint: "наведи камеру другого телефона"
+      qrFailed: e => "QR не получился: ${e}"
+      tooBig: n => "в QR не влезает: ${n} симв., предел 2953"
+      linkHint: "скопируй ссылку и отправь её в мессенджере: у него она откроется в лончере"
+      copyLink: "копировать ссылку"
+      shareQr: "поделиться QR"
+      sizeKb: n => "${n} КБ"
+      sizeB: n => "${n} Б"
+      linkChars: n => " → ${n} симв. ссылки"
+      noFile: "файла нет"
+      noQr: "qrencode не установлен"
+    }
+  }
+
+  // The files on this phone, read as leprosmoar/owl-manager reads them: the launcher's folder,
+  // and the ones it turned off.
+  source items = cmd("""python3 - <<'PY'
+import os, re, glob, json
+
+base = os.path.expanduser("~/.config/omalauncher/widgets")
+decl_re = re.compile(r'^\s*(widget|app|face|panel|keybar|strip)\s+"([^"]+)"')
+skip = {"owl share"}
+
+items = []
+seen = set()
+
+for folder in (base, os.path.join(base, ".removed")):
+    if not os.path.isdir(folder):
+        continue
+    for path in sorted(glob.glob(os.path.join(folder, "*.owl"))):
+        fn = os.path.basename(path)
+        if fn.startswith(".") or fn in seen:
+            continue
+        seen.add(fn)
+        kind, name = "widget", fn[:-4]
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                head = f.read(8192)
+            for line in head.splitlines():
+                s = line.strip()
+                if not s or s.startswith("//"):
+                    continue
+                m = decl_re.match(s)
+                if m:
+                    kind, name = m.group(1), m.group(2)
+                    break
+        except Exception:
+            pass
+        if kind == "app" and name.strip().lower() in skip:
+            continue
+        items.append({"file": fn, "name": name, "kind": kind,
+                      "alias": fn + " " + kind})
+
+items.sort(key=lambda x: x["name"].lower())
+print(json.dumps(items, ensure_ascii=False))
+PY""") every 5m json
+
+  state q = ""
+  state picked = ""
+  state shareSeq = 0
+
+  // A heredoc can't take values, so the script sits here in one piece and the command gets it
+  // through sh(): the file name goes in as an argument, the sequence number makes it run again.
+  let shareCode = """
+import sys, os, json, zlib, base64, hashlib, subprocess, struct
+
+MAX = 2953  # what one QR code holds: version 40, level L, byte mode
+
+name = sys.argv[1] if len(sys.argv) > 1 else ""
+base = os.path.expanduser("~/.config/omalauncher/widgets")
+res = {"of": name, "ok": False, "err": "", "name": "", "raw": 0, "packed": 0,
+       "size": 0, "qr": "", "fit": False, "link": ""}
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(26)
+    return struct.unpack(">II", head[16:24])
+
+
+def qr_png(link, png):
+    tmp = png + ".tmp.png"
+    r = subprocess.run(["/usr/bin/qrencode", "-o", tmp, "-t", "PNG", "-l", "L",
+                        "-s", "1", "-m", "2", "--foreground=000000",
+                        "--background=FFFFFF", link], capture_output=True, text=True)
+    if r.returncode != 0:
+        return (r.stderr or "qrencode: error").strip()[:140]
+    w, h = png_size(tmp)
+    scale = max(2, min(16, round(660 / w)))
+    r = subprocess.run(["/usr/bin/qrencode", "-o", png, "-t", "PNG", "-l", "L",
+                        "-s", str(scale), "-m", "2", "--foreground=000000",
+                        "--background=FFFFFF", link], capture_output=True, text=True)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    if r.returncode != 0 or not os.path.isfile(png):
+        return (r.stderr or "qrencode: error").strip()[:140]
+    return ""
+
+
+try:
+    if not name or "/" in name or name.startswith(".") or not name.endswith(".owl"):
+        res["err"] = "nofile"
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit()
+    path = ""
+    for d in (base, os.path.join(base, ".removed")):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            path = p
+            break
+    if not path:
+        res["err"] = "nofile"
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit()
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    # page: and order: say where the file sits here, not where it goes. Only the file's own,
+    # at the indent of its first setting: deeper ones are part of the code.
+    keep = []
+    top = None
+    for line in text.splitlines(True):
+        s = line.lstrip(" ")
+        indent = len(line) - len(s)
+        if top is None and indent > 0 and s.strip() and not s.startswith("//"):
+            top = indent
+        if indent == top and (s.startswith("page:") or s.startswith("order:")):
+            continue
+        keep.append(line)
+    text = "".join(keep)
+    nm = ""
+    for line in text.splitlines():
+        s = line.strip()
+        for kw in ("widget", "app", "face", "panel", "keybar", "strip"):
+            if s.startswith(kw + ' "'):
+                nm = s[len(kw) + 2:].split('"')[0]
+                break
+        if nm:
+            break
+    res["name"] = nm or name[:-4]
+    raw = text.encode("utf-8")
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = c.compress(raw) + c.flush()
+    data = base64.urlsafe_b64encode(packed).rstrip(b"=").decode()
+    link = "https://simonschubert.github.io/omarchy-widgets/w#owl1." + data
+    res["ok"] = True
+    res["raw"] = len(raw)
+    res["packed"] = len(packed)
+    res["size"] = len(link)
+    res["link"] = link
+    res["fit"] = res["size"] <= MAX
+    if res["fit"]:
+        if not os.access("/usr/bin/qrencode", os.X_OK):
+            res["fit"] = False
+            res["err"] = "noqr"
+        else:
+            qrdir = os.path.expanduser("~/.cache/owl-share")
+            os.makedirs(qrdir, exist_ok=True)
+            png = os.path.join(qrdir, name[:-4] + "-" +
+                               hashlib.sha1(packed).hexdigest()[:8] + ".png")
+            err = "" if os.path.isfile(png) else qr_png(link, png)
+            if err:
+                res["err"] = err
+                res["fit"] = False
+            else:
+                res["qr"] = png
+except Exception as e:
+    res["err"] = str(e)[:200]
+print(json.dumps(res, ensure_ascii=False))
+"""
+
+  source share = cmd("python3 -c ${sh(shareCode)} ${sh(picked)} ${sh(shareSeq)}") json every 5m
+
+  title: str.title
+  back: picked != ""
+  onBack: { picked = "" }
+
+  let all = items ?? []
+  let shown = trim(q) == "" ? all : rank(all, trim(q))
+
+  component KindTag(k) {
+    let letter = k == "widget" ? "W" : k == "app" ? "A" : k == "face" ? "F" : k == "panel" ? "P" : k == "keybar" ? "K" : "S"
+    let col = k == "widget" ? blue : k == "app" ? green : k == "face" ? magenta : k == "panel" ? yellow : k == "keybar" ? cyan : orange
+    Box {
+      width: 20
+      height: 18
+      radius: 4 * corners
+      background: alpha(col, 0.18)
+      align: center
+      Text {
+        text: letter
+        fontSize: 10
+        bold: true
+        font: mono
+        color: col
+        align: center
+        maxLines: 1
+      }
+    }
+  }
+
+  Column {
+    padding: [12, 8]
+    gap: 8
+
+    if picked == "" {
+      Row {
+        gap: 6
+        align: center
+        padding: [10, 6]
+        radius: 8 * corners
+        background: alpha(surface, 0.9)
+        border: 1
+        borderColor: alpha(border, 0.6)
+        Text { text: "⌕"; fontSize: 14; color: muted }
+        Input {
+          text: q
+          placeholder: str.search
+          underline: false
+          fontSize: 13
+          weight: 1
+          onChange: q = value
+        }
+        if q != "" {
+          Text { text: "✕"; fontSize: 13; color: muted; padding: [4, 0]; onTap: q = "" }
+        }
+      }
+
+      if items == null {
+        Box {
+          weight: 1
+          align: center
+          Text { text: str.scanning; style: body; color: muted }
+        }
+      } else if len(shown) == 0 {
+        Box {
+          weight: 1
+          align: center
+          Column {
+            align: center
+            gap: 6
+            Text { text: str.nothing; style: body; color: muted }
+            if q != "" {
+              Button {
+                text: str.showAll
+                color: accent
+                onTap: q = ""
+              }
+            }
+          }
+        }
+      } else {
+        Column {
+          lazy: true
+          weight: 1
+          gap: 5
+          onPull: refresh()
+
+          for item in shown key item.file {
+            Row {
+              gap: 8
+              align: center
+              padding: [10, 8]
+              radius: 8 * corners
+              background: alpha(surface, 0.9)
+              border: 1
+              borderColor: alpha(accent, 0.3)
+              onTap: {
+                haptic("light")
+                shareSeq = shareSeq + 1
+                picked = item.file
+              }
+
+              KindTag { k: item.kind }
+
+              Column {
+                gap: 2
+                weight: 1
+                Text { text: item.name; fontSize: 14; color: foreground; maxLines: 1 }
+                Text { text: item.file; fontSize: 10; font: mono; color: alpha(muted, 0.8); maxLines: 1 }
+              }
+
+              Text { text: "›"; fontSize: 18; color: muted; padding: [0, 2] }
+            }
+          }
+        }
+      }
+
+      Text { text: str.hint; fontSize: 9; color: alpha(muted, 0.7); align: center; maxLines: 1 }
+    } else {
+      let ready = share != null && share.of == picked
+      let ok = ready && share.ok
+      let qr = ok ? share.qr : ""
+      let shareErr = share == null ? "" : share.err == "nofile" ? str.noFile : share.err == "noqr" ? str.noQr : share.err
+
+      Text { text: picked; fontSize: 11; font: mono; color: muted; maxLines: 1 }
+
+      if !ready {
+        Box {
+          weight: 1
+          align: center
+          Text { text: str.preparing; style: body; color: muted }
+        }
+      } else if !ok {
+        Box {
+          weight: 1
+          align: center
+          Text { text: str.failed(shareErr); fontSize: 12; color: red; maxLines: 3 }
+        }
+      } else {
+        Box {
+          weight: 1
+          align: center
+
+          Column {
+            align: center
+            gap: 10
+
+            Text {
+              text: share.name
+              fontSize: 22
+              bold: true
+              color: foreground
+              align: center
+              maxLines: 2
+            }
+
+            if qr != "" {
+              Box {
+                padding: 8
+                radius: 8 * corners
+                background: white
+                align: center
+                Image { src: qr; size: 250; fit: contain; label: str.qrLabel(share.name) }
+              }
+              Text { text: str.qrHint; fontSize: 10; color: muted; align: center; maxLines: 1 }
+            } else {
+              Text {
+                text: share.err != "" ? str.qrFailed(shareErr) : str.tooBig(share.size)
+                fontSize: 12
+                color: orange
+                align: center
+                maxLines: 3
+              }
+              Text { text: str.linkHint; fontSize: 10; color: muted; align: center; maxLines: 3 }
+            }
+
+            Row {
+              gap: 8
+              align: center
+              Button {
+                text: str.copyLink
+                color: accent
+                onTap: { copy(share.link); haptic("light") }
+              }
+              if qr != "" {
+                Button {
+                  text: str.shareQr
+                  color: green
+                  onTap: {
+                    haptic("light")
+                    run("omalauncher share ${sh(qr)}")
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          text: picked + " · " + (share.raw > 1024 ? str.sizeKb(round(share.raw / 1024, 1)) : str.sizeB(share.raw)) + str.linkChars(share.size)
+          fontSize: 9
+          color: alpha(muted, 0.75)
+          maxLines: 1
+        }
+      }
+    }
+  }
+}

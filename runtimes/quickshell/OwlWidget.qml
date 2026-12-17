@@ -65,6 +65,8 @@ Item {
   // Bumped by every render, whether or not the tree changed: a Canvas whose node
   // was kept still asks its drawing again, which may read what did change.
   property int renders: 0
+  // A render's tree is being put on screen; `renders` follows.
+  property bool rendering: false
   // The globals the Canvases' drawings read (slot -> true), added to by each
   // OwlCanvas; with the tree's own, what a change has to touch to be drawn.
   property var drawReads: ({})
@@ -166,12 +168,19 @@ Item {
     }
   }
 
+  // The desktop's language as strings { } sets name it: zht for the Chinese written in Taiwan, Hong Kong and
+  // Macau, Traditional Chinese (owl 32), else the language alone, like en or zh.
+  function textsLanguage() {
+    var parts = Qt.locale().name.split("_")
+    return parts[0] === "zh" && ["TW", "HK", "MO"].indexOf(parts[1]) >= 0 ? "zht" : parts[0]
+  }
+
   function load() {
     if (!root.stateRead || !root.secretsRead || root.sourceText === "") return
     var program
     try {
       // strings { } and lang() take the desktop's language, as the launcher takes the phone's.
-      program = Owl.compile(root.sourceText, Qt.locale().name.split("_")[0])
+      program = Owl.compile(root.sourceText, root.textsLanguage())
     } catch (e) {
       root.fail(Owl.formatError(root.sourceText, e))
       return
@@ -205,8 +214,9 @@ Item {
   // ------------------------------------------------------------ the host
 
   // What the compiled widget calls back into (Owl.js's Instance host).
-  // The padding (dp) the host leaves around this item: the widget's own, 12 until it has compiled.
-  readonly property real tilePadding: root.program ? root.program.padding : 12
+  // The padding (dp) the host leaves around this item: the widget's own, 12 until it has compiled. A host that
+  // gives the widget the whole tile sets 0, or tileWidth and tileHeight come out too big.
+  property real tilePadding: root.program ? root.program.padding : 12
 
   readonly property var bridge: ({
     theme: function(name) {
@@ -259,11 +269,11 @@ Item {
   Timer {
     id: renderLater
     interval: 0
-    onTriggered: {
-      if (!root.instance) return
-      var needed = root.instance.needsRender(root.drawReads)
-      if (needed || root.renderAll || !root.tree) root.render()
-    }
+    onTriggered: if (root.instance && root.renderOwed()) root.render()
+  }
+  function renderOwed(): bool {
+    var needed = root.instance.needsRender(root.drawReads)
+    return needed || root.renderAll || !root.tree
   }
 
   // A render is merged into the tree on screen (share()), so only what changed
@@ -274,11 +284,17 @@ Item {
   function render() {
     if (!root.instance) return
     root.renderAll = false
-    var tree = root.share(root.tree, root.instance.render(false))
-    if (tree !== root.tree) root.tree = tree
-    if (root.screenOpen) {
-      var screen = root.share(root.screenTree, root.instance.render(true))
-      if (screen !== root.screenTree) root.screenTree = screen
+    root.rendering = true
+    try {
+      var tree = root.share(root.tree, root.instance.render(false))
+      if (tree !== root.tree) root.tree = tree
+      root.fps = root.instance.frameRate() || 0
+      if (root.screenOpen) {
+        var screen = root.share(root.screenTree, root.instance.render(true))
+        if (screen !== root.screenTree) root.screenTree = screen
+      }
+    } finally {
+      root.rendering = false
     }
     root.renders++
   }
@@ -569,30 +585,41 @@ Item {
   // `every frame { }` (owl 21) needs frames whatever reads `time`: it moves things itself, by dt.
   property bool hasFrame: false
   property real lastFrame: 0
+  // The widget's own `fps` (owl 19) as it is now, 0 without one.
+  property real fps: 0
   readonly property bool needsFrames: (!!root.tree && root.tree.readsTime) || root.timeCanvases > 0 || root.hasFrame
 
   // A Timer at the host's frame rate, not a FrameAnimation: a running
   // FrameAnimation has the window drawn again every display frame whether or
   // not a frame is taken, which measured a quarter of a core on its own.
   Timer {
-    interval: Math.max(1, Math.round(1000 / Math.max(1, root.host.frameRate)))
+    // No faster than the widget's own `fps` (owl 19).
+    interval: Math.max(1, Math.round(1000 / Math.max(1, root.fps > 0 ? Math.min(root.fps, root.host.frameRate) : root.host.frameRate)))
     repeat: true
     running: root.active && !!root.program && root.program.animated && root.visible && root.needsFrames
-    onTriggered: {
-      var now = Date.now()
-      // dt is 0 on the first frame and at most 0.1 s after a pause (stepFrame caps it), so nothing jumps.
-      if (root.hasFrame) {
-        root.frameActs = Math.min(root.maxFrameActs, root.frameActs + (root.frameActed > 0 ? (now - root.frameActed) / 1000 * root.frameActsASecond : 0))
-        root.frameActed = now
-        root.inFrame = true
-        try { root.instance.stepFrame(root.lastFrame > 0 ? (now - root.lastFrame) / 1000 : 0) }
-        finally { root.inFrame = false }
-      }
-      root.lastFrame = now
-      root.instance.frame((now - root.clockStart) / 1000)
+    onTriggered: root.step(Date.now())
+  }
+  function step(now: real): void {
+    // dt is 0 on the first frame and at most 0.1 s after a pause (stepFrame caps it), so nothing jumps.
+    if (root.hasFrame) {
+      root.frameActs = Math.min(root.maxFrameActs, root.frameActs + (root.frameActed > 0 ? (now - root.frameActed) / 1000 * root.frameActsASecond : 0))
+      root.frameActed = now
+      root.inFrame = true
+      try { root.instance.stepFrame(root.lastFrame > 0 ? (now - root.lastFrame) / 1000 : 0) }
+      finally { root.inFrame = false }
+    }
+    root.lastFrame = now
+    root.instance.frame((now - root.clockStart) / 1000)
+    // What `every frame` wrote is rendered here, with this frame, not after it by renderLater: a Canvas
+    // would draw twice.
+    var owed = renderLater.running
+    renderLater.stop()
+    if (owed) owed = root.renderOwed()
+    if (owed || (root.tree && root.tree.readsTime)) root.render()
+    else {
+      // A render has every Canvas look again by itself.
+      root.fps = root.instance.frameRate() || 0
       root.frame++
-      // What every frame changed renders through changed(), as any state write does.
-      if (root.tree && root.tree.readsTime) root.render()
     }
   }
 

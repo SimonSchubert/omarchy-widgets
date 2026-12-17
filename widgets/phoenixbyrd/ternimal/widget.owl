@@ -6,43 +6,60 @@ widget "ternimal" {
   padding: 0
 
   // The creature is ternimal by Philipp Emanuel Weidmann (github.com/p-e-w/ternimal, GPL-3.0).
-  // It has no pacman package (AUR only), so the install button builds it (see installScript);
-  // the repo packages that build needs are here.
-  requires { pacman: ["curl", "rust", "tar"] }
+  // It has no pacman package (AUR only), so the install button builds it (see installScript); every package the widget's commands need is
+  // declared here (build tools plus the commands used by sources/scripts).
+  requires { pacman: ["bash", "coreutils", "curl", "findutils", "grep", "rust", "sed", "tar", "util-linux"] }
 
-  meta { owl: 10; description: "A living creature of colored light swimming in a terminal, drawn by ternimal: tap to play, shuffle its shape and colors"; version: "1.3.1"; license: "MIT"; category: "fun" }
+  meta { owl: 10; description: "A living creature of colored light swimming in a terminal, drawn by ternimal: tap to play, shuffle its shape and colors, save it by name and load it back"; version: "1.21.1"; license: "MIT"; category: "fun" }
 
   source now = clock every 1s
+  // "yes" only for a ternimal this widget built itself: the marker file
+  // ~/.cache/ternimal-build holds the GitHub commit installScript builds
+  // (master e7953b4; the v0.1.0 release is older and differs: it has a
+  // segments setting master dropped, and 3-number thickness groups
+  // instead of master's 4). Any other /usr/bin/ternimal is rebuilt once
+  // so the settings here always match the binary that runs.
+  // Looked for until it is there, then no more.
   state ternimalReady = false
-  // looked for until it is there, then no more
-  source ternimalBin = cmd(ternimalReady ? null : "test -x /usr/bin/ternimal && echo yes || echo no") every 10s
+  source ternimalBin = cmd(ternimalReady ? null : "test -x /usr/bin/ternimal && grep -qx e7953b4f80e514899e0920f0e36bb3141b685122 ~/.cache/ternimal-build 2>/dev/null && echo yes || echo no") every 10s
   source installLog = file("~/.cache/ternimal-install.log")
   source modes = android.modes
+  // Save writes the running command to ~/.cache/ternimal-saves/<name>.cmd
+  // (named in settings; a blank name gets a time stamp); savesRaw lists
+  // the saved commands newest first for the Load list in settings. They
+  // survive this tile being paused or the phone restarting.
+  // Read when settings open and after a save or delete, not on a timer.
+  state savesRead = 0
+  state savesAt = 0
+  source savesRaw = cmd(savesRead == 0 ? null : "mkdir -p ~/.cache/ternimal-saves; find ~/.cache/ternimal-saves -maxdepth 1 -type f -regextype posix-extended -regex '.*/[A-Za-z0-9][A-Za-z0-9._-]*\\.cmd' -printf '%T@ %f\\n' | sort -k1,1nr; : ${int(savesRead)}") every 1h
 
   // the install button was tapped and the build is not done yet
   state building = false
+  let saves = lines(savesRaw ?? "").filter(line => len(words(line)) == 2).map(line => { at: num(words(line)[0], 0); name: sub(words(line)[1], 0, len(words(line)[1]) - 4) })
   let lastLogLine = last(lines(installLog ?? "")) ?? ""
   let installScript = """
     exec 9>/tmp/ternimal-install.lock
     flock -n 9 || exit 0
     set -e
-    echo "installing ternimal: downloading v0.1.0 (sha256 checked)..."
+    echo "installing ternimal: downloading master e7953b4 (sha256 checked)..."
     d=$(mktemp -d)
-    curl -fsSL -o "$d/ternimal.tar.gz" https://github.com/p-e-w/ternimal/archive/v0.1.0.tar.gz
-    printf '%s  %s\n' '4d37f49a35de5ac23d88a61180d663ba3c2da089418818a588de31f9e920f8d6' "$d/ternimal.tar.gz" | sha256sum -c -
+    curl -fsSL -o "$d/ternimal.tar.gz" https://github.com/p-e-w/ternimal/archive/e7953b4f80e514899e0920f0e36bb3141b685122.tar.gz
+    printf '%s  %s\n' 'af687688831533cace5745025b0cfbc63b94b725d9dd0dda8d019674b29e0296' "$d/ternimal.tar.gz" | sha256sum -c -
     tar xzf "$d/ternimal.tar.gz" -C "$d"
     echo "installing ternimal: building..."
-    rustc -O --cap-lints allow "$d/ternimal-0.1.0/ternimal.rs" -o "$d/ternimal"
+    rustc -O --cap-lints allow "$d/ternimal-e7953b4f80e514899e0920f0e36bb3141b685122/ternimal.rs" -o "$d/ternimal"
     install -D -m 755 "$d/ternimal" /usr/bin/ternimal
+    mkdir -p "$HOME/.cache"
+    printf '%s\n' 'e7953b4f80e514899e0920f0e36bb3141b685122' > "$HOME/.cache/ternimal-build"
     echo "ternimal installed"
     find "$d" -depth -delete
   """
   let installCmd = "mkdir -p \"$HOME/.cache\" && setsid -f bash -c ${sh(installScript)} >> \"$HOME/.cache/ternimal-install.log\" 2>&1"
-  state settingsOpen = false
   state settingsApplied = false persist
   state appliedLengthMin = 10 persist
   state appliedLengthMax = 20 persist
   state appliedThicknessBlocks = 4 persist
+  state appliedThicknessSpec = "" persist
   state appliedPadding = 4 persist
   state appliedRadiusMin = 4.8 persist
   state appliedRadiusMax = 12.8 persist
@@ -58,23 +75,56 @@ widget "ternimal" {
   state draftLengthMin = 10
   state draftLengthMax = 20
   state draftThickness = 4
+  state draftThicknessSpec = ""
   state draftPadding = 4
   state draftRadiusMin = 4.8
   state draftRadiusMax = 12.8
   state draftPalette = 16
   state draftCustomGradient = "0.4:#ffffff,0.6:#2626b3,1:#4d1a4d"
   state draftSeed = 0
+  // Exact seed as typed in settings: ternimal's seed is a full unsigned
+  // 32-bit number, far past the seed slider's coarse range. Kept in sync
+  // with draftSeed by the slider, Shuffle and the gear; parsed (and
+  // clamped to 0..4294967295) on submit and on Done.
+  state draftSeedText = "0"
   state draftSpeed = 30
   state draftFps = 30
   state draftWidth = 60
   state draftHeight = 40
   state draftAutoSize = true
   state draftTrueColor = true
+  // Which tab of the settings screen is showing; the gear always opens
+  // it on Saved, so saving and loading stay the forefront feature.
+  state settingsTab = "Saved"
   // Paused until tapped: the Terminal (and ternimal) only runs while playing
   // and battery saver is off, so it costs nothing while its page is away.
   state playing = false persist
+  // Showing a saved frame instead of the live creature (see Load);
+  // loadedSave is its name in ~/.cache/ternimal-saves.
+  state showingSaved = false
+  state loadedSave = ""
+  // Concrete seed for runs whose setting says "Default" (seed 0): chosen
+  // fresh whenever a run starts, so a saved run's seed is always known
+  // and its creature can be replayed on Load (see loadScript).
+  state runSeed = 1 + random(999999)
+  // Snapshot of the exact script the live Terminal is running, taken
+  // whenever a run (re)starts (play, Done, shuffle, reset — see the
+  // handlers and the trigger below). Save stores this, so changing
+  // sliders afterwards can't alter what a save holds.
+  state activeScript = ""
+  // Bumped on every resume so the Terminal command text changes even
+  // when the creature and settings are the same: the launcher starts a
+  // fresh session for a changed command, so unpausing reloads the worm
+  // instead of reattaching the paused session.
+  state resumeNonce = 0
+  // A run has been snapshotted (so there is a running command to save).
+  let currentReady = activeScript != ""
+  // Name typed for the next save (in settings); a blank name gets a
+  // time stamp instead (see the save button).
+  state saveName = "" persist
+  let loadedExists = any(saves, s => s.name == loadedSave)
   let saverOn = modes.saver == true
-  let creatureRunning = playing && !saverOn
+  let creatureRunning = playing && !saverOn && !showingSaved
   state terminalStopped = false
   state restartAt = 0
 
@@ -103,7 +153,7 @@ widget "ternimal" {
   ]
   let defaultGradient = "0.4:#ffffff,0.6:#2626b3,1:#4d1a4d"
   let appliedGradient = appliedPalette == 15 ? appliedCustomGradient : (appliedPalette == 16 ? defaultGradient : gradients[appliedPalette])
-  let seedOption = appliedSeed == 0 ? "" : "seed=${sh(int(appliedSeed))}"
+  let seedOption = "seed=${sh(fixed(appliedSeed != 0 ? appliedSeed : runSeed, 0))}"
   let legacyDefaults =
     settingsApplied &&
     appliedLengthMin == 10 && appliedLengthMax == 20 &&
@@ -114,8 +164,15 @@ widget "ternimal" {
     appliedSeed == 42 && appliedFps == 30 &&
     appliedWidth == 60 && appliedHeight == 40 &&
     appliedAutoSize && appliedTrueColor
-  let safeAppliedSpeed = min(100, max(1, appliedSpeed))
-  let commonOptions = "${seedOption} speed=${sh(int(safeAppliedSpeed))} fps=${sh(int(appliedFps))} true_color=${sh(appliedTrueColor ? "true" : "false")} length=${sh(int(appliedLengthMin))},${sh(int(appliedLengthMax))} thickness=${sh(fixed(appliedThicknessBlocks, 1))} gradient=${sh(appliedGradient)}"
+  let safeAppliedSpeed = min(100, max(0, appliedSpeed))
+  let safeAppliedLengthMin = min(100, max(1, appliedLengthMin))
+  let safeAppliedLengthMax = min(100, max(safeAppliedLengthMin, appliedLengthMax))
+  // Full thickness: the Fourier coefficients typed in settings
+  // (1, 5, 9, ... numbers on GitHub master) when there are any, else
+  // the constant thickness from the Thickness slider.
+  let effectiveThickness = trim(appliedThicknessSpec) != "" ? replace(trim(appliedThicknessSpec), " ", "") : fixed(appliedThicknessBlocks, 1)
+  let commonOptions = "${seedOption} speed=${sh(int(safeAppliedSpeed))} fps=${sh(int(appliedFps))} true_color=${sh(appliedTrueColor ? "true" : "false")} length=${sh(int(safeAppliedLengthMin))},${sh(int(safeAppliedLengthMax))} thickness=${sh(effectiveThickness)} gradient=${sh(appliedGradient)}"
+  let defaultScript = "/usr/bin/ternimal seed=${int(runSeed)}"
   let autoScript = "read rows cols < <(stty size); if ((rows < 8)); then rows=12; fi; if ((cols < 10)); then cols=30; fi; if ((rows > 252)); then rows=252; fi; if ((cols > 502)); then cols=502; fi; width=$((cols - 2)); height=$(((rows - 2) * 2)); minSide=$((width < height ? width : height)); maxSide=$((width > height ? width : height)); padding=${int(appliedPadding)}; maxPadding=$((minSide * 2 / 5)); if ((padding > maxPadding)); then padding=$maxPadding; fi; radiusCap=$((2 * (minSide - 2 * padding) / 5)); radiusMin=${int(appliedRadiusMin + 0.5)}; radiusMinLimit=$((radiusCap < (maxSide - 2 * padding) / 6 ? radiusCap : (maxSide - 2 * padding) / 6)); if ((radiusMin > radiusMinLimit)); then radiusMin=$radiusMinLimit; fi; radiusMax=${int(appliedRadiusMax + 0.5)}; radiusMaxLimit=$((radiusCap < (maxSide - 4 * radiusMin - 2 * padding) / 2 ? radiusCap : (maxSide - 4 * radiusMin - 2 * padding) / 2)); if ((radiusMax > radiusMaxLimit)); then radiusMax=$radiusMaxLimit; fi; if ((radiusMax < radiusMin)); then radiusMax=$radiusMin; fi; /usr/bin/ternimal ${commonOptions} width=$width height=$height padding=$padding radius=$radiusMin,$radiusMax 2>&1; status=$?; if ((status != 0)); then echo 'Ternimal exited with status' $status; read -r -p 'Press Enter to close...'; fi"
   let maxPadding = 0.8 * (min(draftWidth, draftHeight) / 2)
   let maxRadiusCap = 0.8 * (min(draftWidth, draftHeight) / 2 - draftPadding)
@@ -127,6 +184,45 @@ widget "ternimal" {
     maxRadiusCap,
     (max(draftWidth, draftHeight) - 4 * draftRadiusMin - 2 * draftPadding) / 2
   )
+  let draftThicknessSpecClean = replace(trim(draftThicknessSpec), " ", "")
+  let draftThicknessOk = draftThicknessSpecClean == "" || len(split(draftThicknessSpecClean, ",")) % 4 == 1
+  // Thickness-function terms parsed from the coefficients for the wave
+  // sliders in Shape: base, then per wave amplitude, spatial frequency,
+  // time coefficient and phase. Blank spec = constant thickness only,
+  // shown as the base with wave defaults (amp 0, freq 1, time/phase 0).
+  // Sliders rewrite the coefficients string, preserving any further
+  // waves typed in the advanced box.
+  let thickCoeffs = draftThicknessSpecClean == "" ? [draftThickness] : split(draftThicknessSpecClean, ",").map(s => num(s, 0))
+  let thickBaseEff = draftThicknessSpecClean == "" ? draftThickness : thickCoeffs[0] ?? draftThickness
+  let thickCoeffRest = join(drop(thickCoeffs, 1).map(x => fixed(x, 2)), ",")
+  let amp1 = thickCoeffs[1] ?? 0
+  let freq1 = thickCoeffs[2] ?? 1
+  let time1 = thickCoeffs[3] ?? 0
+  let phase1 = thickCoeffs[4] ?? 0
+  let thickTail1 = join(drop(thickCoeffs, 5).map(x => fixed(x, 2)), ",")
+  let amp2 = thickCoeffs[5] ?? 0
+  let freq2 = thickCoeffs[6] ?? 1
+  let time2 = thickCoeffs[7] ?? 0
+  let phase2 = thickCoeffs[8] ?? 0
+  let thickTail2 = join(drop(thickCoeffs, 9).map(x => fixed(x, 2)), ",")
+  // Bulbous-end profiles from the effective base thickness: ends at
+  // that thickness, middle at about 70% of it (ends) or tapering to
+  // about 70% at the tail (head) — a gentle swell, not a blob. Tapping
+  // a preset again after moving Base rescales it.
+  let bulbEndsSpec = "${fixed(thickBaseEff * 0.85, 1)},${fixed(thickBaseEff * 0.15, 1)},2,0,0.5"
+  let bulbHeadSpec = "${fixed(thickBaseEff * 0.85, 1)},${fixed(thickBaseEff * 0.15, 1)},1,0,0.5"
+  // Gradient stops parsed from the custom gradient for the stop editors
+  // in Color: positions clamped into ascending order, colors as typed.
+  let gradStops = split(replace(trim(draftCustomGradient), " ", ""), ",").map(s => { pos: num(split(s, ":")[0], 0), color: split(s, ":")[1] ?? "#ffffff" })
+  let gradPos0 = clamp(gradStops[0].pos ?? 0.4, 0, 1)
+  let gradPos1 = clamp(max(gradPos0, gradStops[1].pos ?? 0.65), 0, 1)
+  let gradCol0 = gradStops[0].color ?? "#ffffff"
+  let gradCol1 = gradStops[1].color ?? "#2626b3"
+  let gradCol2 = gradStops[2].color ?? "#4d1a4d"
+  let gradCol0Ok = match(gradCol0, "^#[0-9a-fA-F]{6}$") != null
+  let gradCol1Ok = match(gradCol1, "^#[0-9a-fA-F]{6}$") != null
+  let gradCol2Ok = match(gradCol2, "^#[0-9a-fA-F]{6}$") != null
+  let gradColsOk = gradCol0Ok && gradCol1Ok && gradCol2Ok
   let appliedMaxPadding = 0.8 * (min(appliedWidth, appliedHeight) / 2)
   let safeAppliedPadding = min(appliedPadding, appliedMaxPadding)
   let appliedRadiusCap = 0.8 * (min(appliedWidth, appliedHeight) / 2 - safeAppliedPadding)
@@ -143,11 +239,54 @@ widget "ternimal" {
     safeAppliedRadiusMin,
     min(appliedRadiusMax, appliedRadiusMaxLimit)
   )
-  let manualScript = "/usr/bin/ternimal ${commonOptions} width=${int(appliedWidth)} height=${int(appliedHeight)} padding=${int(safeAppliedPadding)} radius=${fixed(safeAppliedRadiusMin, 1)},${fixed(safeAppliedRadiusMax, 1)}"
+  // Radius goes to ternimal truncated to tenths, never rounded up:
+  // rounding up could push it past ternimal's own maximum radius, or
+  // the arena-size limit the clamps above just meet. manualScript
+  // passes the radius to its bash as integer tenths for the same
+  // reason (bash has no floats, and the clamps there must not round up
+  // either).
+  let passedRadiusMin = floor(safeAppliedRadiusMin * 10) / 10
+  let passedRadiusMax = floor(safeAppliedRadiusMax * 10) / 10
+  let passedRadiusMinT = floor(safeAppliedRadiusMin * 10)
+  let passedRadiusMaxT = floor(safeAppliedRadiusMax * 10)
+  // Manual size may exceed the tile's terminal viewport (shuffled or
+  // slider-set sizes up to 500), which would draw the creature outside
+  // it. Like autoScript, this reads the real terminal size and caps
+  // width/height to it (with the same margins auto-fit uses), then
+  // re-clamps padding/radius to the effective size in integer tenths.
+  let manualScript = "read rows cols < <(stty size); if ((rows < 8)); then rows=12; fi; if ((cols < 10)); then cols=30; fi; if ((rows > 252)); then rows=252; fi; if ((cols > 502)); then cols=502; fi; width=${int(appliedWidth)}; if ((width > cols - 2)); then width=$((cols - 2)); fi; if ((width < 10)); then width=28; fi; height=${int(appliedHeight)}; if ((height > (rows - 2) * 2)); then height=$(((rows - 2) * 2)); fi; if ((height < 10)); then height=20; fi; minSide=$((width < height ? width : height)); maxSide=$((width > height ? width : height)); padding=${int(safeAppliedPadding)}; maxPadding=$((minSide * 2 / 5)); if ((padding > maxPadding)); then padding=$maxPadding; fi; radiusCapT=$((4 * (minSide - 2 * padding))); radiusMinT=${int(passedRadiusMinT)}; radiusMinLimitT=$(((maxSide - 2 * padding) * 10 / 6)); if ((radiusMinLimitT > radiusCapT)); then radiusMinLimitT=$radiusCapT; fi; if ((radiusMinT > radiusMinLimitT)); then radiusMinT=$radiusMinLimitT; fi; radiusMaxT=${int(passedRadiusMaxT)}; radiusMaxLimitT=$(((maxSide * 10 - 4 * radiusMinT - 20 * padding) / 2)); if ((radiusMaxLimitT > radiusCapT)); then radiusMaxLimitT=$radiusCapT; fi; if ((radiusMaxT > radiusMaxLimitT)); then radiusMaxT=$radiusMaxLimitT; fi; if ((radiusMaxT < radiusMinT)); then radiusMaxT=$radiusMinT; fi; if ((radiusMinT < 5)); then radiusMinT=5; fi; if ((radiusMaxT < radiusMinT)); then radiusMaxT=$radiusMinT; fi; radiusMinStr=$((radiusMinT / 10)).$((radiusMinT % 10)); radiusMaxStr=$((radiusMaxT / 10)).$((radiusMaxT % 10)); /usr/bin/ternimal ${commonOptions} width=$width height=$height padding=$padding radius=$radiusMinStr,$radiusMaxStr 2>&1; status=$?; if ((status != 0)); then echo 'Ternimal exited with status' $status; read -r -p 'Press Enter to close...'; fi"
+  // The exact script the live Terminal runs for the current applied
+  // settings. activeScript snapshots this whenever a run (re)starts, so
+  // Save holds the command that was running even if settings change later.
+  let liveScript = settingsApplied ? (appliedAutoSize ? autoScript : manualScript) : defaultScript
+  // Saves the running creature's command under saveName, sanitized to a
+  // plain file name (letters, digits and ._- kept, everything else
+  // becomes _, leading/trailing ._- dropped, at most 40 chars); a blank
+  // name gets a time stamp. Writes <name>.cmd: the exact script the
+  // Terminal is running, from activeScript — the snapshot taken when
+  // this run started, whether it came from shuffle or the sliders.
+  // Loading it simply runs that command again, giving that specific
+  // creature (same seed and settings) from the start. The command sits in
+  // run(...) itself: the store's check can't follow it through a let.
+  // Load: run the saved command (<name>.cmd) again — that specific
+  // creature, same seed and settings, from the start. A save from an
+  // older version that only has a frame (.ansi, no .cmd) just shows it.
+  let loadScript = "if [ -f \"$HOME/.cache/ternimal-saves/${loadedSave}.cmd\" ]; then eval \"$(cat \"$HOME/.cache/ternimal-saves/${loadedSave}.cmd\")\"; elif [ -f \"$HOME/.cache/ternimal-saves/${loadedSave}.ansi\" ]; then cat \"$HOME/.cache/ternimal-saves/${loadedSave}.ansi\"; sleep infinity; else sleep infinity; fi"
+
+  at savesAt {
+    savesRead = savesRead + 1
+    savesAt = 0
+  }
 
   at restartAt {
     terminalStopped = false
     restartAt = 0
+  }
+
+  // A run that starts without a tap (the tile loading with playing on)
+  // has no handler to snapshot its command; take it here.
+  when creatureRunning && activeScript == "" {
+    activeScript = liveScript
   }
 
   // The install button builds ternimal in the background. The script holds a
@@ -161,19 +300,17 @@ widget "ternimal" {
   Box {
     fill: true
 
-    if !settingsOpen && !terminalStopped && ternimalReady && creatureRunning {
-      if settingsApplied {
-        Terminal {
-          command: appliedAutoSize ? "/bin/bash -c ${sh(autoScript)}" : "/bin/bash -c ${sh(manualScript)}"
-          fontSize: 5
-        }
-      } else {
-        Terminal {
-          command: "/usr/bin/ternimal"
-          fontSize: 5
-        }
+    // One Terminal node for everything: Load switches its command to the
+    // saved command (with the terminalStopped restart below, as settings
+    // do), instead of swapping in a different Terminal node. The #r<n>
+    // suffix changes on every resume so unpausing reloads the creature
+    // in a fresh session instead of reattaching the paused one.
+    if !terminalStopped && ternimalReady && (creatureRunning || (showingSaved && loadedExists && playing && !saverOn)) {
+      Terminal {
+        command: showingSaved && loadedExists ? "/bin/bash -c ${sh("${loadScript} #r${int(resumeNonce)}")}" : "/bin/bash -c ${sh("${liveScript} #r${int(resumeNonce)}")}"
+        fontSize: 5
       }
-    } else if !settingsOpen && !terminalStopped && ternimalReady {
+    } else if !terminalStopped && ternimalReady {
       Column {
         fill: true
         align: center
@@ -183,7 +320,7 @@ widget "ternimal" {
         Text { text: saverOn ? "paused" : "ternimal"; style: title; align: center }
         Text { text: saverOn ? "battery saver is on" : "tap to play"; style: small; color: muted; align: center }
       }
-    } else if !settingsOpen && !ternimalReady {
+    } else if !ternimalReady {
       Column {
         fill: true
         align: center
@@ -201,11 +338,26 @@ widget "ternimal" {
       }
     }
 
+    // Tapping the tile (or the pause button, which does the same) plays
+    // and pauses the creature on screen, loaded or live: pausing a
+    // loaded creature keeps it loaded, so the next tap runs its saved
+    // command again. Shuffle, reset and Done leave a loaded creature
+    // for the live one.
     Box {
       fill: true
       visible: ternimalReady
       onTap: {
-        if !saverOn { playing = !playing }
+        if showingSaved && !saverOn {
+          if !playing { resumeNonce = resumeNonce + 1 }
+          playing = !playing
+        } else if !showingSaved && !saverOn {
+          if !playing {
+            runSeed = 1 + random(999999)
+            resumeNonce = resumeNonce + 1
+          }
+          activeScript = liveScript
+          playing = !playing
+        }
       }
     }
 
@@ -220,23 +372,26 @@ widget "ternimal" {
         height: 48
         align: center
         onTap: {
-          settingsOpen = false
+          showingSaved = false
           settingsApplied = false
           appliedLengthMin = 10
           appliedLengthMax = 20
           appliedThicknessBlocks = 4
+          appliedThicknessSpec = ""
           appliedPadding = 4
           appliedRadiusMin = 4.8
           appliedRadiusMax = 12.8
           appliedPalette = 16
           appliedCustomGradient = defaultGradient
           appliedSeed = 0
+          runSeed = 1 + random(999999)
           appliedSpeed = 30
           appliedFps = 30
           appliedWidth = 60
           appliedHeight = 40
           appliedAutoSize = true
           appliedTrueColor = true
+          activeScript = liveScript
           terminalStopped = true
           restartAt = (now ?? 0) + 1
         }
@@ -256,14 +411,24 @@ widget "ternimal" {
           height: 48
           align: center
           onTap: {
-            if !saverOn { playing = !playing }
+            if showingSaved && !saverOn {
+              if !playing { resumeNonce = resumeNonce + 1 }
+              playing = !playing
+            } else if !showingSaved && !saverOn {
+              if !playing {
+                runSeed = 1 + random(999999)
+                resumeNonce = resumeNonce + 1
+              }
+              activeScript = liveScript
+              playing = !playing
+            }
           }
           Canvas {
             fill: true
             let cx = width / 2
             let cy = height / 2
             let tint = saverOn ? muted : accent
-            if creatureRunning {
+            if creatureRunning || (showingSaved && loadedExists && playing && !saverOn) {
               line(cx - 4, cy - 7, cx - 4, cy + 7, stroke: tint, width: 4, cap: round)
               line(cx + 4, cy - 7, cx + 4, cy + 7, stroke: tint, width: 4, cap: round)
             } else {
@@ -276,23 +441,50 @@ widget "ternimal" {
           height: 48
           align: center
           onTap: {
-            let nextLengthMin = 10 + random(31)
-            let nextRadiusMin = 1 + random(3)
-            let nextRadiusMax = nextRadiusMin + random(7 - nextRadiusMin)
-            settingsOpen = false
+            // Shuffle every creature setting, worm-centrically: every
+            // profile is a worm (constant tube, gentle thickness wave,
+            // or gently bulbous ends/head — swell at most 30% over the
+            // middle), bodies stay slender (base 2..4.5 blocks), length
+            // and speed stay in worm ranges, and colours come from a
+            // muted worm palette with the bright core reach halved so
+            // nothing glows too hard. Seed is still full-range.
+            let nextLengthMin = 8 + random(18)
+            let nextLengthMax = nextLengthMin + random(21)
+            let nextRadiusMin = 3 + random(4)
+            let nextRadiusMax = nextRadiusMin + random(9)
+            let thickBase = (4 + random(6)) / 2
+            let swell = (1 + random(3)) / 10
+            let waveAmp = thickBase * swell
+            let waveFreq = (10 + random(13)) / 4
+            let waveTime = (random(5) - 2) / 4
+            let wormWave = "${fixed(thickBase, 1)},${fixed(waveAmp, 1)},${fixed(waveFreq, 2)},${fixed(waveTime, 2)},0"
+            let profiles = ["", wormWave, "${fixed(thickBase, 1)},${fixed(waveAmp, 1)},2,0,0.5", "${fixed(thickBase, 1)},${fixed(waveAmp, 1)},1,0,0.5"]
+            let wormPalettes = [16, 16, 6, 14, 13, 3]
+            let chosenPalette = wormPalettes[random(len(wormPalettes))]
+            let chosenGrad = chosenPalette == 16 ? defaultGradient : gradients[chosenPalette]
+            let chosenStops = split(chosenGrad, ",")
+            let firstStop = split(chosenStops[0], ":")
+            let softGrad = "${fixed(clamp(num(firstStop[0], 0) * 0.5, 0, 1), 2)}:${firstStop[1]},${join(drop(chosenStops, 1), ",")}"
+            showingSaved = false
             appliedLengthMin = nextLengthMin
-            appliedLengthMax = nextLengthMin + random(21)
-            appliedThicknessBlocks = 2 + random(7)
-            appliedPadding = random(9)
+            appliedLengthMax = nextLengthMax
+            appliedThicknessBlocks = thickBase
+            appliedThicknessSpec = profiles[random(len(profiles))]
+            appliedPadding = 2 + random(9) / 2
             appliedRadiusMin = nextRadiusMin
             appliedRadiusMax = nextRadiusMax
-            appliedPalette = random(15)
-            appliedSeed = random(1000000)
-            appliedSpeed = 1 + random(100)
+            appliedPalette = 15
+            appliedCustomGradient = softGrad
+            appliedSeed = floor(random() * 4294967295)
+            runSeed = 1 + random(999999)
+            appliedSpeed = 10 + random(31)
             appliedFps = 18 + random(13)
-            appliedTrueColor = random(2) == 0
-            appliedAutoSize = true
+            appliedWidth = 40 + random(61)
+            appliedHeight = 30 + 2 * random(26)
+            appliedAutoSize = random(2) == 0
+            appliedTrueColor = random(4) == 0
             settingsApplied = true
+            activeScript = liveScript
             terminalStopped = true
             restartAt = (now ?? 0) + 1
           }
@@ -314,16 +506,19 @@ widget "ternimal" {
           height: 48
           align: center
           onTap: {
+            settingsTab = "Saved"
             if settingsApplied && !legacyDefaults {
-              draftLengthMin = appliedLengthMin
-              draftLengthMax = appliedLengthMax
+              draftLengthMin = safeAppliedLengthMin
+              draftLengthMax = safeAppliedLengthMax
               draftThickness = appliedThicknessBlocks
+              draftThicknessSpec = appliedThicknessSpec
               draftPadding = safeAppliedPadding
               draftRadiusMin = safeAppliedRadiusMin
               draftRadiusMax = safeAppliedRadiusMax
               draftPalette = appliedPalette
-              draftCustomGradient = appliedCustomGradient
+              draftCustomGradient = appliedGradient
               draftSeed = appliedSeed
+              draftSeedText = "${fixed(appliedSeed, 0)}"
               draftSpeed = safeAppliedSpeed
               draftFps = appliedFps
               draftWidth = appliedWidth
@@ -334,12 +529,14 @@ widget "ternimal" {
               draftLengthMin = 10
               draftLengthMax = 20
               draftThickness = 4
+              draftThicknessSpec = ""
               draftPadding = 4
               draftRadiusMin = 4.8
               draftRadiusMax = 12.8
               draftPalette = 16
               draftCustomGradient = defaultGradient
               draftSeed = 0
+              draftSeedText = "0"
               draftSpeed = legacyDefaults ? safeAppliedSpeed : 30
               draftFps = 30
               draftWidth = 60
@@ -347,7 +544,8 @@ widget "ternimal" {
               draftAutoSize = true
               draftTrueColor = true
             }
-            settingsOpen = true
+            savesRead = savesRead + 1
+            screen()
           }
           Canvas {
             fill: true
@@ -361,133 +559,425 @@ widget "ternimal" {
             }
             circle(cx, cy, 1.5, fill: accent)
           }
-          Popup {
-            visible: settingsOpen
-            onDismiss: settingsOpen = false
-            width: 300
-            height: 380
+        }
+      }
+    }
+  }
+
+  // Settings, full screen (the gear above opens it with screen()). Done
+  // applies the drafts and restarts the creature with them; closing it any
+  // other way (Back, the ✕) leaves the tile as it was. The tabs below
+  // group every ternimal input; Save/load is the first tab and the one
+  // the gear opens on, so it stays the forefront feature.
+  screen {
+    title: "ternimal settings"
+    Column {
+      scroll: true
+      padding: 12
+      gap: 4
+      Row {
+        fill: width
+        align: center
+        Text { text: "Ternimal settings"; style: title; weight: 1 }
+        Text {
+          text: "Done"
+          color: accent
+          onTap: {
+            appliedLengthMin = draftLengthMin
+            appliedLengthMax = draftLengthMax
+            appliedThicknessBlocks = draftThickness
+            appliedThicknessSpec = draftThicknessSpec
+            appliedPadding = draftPadding
+            appliedRadiusMin = draftRadiusMin
+            appliedRadiusMax = draftRadiusMax
+            appliedPalette = draftPalette
+            appliedCustomGradient = draftCustomGradient
+            draftSeed = clamp(int(num(draftSeedText, draftSeed)), 0, 4294967295)
+            appliedSeed = draftSeed
+            appliedSpeed = draftSpeed
+            appliedFps = draftFps
+            appliedWidth = draftWidth
+            appliedHeight = draftHeight
+            appliedAutoSize = draftAutoSize
+            appliedTrueColor = draftTrueColor
+            if draftSeed == 0 { runSeed = 1 + random(999999) }
+            settingsApplied = true
+            activeScript = liveScript
+            showingSaved = false
+            terminalStopped = true
+            restartAt = (now ?? 0) + 1
+            close()
+          }
+        }
+      }
+      Row {
+        fill: width
+        gap: 4
+        for t in ["Saved", "Arena", "Motion", "Shape", "Color"] {
+          Text {
+            text: t
+            weight: 1
+            align: center
+            fontSize: 13
+            maxLines: 1
+            padding: [10, 8]
+            radius: 16 * corners
+            bold: settingsTab == t
+            color: settingsTab == t ? foreground : muted
+            background: settingsTab == t ? surface : transparent
+            onTap: settingsTab = t
+          }
+        }
+      }
+      if settingsTab == "Saved" {
+      Text { text: "SAVED OUTPUT"; style: label; color: accent }
+      Input {
+        text: saveName
+        placeholder: "name for this save (blank = time stamp)"
+        onChange: saveName = value
+      }
+      Button {
+        text: currentReady && !showingSaved ? "save running creature" : "play ternimal first"
+        color: currentReady && !showingSaved ? accent : muted
+        onTap: {
+          if currentReady && !showingSaved {
+            run("mkdir -p \"$HOME/.cache/ternimal-saves\"; n=$(printf '%s' ${sh(saveName)} | tr -c 'A-Za-z0-9._-' '_' | sed 's/^[._-]*//;s/[._-]*$//;s/__*/_/g' | cut -c1-40); if [ -z \"$n\" ]; then n=\"frame-$(date +%Y%m%d-%H%M%S)\"; fi; printf '%s' ${sh(activeScript != "" ? activeScript : liveScript)} > \"$HOME/.cache/ternimal-saves/$n.cmd\"")
+            savesAt = (now ?? 0) + 2
+          }
+        }
+      }
+      Text { text: "Letters, digits and ._- are kept in the name; anything else becomes _. Saving stores the exact command running that creature; loading runs that command again."; style: small; color: muted }
+      if len(saves) == 0 {
+        Text { text: "no saved creatures yet"; style: small; color: muted }
+      } else {
+        for s in saves key s.name {
+          Row {
+            fill: width
+            gap: 12
+            align: center
             Column {
-              fill: true
-              scroll: true
-              padding: 12
-              gap: 4
-              Row {
-                fill: width
-                align: center
-                Text { text: "Ternimal settings"; style: title; weight: 1 }
-                Text {
-                  text: "Done"
-                  color: accent
-                  onTap: {
-                    appliedLengthMin = draftLengthMin
-                    appliedLengthMax = draftLengthMax
-                    appliedThicknessBlocks = draftThickness
-                    appliedPadding = draftPadding
-                    appliedRadiusMin = draftRadiusMin
-                    appliedRadiusMax = draftRadiusMax
-                    appliedPalette = draftPalette
-                    appliedCustomGradient = draftCustomGradient
-                    appliedSeed = draftSeed
-                    appliedSpeed = draftSpeed
-                    appliedFps = draftFps
-                    appliedWidth = draftWidth
-                    appliedHeight = draftHeight
-                    appliedAutoSize = draftAutoSize
-                    appliedTrueColor = draftTrueColor
-                    settingsApplied = true
-                    settingsOpen = false
-                    terminalStopped = true
-                    restartAt = (now ?? 0) + 1
-                  }
-                }
+              weight: 1
+              Text { text: s.name; style: body; maxLines: 2 }
+              if s.at > 0 {
+                Text { text: fmtTime(s.at, "d MMM HH:mm"); style: small; color: muted }
               }
-              Text { text: "ARENA"; style: label; color: accent }
-              Text { text: "Length minimum: ${draftLengthMin}"; style: small }
-              Slider {
-                value: draftLengthMin
-                min: 1
-                max: 1000
-                step: 1
-                onChange: {
-                  draftLengthMin = value
-                  draftLengthMax = max(draftLengthMax, value)
-                }
+            }
+            Button {
+              text: s.name == loadedSave && showingSaved ? "showing" : "load"
+              color: accent
+              onTap: {
+                loadedSave = s.name
+                showingSaved = true
+                playing = true
+                terminalStopped = true
+                restartAt = (now ?? 0) + 1
+                close()
               }
-              Text { text: "Length maximum: ${draftLengthMax}"; style: small }
-              Slider { value: draftLengthMax; min: draftLengthMin; max: 1000; step: 1; onChange: draftLengthMax = value }
-              Button {
-                text: draftAutoSize ? "Canvas: auto-fit" : "Canvas: manual size"
-                color: draftAutoSize ? accent : muted
-                onTap: draftAutoSize = !draftAutoSize
-              }
-              if draftAutoSize {
-                Text { text: "Matches the terminal area in this tile."; style: small; color: muted }
-              } else {
-                Text { text: "Width: ${draftWidth}"; style: small }
-                Slider { value: draftWidth; min: 60; max: 500; step: 1; onChange: draftWidth = value }
-                Text { text: "Height: ${draftHeight}"; style: small }
-                Slider { value: draftHeight; min: 40; max: 500; step: 2; onChange: draftHeight = value }
-              }
-              Text { text: "MOTION"; style: label; color: accent }
-              Text { text: "Speed: ${draftSpeed}"; style: small }
-              Slider { value: draftSpeed; min: 1; max: 100; step: 1; onChange: draftSpeed = value }
-              Text { text: "Frames per second: ${draftFps}"; style: small }
-              Slider { value: draftFps; min: 0.1; max: 600; step: 0.1; onChange: draftFps = value }
-              Row {
-                fill: width
-                align: center
-                Text { text: "Seed: ${draftSeed == 0 ? "Default" : draftSeed}"; style: small; weight: 1 }
-                Text { text: "Shuffle"; color: accent; onTap: draftSeed = random(1000000) }
-              }
-              Slider { value: draftSeed; min: 0; max: 1000000; step: 1; onChange: draftSeed = value }
-              Text { text: "SHAPE"; style: label; color: accent }
-              Text { text: "Thickness: ${draftThickness}"; style: small }
-              Slider { value: draftThickness; min: 0.5; max: 12; step: 0.5; onChange: draftThickness = value }
-              Text { text: "Padding: ${draftPadding}"; style: small }
-              Slider {
-                value: draftPadding
-                min: 0
-                max: maxPadding
-                step: 0.5
-                onChange: {
-                  draftPadding = value
-                  draftRadiusMin = min(draftRadiusMin, maxRadiusMin)
-                  draftRadiusMax = max(draftRadiusMin, min(draftRadiusMax, maxRadius))
-                }
-              }
-              Text { text: "Radius minimum: ${draftRadiusMin}"; style: small }
-              Slider {
-                value: draftRadiusMin
-                min: 0.5
-                max: maxRadiusMin
-                step: 0.5
-                onChange: {
-                  draftRadiusMin = value
-                  draftRadiusMax = max(value, min(draftRadiusMax, maxRadius))
-                }
-              }
-              Text { text: "Radius maximum: ${draftRadiusMax}"; style: small }
-              Slider { value: draftRadiusMax; min: draftRadiusMin; max: maxRadius; step: 0.5; onChange: draftRadiusMax = value }
-              Text { text: "COLOR"; style: label; color: accent }
-              Text { text: "Palette: ${draftPalette == 15 ? "Custom" : paletteNames[draftPalette]}"; style: small }
-              Slider { value: draftPalette; min: 0; max: 16; step: 1; onChange: draftPalette = value }
-              if draftPalette == 15 {
-                Text { text: "Gradient stops"; style: small }
-                Input {
-                  text: draftCustomGradient
-                  placeholder: "0:#ffffff,1:#000000"
-                  underline: false
-                  onChange: draftCustomGradient = value
-                }
-              }
-              Button {
-                text: draftTrueColor ? "24-bit color: on" : "256-color mode: on"
-                color: draftTrueColor ? accent : muted
-                onTap: draftTrueColor = !draftTrueColor
+            }
+            Button {
+              text: "delete"
+              color: muted
+              onTap: {
+                if s.name == loadedSave { showingSaved = false }
+                savesAt = (now ?? 0) + 2
+                run("n=$(printf '%s' ${sh(s.name)} | tr -c 'A-Za-z0-9._-' '_' | sed 's/^[._-]*//;s/[._-]*$//;s/__*/_/g' | cut -c1-40); rm -f -- \"$HOME/.cache/ternimal-saves/$n.ansi\" \"$HOME/.cache/ternimal-saves/$n.meta\" \"$HOME/.cache/ternimal-saves/$n.cmd\"")
               }
             }
           }
         }
+      }
+      if showingSaved {
+        Text { text: "Pause/resume works on a loaded creature too; shuffle, reset or Done returns to the live one."; style: small; color: muted }
+      }
+      } else if settingsTab == "Arena" {
+      Text { text: "ARENA"; style: label; color: accent }
+      Text { text: "Length minimum: ${draftLengthMin}"; style: small }
+      Slider {
+        value: draftLengthMin
+        min: 1
+        max: 100
+        step: 1
+        onChange: {
+          draftLengthMin = value
+          draftLengthMax = max(draftLengthMax, value)
+        }
+      }
+      Text { text: "Length maximum: ${draftLengthMax}"; style: small }
+      Slider { value: draftLengthMax; min: draftLengthMin; max: 100; step: 1; onChange: draftLengthMax = value }
+      Button {
+        text: draftAutoSize ? "Canvas: auto-fit" : "Canvas: manual size"
+        color: draftAutoSize ? accent : muted
+        onTap: draftAutoSize = !draftAutoSize
+      }
+      if draftAutoSize {
+        Text { text: "Matches the terminal area in this tile."; style: small; color: muted }
+      } else {
+        Text { text: "Width: ${draftWidth}"; style: small }
+        Slider { value: draftWidth; min: 20; max: 500; step: 1; onChange: draftWidth = value }
+        Text { text: "Height: ${draftHeight}"; style: small }
+        Slider { value: draftHeight; min: 20; max: 500; step: 2; onChange: draftHeight = value }
+        Text { text: "Ternimal allows width 1 to 500 and even height 2 to 500; below 20 the radius ternimal requires (>= 0.5) and the arena-size rule leave almost no valid padding/radius combinations, so 20 is the floor here. At play, manual size is also capped to this tile's terminal viewport, so even a 500-wide setting (or a shuffled one) always fits on screen."; style: small; color: muted }
+      }
+      } else if settingsTab == "Motion" {
+      Text { text: "MOTION"; style: label; color: accent }
+      Text { text: "Speed: ${draftSpeed}"; style: small }
+      Slider { value: draftSpeed; min: 0; max: 100; step: 1; onChange: draftSpeed = value }
+      Text { text: "Blocks per second, up to 100 here (0 holds the creature still)."; style: small; color: muted }
+      Text { text: "Frames per second: ${draftFps}"; style: small }
+      Slider { value: draftFps; min: 0.1; max: 600; step: 0.1; onChange: draftFps = value }
+      Row {
+        fill: width
+        align: center
+        Text { text: "Seed: ${draftSeed == 0 ? "Default" : fixed(draftSeed, 0)}"; style: small; weight: 1 }
+        Text {
+          text: "Shuffle"
+          color: accent
+          onTap: {
+            let picked = 1 + random(999999)
+            draftSeed = picked
+            draftSeedText = "${picked}"
+          }
+        }
+      }
+      Slider {
+        value: draftSeed
+        min: 0
+        max: 1000000
+        step: 1
+        onChange: {
+          draftSeed = value
+          draftSeedText = "${int(value)}"
+        }
+      }
+      Text { text: "Exact seed (ternimal takes any unsigned 32-bit number; 0 = Default above)"; style: small; color: muted }
+      Input {
+        text: draftSeedText
+        placeholder: "0 = Default, or e.g. 4294967295"
+        underline: false
+        onChange: draftSeedText = value
+        onSubmit: {
+          draftSeed = clamp(int(num(value, 0)), 0, 4294967295)
+          draftSeedText = "${fixed(draftSeed, 0)}"
+        }
+      }
+      } else if settingsTab == "Shape" {
+      Text { text: "SHAPE"; style: label; color: accent }
+      Text { text: "Base thickness: ${thickBaseEff}"; style: small }
+      Slider {
+        value: thickBaseEff
+        min: 0.5
+        max: 12
+        step: 0.5
+        onChange: {
+          draftThickness = value
+          if draftThicknessSpecClean != "" { draftThicknessSpec = thickCoeffRest != "" ? "${fixed(value, 1)},${thickCoeffRest}" : "${fixed(value, 1)}" }
+        }
+      }
+      Text { text: "Thickness shape presets"; style: small }
+      Flow {
+        fill: width
+        gap: 6
+        Text { text: "Constant"; padding: [10, 6]; radius: 14 * corners; bold: draftThicknessSpecClean == ""; color: draftThicknessSpecClean == "" ? foreground : muted; background: draftThicknessSpecClean == "" ? surface : transparent; onTap: draftThicknessSpec = "" }
+        Text { text: "Default worm"; padding: [10, 6]; radius: 14 * corners; bold: draftThicknessSpecClean == "4,1,3.5,0,0"; color: draftThicknessSpecClean == "4,1,3.5,0,0" ? foreground : muted; background: draftThicknessSpecClean == "4,1,3.5,0,0" ? surface : transparent; onTap: draftThicknessSpec = "4,1,3.5,0,0" }
+        Text { text: "Bulbous ends"; padding: [10, 6]; radius: 14 * corners; bold: draftThicknessSpecClean == bulbEndsSpec; color: draftThicknessSpecClean == bulbEndsSpec ? foreground : muted; background: draftThicknessSpecClean == bulbEndsSpec ? surface : transparent; onTap: draftThicknessSpec = bulbEndsSpec }
+        Text { text: "Bulbous head"; padding: [10, 6]; radius: 14 * corners; bold: draftThicknessSpecClean == bulbHeadSpec; color: draftThicknessSpecClean == bulbHeadSpec ? foreground : muted; background: draftThicknessSpecClean == bulbHeadSpec ? surface : transparent; onTap: draftThicknessSpec = bulbHeadSpec }
+        Text { text: "Anaconda"; padding: [10, 6]; radius: 14 * corners; bold: draftThicknessSpecClean == "1,4,1,0,0"; color: draftThicknessSpecClean == "1,4,1,0,0" ? foreground : muted; background: draftThicknessSpecClean == "1,4,1,0,0" ? surface : transparent; onTap: draftThicknessSpec = "1,4,1,0,0" }
+        Text { text: "Swarm"; padding: [10, 6]; radius: 14 * corners; bold: draftThicknessSpecClean == "0,4,19,0,0"; color: draftThicknessSpecClean == "0,4,19,0,0" ? foreground : muted; background: draftThicknessSpecClean == "0,4,19,0,0" ? surface : transparent; onTap: draftThicknessSpec = "0,4,19,0,0" }
+      }
+      Text { text: "Presets fill the coefficients box below. Bulbous ends swell both ends to the Base thickness above with the middle at about 70% of it; Bulbous head swells the head and tapers the tail to about 70%; Default worm is ternimal's own default profile. Tap a bulbous preset again after changing Base thickness to rescale it, or shape it with the wave sliders below."; style: small; color: muted }
+      Text { text: "SHAPE WAVE 1"; style: label; color: accent }
+      Text { text: "Amplitude: ${amp1}"; style: small }
+      Slider { value: amp1; min: -12; max: 12; step: 0.1; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(value, 2)},${fixed(freq1, 2)},${fixed(time1, 2)},${fixed(phase1, 2)}${thickTail1 != "" ? "," + thickTail1 : ""}" } }
+      Text { text: "Waves along body: ${freq1}"; style: small }
+      Slider { value: freq1; min: -20; max: 20; step: 0.25; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(value, 2)},${fixed(time1, 2)},${fixed(phase1, 2)}${thickTail1 != "" ? "," + thickTail1 : ""}" } }
+      Text { text: "Animation speed: ${time1}"; style: small }
+      Slider { value: time1; min: -10; max: 10; step: 0.1; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(freq1, 2)},${fixed(value, 2)},${fixed(phase1, 2)}${thickTail1 != "" ? "," + thickTail1 : ""}" } }
+      Text { text: "Phase: ${phase1}"; style: small }
+      Slider { value: phase1; min: -1; max: 1; step: 0.05; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(freq1, 2)},${fixed(time1, 2)},${fixed(value, 2)}${thickTail1 != "" ? "," + thickTail1 : ""}" } }
+      Text { text: "SHAPE WAVE 2"; style: label; color: accent }
+      Text { text: "Amplitude: ${amp2}"; style: small }
+      Slider { value: amp2; min: -12; max: 12; step: 0.1; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(freq1, 2)},${fixed(time1, 2)},${fixed(phase1, 2)},${fixed(value, 2)},${fixed(freq2, 2)},${fixed(time2, 2)},${fixed(phase2, 2)}${thickTail2 != "" ? "," + thickTail2 : ""}" } }
+      Text { text: "Waves along body: ${freq2}"; style: small }
+      Slider { value: freq2; min: -20; max: 20; step: 0.25; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(freq1, 2)},${fixed(time1, 2)},${fixed(phase1, 2)},${fixed(amp2, 2)},${fixed(value, 2)},${fixed(time2, 2)},${fixed(phase2, 2)}${thickTail2 != "" ? "," + thickTail2 : ""}" } }
+      Text { text: "Animation speed: ${time2}"; style: small }
+      Slider { value: time2; min: -10; max: 10; step: 0.1; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(freq1, 2)},${fixed(time1, 2)},${fixed(phase1, 2)},${fixed(amp2, 2)},${fixed(freq2, 2)},${fixed(value, 2)},${fixed(phase2, 2)}${thickTail2 != "" ? "," + thickTail2 : ""}" } }
+      Text { text: "Phase: ${phase2}"; style: small }
+      Slider { value: phase2; min: -1; max: 1; step: 0.05; onChange: { draftThicknessSpec = "${fixed(thickBaseEff, 2)},${fixed(amp1, 2)},${fixed(freq1, 2)},${fixed(time1, 2)},${fixed(phase1, 2)},${fixed(amp2, 2)},${fixed(freq2, 2)},${fixed(time2, 2)},${fixed(value, 2)}${thickTail2 != "" ? "," + thickTail2 : ""}" } }
+      Text { text: "Shape math: thickness at a point along the body = base + amplitude * sin(pi * (waves * offset + speed * time + phase)), summed over waves. Wave 2 starts at amplitude 0 (off) until you raise it. Presets set wave 1 — refine it here. The box below is the exact coefficients, for a third wave or values past the sliders."; style: small; color: muted }
+      Text { text: "Thickness coefficients (advanced)"; style: small }
+      Input {
+        text: draftThicknessSpec
+        placeholder: "blank = constant thickness above, or e.g. 4,1,3.5,0,0"
+        underline: false
+        onChange: draftThicknessSpec = value
+      }
+      if !draftThicknessOk {
+        Text { text: "Needs 1, 5, 9, 13... coefficients: a constant, then groups of amplitude, offset, time, phase."; style: small; color: red }
+      } else {
+        Text { text: "Full ternimal thickness function: a constant plus b*sin(pi*(c*offset + d*time + e)) per group; the constant plus amplitudes must be 0.5 to 1000. Blank uses the constant thickness above; spaces are ignored."; style: small; color: muted }
+      }
+      Text { text: "Padding: ${draftPadding}"; style: small }
+      Slider {
+        value: draftPadding
+        min: 0
+        max: maxPadding
+        step: 0.5
+        onChange: {
+          draftPadding = value
+          draftRadiusMin = min(draftRadiusMin, maxRadiusMin)
+          draftRadiusMax = max(draftRadiusMin, min(draftRadiusMax, maxRadius))
+        }
+      }
+      Text { text: "Radius minimum: ${draftRadiusMin}"; style: small }
+      Slider {
+        value: draftRadiusMin
+        min: 0.5
+        max: maxRadiusMin
+        step: 0.5
+        onChange: {
+          draftRadiusMin = value
+          draftRadiusMax = max(value, min(draftRadiusMax, maxRadius))
+        }
+      }
+      Text { text: "Radius maximum: ${draftRadiusMax}"; style: small }
+      Slider { value: draftRadiusMax; min: draftRadiusMin; max: maxRadius; step: 0.5; onChange: draftRadiusMax = value }
+      } else if settingsTab == "Color" {
+      Text { text: "COLOR"; style: label; color: accent }
+      Text { text: "Palette: ${draftPalette == 15 ? "Custom" : paletteNames[draftPalette]}"; style: small }
+      Flow {
+        fill: width
+        gap: 6
+        for pname, i in paletteNames {
+          Text {
+            text: pname
+            padding: [10, 6]
+            radius: 14 * corners
+            bold: draftPalette == i
+            color: draftPalette == i ? foreground : muted
+            background: draftPalette == i ? surface : transparent
+            onTap: {
+              draftPalette = i
+              if i != 15 { draftCustomGradient = i == 16 ? defaultGradient : gradients[i] }
+            }
+          }
+        }
+      }
+      Text { text: "Glow presets"; style: small }
+      Flow {
+        fill: width
+        gap: 6
+        Text { text: "Soft halo"; padding: [10, 6]; radius: 14 * corners; bold: draftPalette == 15 && draftCustomGradient == "0.12:#ffffff,0.55:#6aa8ff,1:#101030"; color: draftPalette == 15 && draftCustomGradient == "0.12:#ffffff,0.55:#6aa8ff,1:#101030" ? foreground : muted; background: draftPalette == 15 && draftCustomGradient == "0.12:#ffffff,0.55:#6aa8ff,1:#101030" ? surface : transparent; onTap: { draftCustomGradient = "0.12:#ffffff,0.55:#6aa8ff,1:#101030"; draftPalette = 15 } }
+        Text { text: "Bright core"; padding: [10, 6]; radius: 14 * corners; bold: draftPalette == 15 && draftCustomGradient == "0.4:#ffffff,0.65:#4d6fff,1:#161640"; color: draftPalette == 15 && draftCustomGradient == "0.4:#ffffff,0.65:#4d6fff,1:#161640" ? foreground : muted; background: draftPalette == 15 && draftCustomGradient == "0.4:#ffffff,0.65:#4d6fff,1:#161640" ? surface : transparent; onTap: { draftCustomGradient = "0.4:#ffffff,0.65:#4d6fff,1:#161640"; draftPalette = 15 } }
+        Text { text: "Neon outline"; padding: [10, 6]; radius: 14 * corners; bold: draftPalette == 15 && draftCustomGradient == "0:#070714,0.55:#0d2f4d,1:#59f7ff"; color: draftPalette == 15 && draftCustomGradient == "0:#070714,0.55:#0d2f4d,1:#59f7ff" ? foreground : muted; background: draftPalette == 15 && draftCustomGradient == "0:#070714,0.55:#0d2f4d,1:#59f7ff" ? surface : transparent; onTap: { draftCustomGradient = "0:#070714,0.55:#0d2f4d,1:#59f7ff"; draftPalette = 15 } }
+      }
+      Text { text: "Fine-tune stops (editing any of these switches to Custom)"; style: small; color: muted }
+      Text { text: "Core color (at the spine)"; style: small }
+      Row {
+        fill: width
+        gap: 8
+        align: center
+        Input {
+          text: gradCol0
+          weight: 1
+          placeholder: "#ffffff"
+          underline: false
+          onChange: {
+            draftCustomGradient = "${fixed(gradPos0, 2)}:${value},${fixed(gradPos1, 2)}:${gradCol1},1:${gradCol2}"
+            draftPalette = 15
+          }
+          onSubmit: {
+            let c = startsWith(value, "#") ? value : "#${value}"
+            draftCustomGradient = "${fixed(gradPos0, 2)}:${c},${fixed(gradPos1, 2)}:${gradCol1},1:${gradCol2}"
+            draftPalette = 15
+          }
+        }
+        Box { width: 30; height: 30; radius: 8 * corners; background: gradCol0Ok ? gradCol0 : transparent; border: 1; borderColor: border }
+      }
+      Text { text: "Glow core reach: ${fixed(gradPos0, 2)}"; style: small }
+      Slider {
+        value: gradPos0
+        min: 0
+        max: gradPos1
+        step: 0.01
+        onChange: {
+          draftCustomGradient = "${fixed(value, 2)}:${gradCol0},${fixed(gradPos1, 2)}:${gradCol1},1:${gradCol2}"
+          draftPalette = 15
+        }
+      }
+      Text { text: "Mid glow color"; style: small }
+      Row {
+        fill: width
+        gap: 8
+        align: center
+        Input {
+          text: gradCol1
+          weight: 1
+          placeholder: "#2626b3"
+          underline: false
+          onChange: {
+            draftCustomGradient = "${fixed(gradPos0, 2)}:${gradCol0},${fixed(gradPos1, 2)}:${value},1:${gradCol2}"
+            draftPalette = 15
+          }
+          onSubmit: {
+            let c = startsWith(value, "#") ? value : "#${value}"
+            draftCustomGradient = "${fixed(gradPos0, 2)}:${gradCol0},${fixed(gradPos1, 2)}:${c},1:${gradCol2}"
+            draftPalette = 15
+          }
+        }
+        Box { width: 30; height: 30; radius: 8 * corners; background: gradCol1Ok ? gradCol1 : transparent; border: 1; borderColor: border }
+      }
+      Text { text: "Glow falloff reaches: ${fixed(gradPos1, 2)}"; style: small }
+      Slider {
+        value: gradPos1
+        min: gradPos0
+        max: 1
+        step: 0.01
+        onChange: {
+          draftCustomGradient = "${fixed(gradPos0, 2)}:${gradCol0},${fixed(value, 2)}:${gradCol1},1:${gradCol2}"
+          draftPalette = 15
+        }
+      }
+      Text { text: "Edge (outline) color"; style: small }
+      Row {
+        fill: width
+        gap: 8
+        align: center
+        Input {
+          text: gradCol2
+          weight: 1
+          placeholder: "#4d1a4d"
+          underline: false
+          onChange: {
+            draftCustomGradient = "${fixed(gradPos0, 2)}:${gradCol0},${fixed(gradPos1, 2)}:${gradCol1},1:${value}"
+            draftPalette = 15
+          }
+          onSubmit: {
+            let c = startsWith(value, "#") ? value : "#${value}"
+            draftCustomGradient = "${fixed(gradPos0, 2)}:${gradCol0},${fixed(gradPos1, 2)}:${gradCol1},1:${c}"
+            draftPalette = 15
+          }
+        }
+        Box { width: 30; height: 30; radius: 8 * corners; background: gradCol2Ok ? gradCol2 : transparent; border: 1; borderColor: border }
+      }
+      Text { text: "Gradient stops (advanced, any number of stops)"; style: small }
+      Input {
+        text: draftCustomGradient
+        placeholder: "0:#ffffff,0.5:#2626b3,1:#4d1a4d"
+        underline: false
+        onChange: {
+          draftCustomGradient = value
+          draftPalette = 15
+        }
+      }
+      if !gradColsOk {
+        Text { text: "Colors must be full #rrggbb hex, e.g. #3b82f6 (pressing Enter adds the # for you)."; style: small; color: red }
+      }
+      Text { text: "Ternimal colors the body by distance from spine (0) to outline (1): the core color fills solid up to Glow core reach, blends to the mid color by Glow falloff, then to the edge. Overall glow width is the body's Thickness in Shape — bulbous ends widen the glow at both ends, and the reach/falloff sliders set what share of that width glows bright."; style: small; color: muted }
+      Button {
+        text: draftTrueColor ? "24-bit color: on" : "256-color mode: on"
+        color: draftTrueColor ? accent : muted
+        onTap: draftTrueColor = !draftTrueColor
+      }
       }
     }
   }

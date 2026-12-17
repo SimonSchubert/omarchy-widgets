@@ -1,0 +1,374 @@
+app "atom trap" {
+  meta { owl: 21; description: "Trap the bouncing atoms: build walls, capture over 75% of the chamber and beat the clock. With the rules of the Windows 95 classic"; version: "1.3"; license: "MIT"; category: "games" }
+  // The Windows 95 game, played the original way, in this launcher's own look (no sound effects):
+  // atoms bounce at 45 degrees; a wall grows both ways from where you tap, red one way and blue the
+  // other, and more than one wall can be growing at once. An atom touching a growing half destroys
+  // that half and costs a life; a half that anchored first stays as a partial wall. A wall that
+  // anchors on both sides captures every ball-free area it seals. The level ends when more than
+  // 75 percent (421 of 560 squares) is captured. Atoms at a level: level+1 (50 from level 49, which
+  // then repeats). Each level starts with 3 lives; an atom touching a growing wall costs one at once,
+  // and losing all 3 ends the game. Time Left is in tenths of a second: 1500 at
+  // level 1, alternating +300/+200 per level, at the same rate on Slow (the balls and walls move at
+  // half speed instead). Fast scoring per captured square is atoms+5, halved on Slow; the 80 and 90
+  // percent space bonuses and the lives bonus use the speed in force on the final wall.
+  // The chamber is the original 28x20 turned to 20x28 so it fills a portrait phone.
+  // Controls: tap the chamber to build a wall there, drag to aim the wallbuilder, and use the
+  // Orientation button (the old right-click) to switch between horizontal and vertical.
+  title: ""
+  statusBar: false
+  edge: true
+  fps: mode == "play" && !paused ? 60 : mode == "clear" ? 30 : 5
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#0a0a0a"/>
+    <rect x="26" y="26" width="204" height="204" fill="#8a8a8a" stroke="#2b2b2b" stroke-width="6"/>
+    <path d="M52 26v204M78 26v204M104 26v204M130 26v204M156 26v204M182 26v204M208 26v204M26 52h204M26 78h204M26 104h204M26 130h204M26 156h204M26 182h204M26 208h204" stroke="#4a4a4a" stroke-width="3"/>
+    <path d="M128 26v204" stroke="#0000e0" stroke-width="12"/>
+    <path d="M26 128h102" stroke="#e00000" stroke-width="12"/>
+    <circle cx="168" cy="92" r="34" fill="#e00000" stroke="#600000" stroke-width="5"/>
+    <path d="M146 74a30 30 0 0 1 8-14" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
+    <circle cx="98" cy="176" r="30" fill="#e00000" stroke="#600000" stroke-width="5"/>
+    <path d="M79 160a26 26 0 0 1 8-12" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round"/>
+  </svg>"""
+
+  state mode = "play"
+  state level = 1
+  state score = 0
+  state best = 0 persist
+  state lives = 3
+  state timeLeft = 1500
+  state grid = range(560).map(i => 0)
+  state balls = range(2).map(i => {x: 1.5 + random() * 17, y: 1.5 + random() * 25, sx: random() < 0.5 ? -1 : 1, sy: random() < 0.5 ? -1 : 1})
+  state walls = []
+  state nextWallId = 0
+  state bfsOn = false
+  state bfsVis = []
+  state bfsId = -1
+  state orient = "h"
+  state curC = 10
+  state curR = 14
+  state fast = true
+  state paused = false
+  state handledTap = false
+  state gt = 0
+  state animT = 0
+  state hitAt = -10
+  state clearAt = 0
+  state overAt = -10
+  state overWhy = ""
+  state bonus80 = 0
+  state bonus90 = 0
+  state bonusLives = 0
+  state bonusTime = 0
+  state bonusTotal = 0
+  state still = false
+
+  let COLS = 20
+  let ROWS = 28
+  let NCELLS = COLS * ROWS
+  let W = screenWidth ?? 400
+  let H = screenHeight ?? 800
+  let TOPIN = screenTop ?? 0
+  let HUDY = TOPIN + 22
+  let HUDSIZE = W < 400 ? 13 : 16
+  let CY = TOPIN + 48
+  let CELL = max(8, min((W - 16) / COLS, (H - CY - 205 - (screenInset ?? 0)) / ROWS))
+  let CHW = COLS * CELL
+  let CHH = ROWS * CELL
+  let CX = (W - CHW) / 2
+  let CBOT = CY + CHH
+  let AREAY = CBOT + 20
+  let CTOP = CBOT + 40
+  let BTNH = 36
+  let BTNROW = 44
+  let RAD = 0.42
+  let atomsNow = level >= 49 ? 50 : level + 1
+  let cellPts = fast ? atomsNow + 5 : (atomsNow + 5) / 2
+  let ballSpeed = fast ? 9 : 4.5
+  let wallSpeed = fast ? 18 : 9
+  let captured = count(grid, v => v == 1)
+  let pct = floor(captured * 100 / NCELLS)
+  let BTNW = (W - 24) / 2
+  let BUTTONS = [
+    {id: "orient", label: orient == "v" ? "Vertical" : "Horizontal", x: 8, y: CTOP, w: BTNW, h: BTNH, active: false},
+    {id: "pause", label: paused ? "Resume" : "Pause", x: 16 + BTNW, y: CTOP, w: BTNW, h: BTNH, active: paused},
+    {id: "speed", label: fast ? "Fast" : "Slow", x: 8, y: CTOP + BTNROW, w: BTNW, h: BTNH, active: !fast},
+    {id: "new", label: "New Game", x: 16 + BTNW, y: CTOP + BTNROW, w: BTNW, h: BTNH, active: false}
+  ]
+  let PNW = min(W - 24, 340)
+  let PNX = (W - PNW) / 2
+  let PNH = 238
+  let PNY = CY + clamp((CHH - PNH) / 2, 8, 220)
+  let OVERBTN = {x: W / 2 - 75, y: PNY + PNH - 50, w: 150, h: 34}
+
+  every frame {
+    if !still {
+      gt = gt + dt
+      if mode == "clear" {
+        if gt - clearAt > 1.8 {
+          level = level >= 49 ? 49 : level + 1
+          let na = level >= 49 ? 50 : level + 1
+          grid = range(COLS * ROWS).map(i => 0)
+          lives = 3
+          timeLeft = (level % 2 == 0) ? 1800 + (floor(level / 2) - 1) * 500 : 1500 + floor(level / 2) * 500
+          balls = range(na).map(i => {x: 1.5 + random() * (COLS - 3), y: 1.5 + random() * (ROWS - 3), sx: random() < 0.5 ? -1 : 1, sy: random() < 0.5 ? -1 : 1})
+          walls = []
+          bfsOn = false
+          paused = false
+          hitAt = -10
+          mode = "play"
+        }
+      } else if mode == "play" && !paused {
+        animT = animT + dt
+        timeLeft = timeLeft - 10 * dt
+        if timeLeft <= 0 {
+          timeLeft = 0
+          mode = "over"
+          overAt = gt
+          overWhy = "You ran out of time!"
+          walls = []
+          bfsOn = false
+          best = max(best, round(score))
+        } else {
+          // every growing wall grows on, on both sides
+          walls = walls.map(w => merge(w, {
+            neg: (!w.negDone && !w.negHit) ? min(w.maxNeg, w.neg + wallSpeed * dt) : w.neg,
+            pos: (!w.posDone && !w.posHit) ? min(w.maxPos, w.pos + wallSpeed * dt) : w.pos,
+            nh: false, ph: false
+          }))
+          if len(balls) > 0 {
+            let steps = clamp(ceil(ballSpeed * dt / 0.18), 1, 8)
+            let sd = dt / steps
+            balls = reduce(range(steps),(bs,s)=>bs.map(b=>merge(b,{x:b.sx>0 ? ((floor((b.x + b.sx*ballSpeed*sd) + RAD)<0 || floor((b.x + b.sx*ballSpeed*sd) + RAD)>=COLS || grid[clamp(floor(b.y-RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) + RAD),0,COLS-1)]==1 || grid[clamp(floor(b.y+RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) + RAD),0,COLS-1)]==1) ? floor((b.x + b.sx*ballSpeed*sd) + RAD)-RAD-0.002 : (b.x + b.sx*ballSpeed*sd)) : ((floor((b.x + b.sx*ballSpeed*sd) - RAD)<0 || floor((b.x + b.sx*ballSpeed*sd) - RAD)>=COLS || grid[clamp(floor(b.y-RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) - RAD),0,COLS-1)]==1 || grid[clamp(floor(b.y+RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) - RAD),0,COLS-1)]==1) ? floor((b.x + b.sx*ballSpeed*sd) - RAD)+1+RAD+0.002 : (b.x + b.sx*ballSpeed*sd)),sx:b.sx>0 ? ((floor((b.x + b.sx*ballSpeed*sd) + RAD)<0 || floor((b.x + b.sx*ballSpeed*sd) + RAD)>=COLS || grid[clamp(floor(b.y-RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) + RAD),0,COLS-1)]==1 || grid[clamp(floor(b.y+RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) + RAD),0,COLS-1)]==1) ? -1 : 1) : ((floor((b.x + b.sx*ballSpeed*sd) - RAD)<0 || floor((b.x + b.sx*ballSpeed*sd) - RAD)>=COLS || grid[clamp(floor(b.y-RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) - RAD),0,COLS-1)]==1 || grid[clamp(floor(b.y+RAD),0,ROWS-1)*COLS+clamp(floor((b.x + b.sx*ballSpeed*sd) - RAD),0,COLS-1)]==1) ? 1 : -1)})).map(b=>merge(b,{y:b.sy>0 ? ((floor((b.y + b.sy*ballSpeed*sd) + RAD)<0 || floor((b.y + b.sy*ballSpeed*sd) + RAD)>=ROWS || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) + RAD),0,ROWS-1)*COLS+clamp(floor(b.x-RAD),0,COLS-1)]==1 || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) + RAD),0,ROWS-1)*COLS+clamp(floor(b.x+RAD),0,COLS-1)]==1) ? floor((b.y + b.sy*ballSpeed*sd) + RAD)-RAD-0.002 : (b.y + b.sy*ballSpeed*sd)) : ((floor((b.y + b.sy*ballSpeed*sd) - RAD)<0 || floor((b.y + b.sy*ballSpeed*sd) - RAD)>=ROWS || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) - RAD),0,ROWS-1)*COLS+clamp(floor(b.x-RAD),0,COLS-1)]==1 || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) - RAD),0,ROWS-1)*COLS+clamp(floor(b.x+RAD),0,COLS-1)]==1) ? floor((b.y + b.sy*ballSpeed*sd) - RAD)+1+RAD+0.002 : (b.y + b.sy*ballSpeed*sd)),sy:b.sy>0 ? ((floor((b.y + b.sy*ballSpeed*sd) + RAD)<0 || floor((b.y + b.sy*ballSpeed*sd) + RAD)>=ROWS || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) + RAD),0,ROWS-1)*COLS+clamp(floor(b.x-RAD),0,COLS-1)]==1 || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) + RAD),0,ROWS-1)*COLS+clamp(floor(b.x+RAD),0,COLS-1)]==1) ? -1 : 1) : ((floor((b.y + b.sy*ballSpeed*sd) - RAD)<0 || floor((b.y + b.sy*ballSpeed*sd) - RAD)>=ROWS || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) - RAD),0,ROWS-1)*COLS+clamp(floor(b.x-RAD),0,COLS-1)]==1 || grid[clamp(floor((b.y + b.sy*ballSpeed*sd) - RAD),0,ROWS-1)*COLS+clamp(floor(b.x+RAD),0,COLS-1)]==1) ? 1 : -1)})),balls)
+          }
+          // atoms touching a growing half: that half is destroyed, one life per half
+          walls = walls.map(w => merge(w, {
+            nh: !w.negDone && !w.negHit && any(balls, b => (!w.negDone && !w.negHit && (w.o=="v" ? b.y<=w.at0+0.5 : b.x<=w.at0+0.5) && ((b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))*(b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))+(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))*(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))<RAD*RAD))),
+            ph: !w.posDone && !w.posHit && any(balls, b => (!w.posDone && !w.posHit && (w.o=="v" ? b.y>w.at0+0.5 : b.x>w.at0+0.5) && ((b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))*(b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))+(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))*(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))<RAD*RAD)))
+          }))
+          let hitCount = sum(walls.map(w => (w.nh ? 1 : 0) + (w.ph ? 1 : 0)))
+          if hitCount > 0 {
+            lives = lives - hitCount
+            hitAt = gt
+            balls = reduce(walls, (bs, w) => (w.nh || w.ph) ? bs.map(b => ((!w.negDone && !w.negHit && (w.o=="v" ? b.y<=w.at0+0.5 : b.x<=w.at0+0.5) && ((b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))*(b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))+(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))*(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))<RAD*RAD)) || (!w.posDone && !w.posHit && (w.o=="v" ? b.y>w.at0+0.5 : b.x>w.at0+0.5) && ((b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))*(b.x-clamp(b.x, w.o=="v" ? w.ln : w.at0+0.5-w.neg, w.o=="v" ? w.ln+1 : w.at0+0.5))+(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))*(b.y-clamp(b.y, w.o=="v" ? w.at0+0.5-w.neg : w.ln, w.o=="v" ? w.at0+0.5 : w.ln+1))<RAD*RAD))) ? (w.o=="v" ? (b.y<=w.at0+0.5 ? (b.y<w.at0+0.5-w.neg ? merge(b,{y:w.at0+0.5-w.neg-RAD-0.02,sy:-1}) : merge(b,{x:b.x<w.ln+0.5 ? w.ln-RAD-0.02 : w.ln+1+RAD+0.02,sx:-b.sx})) : (b.y>w.at0+0.5+w.pos ? merge(b,{y:w.at0+0.5+w.pos+RAD+0.02,sy:1}) : merge(b,{x:b.x<w.ln+0.5 ? w.ln-RAD-0.02 : w.ln+1+RAD+0.02,sx:-b.sx}))) : (b.x<=w.at0+0.5 ? (b.x<w.at0+0.5-w.neg ? merge(b,{x:w.at0+0.5-w.neg-RAD-0.02,sx:-1}) : merge(b,{y:b.y<w.ln+0.5 ? w.ln-RAD-0.02 : w.ln+1+RAD+0.02,sy:-b.sy})) : (b.x>w.at0+0.5+w.pos ? merge(b,{x:w.at0+0.5+w.pos+RAD+0.02,sx:1}) : merge(b,{y:b.y<w.ln+0.5 ? w.ln-RAD-0.02 : w.ln+1+RAD+0.02,sy:-b.sy})))) : b) : bs, balls)
+            walls = walls.map(w => merge(w, {negHit: w.negHit || w.nh, posHit: w.posHit || w.ph}))
+          }
+          // halves that reached their anchor become wall squares at once
+          let anyReady = any(walls, w => (!w.negDone && !w.negHit && w.neg>=w.maxNeg-0.0001) || (!w.posDone && !w.posHit && w.pos>=w.maxPos-0.0001))
+          let delta = sum(walls.map(w => ((!w.negDone && !w.negHit && w.neg>=w.maxNeg-0.0001) ? w.at0 - w.limNeg + 1 : 0) + ((!w.posDone && !w.posHit && w.pos>=w.maxPos-0.0001) ? w.limPos - w.at0 - ((w.negDone || (!w.negDone && !w.negHit && w.neg>=w.maxNeg-0.0001)) ? 1 : 0) : 0)))
+          if anyReady {
+            grid = reduce(walls, (g, w) => ((!w.negDone && !w.negHit && w.neg>=w.maxNeg-0.0001) && (!w.posDone && !w.posHit && w.pos>=w.maxPos-0.0001)) ? reduce(range(w.at0,w.limPos),(gg,k)=>set(gg,(w.o=="v" ? k*COLS+w.ln : w.ln*COLS+k),1),reduce(range(w.limNeg,w.at0+1),(gg,k)=>set(gg,(w.o=="v" ? k*COLS+w.ln : w.ln*COLS+k),1),g)) : (!w.negDone && !w.negHit && w.neg>=w.maxNeg-0.0001) ? reduce(range(w.limNeg,w.at0+1),(gg,k)=>set(gg,(w.o=="v" ? k*COLS+w.ln : w.ln*COLS+k),1),g) : (!w.posDone && !w.posHit && w.pos>=w.maxPos-0.0001) ? reduce(range(w.at0,w.limPos),(gg,k)=>set(gg,(w.o=="v" ? k*COLS+w.ln : w.ln*COLS+k),1),g) : g, grid)
+            score = score + delta * cellPts
+          }
+          walls = walls.map(w => merge(w, {negDone: w.negDone || (!w.negDone && !w.negHit && w.neg>=w.maxNeg-0.0001), posDone: w.posDone || (!w.posDone && !w.posHit && w.pos>=w.maxPos-0.0001), nh: false, ph: false}))
+          // walls resolved by a hit (not both sides anchored) leave their anchored halves behind
+          walls = walls.filter(w => !((w.negDone || w.negHit) && (w.posDone || w.posHit) && !(w.negDone && w.posDone)))
+          // a wall anchored on both sides captures what it sealed: flood-fill from the atoms,
+          // a couple of scanline passes a frame until a pass changes nothing (the sealed
+          // area cannot change under it meanwhile, so the result is the same as at once)
+          let doneWalls = walls.filter(w => w.negDone && w.posDone)
+          if !bfsOn && len(doneWalls) > 0 {
+            let seeds = balls.map(b => clamp(floor(b.y), 0, ROWS - 1) * COLS + clamp(floor(b.x), 0, COLS - 1))
+            bfsVis = reduce(seeds, (v, s) => set(v, s, true), grid.map(v => v == 1))
+            bfsId = doneWalls[0].id
+            bfsOn = true
+          }
+          if bfsOn {
+            let before = count(bfsVis, v => v == true)
+            let steppedVis = reduce(range(len(balls) > 25 ? 1 : 2), (v,step)=>range(COLS * ROWS).map(i => v[i] || grid[i] == 1 || (i >= COLS && v[i - COLS] && grid[i - COLS] == 0) || (i % COLS > 0 && v[i - 1] && grid[i - 1] == 0) || (i % COLS < COLS - 1 && v[i + 1] && grid[i + 1] == 0) || (i < COLS * ROWS - COLS && v[i + COLS] && grid[i + COLS] == 0)), bfsVis)
+            bfsVis = steppedVis
+            if count(steppedVis, v => v == true) == before {
+              let fresh = range(COLS * ROWS).filter(i => grid[i] == 0 && !steppedVis[i])
+              if len(fresh) > 0 {
+                grid = range(COLS * ROWS).map(i => (grid[i] == 0 && !steppedVis[i]) ? 1 : grid[i])
+                score = score + len(fresh) * cellPts
+              }
+              walls = walls.filter(w => w.id != bfsId)
+              bfsOn = false
+              let capNow = count(grid, v => v == 1)
+              if capNow > 420 {
+                let sf = fast ? 1 : 0.5
+                let c80 = clamp(capNow - 448, 0, 56)
+                let c90 = clamp(capNow - 504, 0, 56)
+                bonus80 = round(c80 / 56 * (3000 + 500 * level) * sf)
+                bonus90 = round(c90 / 56 * (9000 + 1500 * level) * sf)
+                bonusLives = round(lives * (1500 + 250 * level) * sf)
+                bonusTime = floor(max(timeLeft, 0))
+                bonusTotal = bonus80 + bonus90 + bonusLives + bonusTime
+                score = score + bonusTotal
+                walls = []
+                mode = "clear"
+                clearAt = gt
+              }
+            }
+          }
+          if lives <= 0 && mode == "play" {
+            mode = "over"
+            overAt = gt
+            overWhy = "The atoms destroyed your walls!"
+            walls = []
+            bfsOn = false
+            best = max(best, round(score))
+          }
+        }
+      }
+    }
+  }
+
+  Box {
+    fill: true
+    background: background
+    Canvas {
+      fill: true
+      ripple: false
+      rect(0, 0, W, H, fill: background)
+      // score row
+      text("Lives: ${lives}", 10, HUDY, size: HUDSIZE, align: start, color: foreground, bold: true)
+      text("Score: ${round(score)}", W / 2, HUDY, size: HUDSIZE, align: center, color: foreground, bold: true)
+      text("Time: ${floor(timeLeft)}", W - 10, HUDY, size: HUDSIZE, align: end, color: foreground, bold: true)
+      // chamber: one grey field and its grid, then the captured squares in black over it
+      rect(CX, CY, CHW, CHH, fill: #878787)
+      for c in range(COLS + 1) {
+        line(CX + c * CELL, CY, CX + c * CELL, CY + CHH, stroke: #303030, width: 1)
+      }
+      for r in range(ROWS + 1) {
+        line(CX, CY + r * CELL, CX + CHW, CY + r * CELL, stroke: #303030, width: 1)
+      }
+      for i in range(COLS * ROWS) {
+        if grid[i] == 1 { rect(CX + (i % COLS) * CELL, CY + floor(i / COLS) * CELL, CELL, CELL, fill: #000000) }
+      }
+      rect(CX - 2, CY - 2, CHW + 4, CHH + 4, stroke: border, width: 2)
+      if gt - hitAt < 0.3 {
+        rect(CX - 3, CY - 3, CHW + 6, CHH + 6, stroke: alpha(#ff0000, clamp(1 - (gt - hitAt) / 0.3, 0, 1)), width: 3)
+      }
+      // growing walls: red one way, blue the other
+      for w in walls {
+        if w.o == "v" {
+          let ox = CX + (w.ln + 0.5) * CELL
+          let oy = CY + (w.at0 + 0.5) * CELL
+          if !w.negDone && !w.negHit { line(ox, CY + (w.at0 + 0.5 - w.neg) * CELL, ox, oy, stroke: #ff0000, width: max(3, CELL * 0.32)) }
+          if !w.posDone && !w.posHit { line(ox, oy, ox, CY + (w.at0 + 0.5 + w.pos) * CELL, stroke: #0000ff, width: max(3, CELL * 0.32)) }
+          circle(ox, oy, 3, fill: #ffffff, stroke: #000000, width: 1)
+        } else {
+          let ox2 = CX + (w.at0 + 0.5) * CELL
+          let oy2 = CY + (w.ln + 0.5) * CELL
+          if !w.negDone && !w.negHit { line(CX + (w.at0 + 0.5 - w.neg) * CELL, oy2, ox2, oy2, stroke: #ff0000, width: max(3, CELL * 0.32)) }
+          if !w.posDone && !w.posHit { line(ox2, oy2, CX + (w.at0 + 0.5 + w.pos) * CELL, oy2, stroke: #0000ff, width: max(3, CELL * 0.32)) }
+          circle(ox2, oy2, 3, fill: #ffffff, stroke: #000000, width: 1)
+        }
+      }
+      // wallbuilder cursor: a double-headed arrow
+      if mode == "play" {
+        let ccx = CX + (curC + 0.5) * CELL
+        let ccy = CY + (curR + 0.5) * CELL
+        let cvalid = grid[curR * COLS + curC] == 0
+        let ccol = cvalid ? #000000 : #ff0000
+        if orient == "v" {
+          line(ccx, ccy - CELL * 0.85, ccx, ccy + CELL * 0.85, stroke: #ffffff, width: 5)
+          line(ccx, ccy - CELL * 0.85, ccx, ccy + CELL * 0.85, stroke: ccol, width: 2)
+          path([[ccx - 4, ccy - CELL * 0.85 + 6], [ccx + 4, ccy - CELL * 0.85 + 6], [ccx, ccy - CELL * 0.85 - 2]], closed: true, fill: ccol)
+          path([[ccx - 4, ccy + CELL * 0.85 - 6], [ccx + 4, ccy + CELL * 0.85 - 6], [ccx, ccy + CELL * 0.85 + 2]], closed: true, fill: ccol)
+        } else {
+          line(ccx - CELL * 0.85, ccy, ccx + CELL * 0.85, ccy, stroke: #ffffff, width: 5)
+          line(ccx - CELL * 0.85, ccy, ccx + CELL * 0.85, ccy, stroke: ccol, width: 2)
+          path([[ccx - CELL * 0.85 + 6, ccy - 4], [ccx - CELL * 0.85 + 6, ccy + 4], [ccx - CELL * 0.85 - 2, ccy]], closed: true, fill: ccol)
+          path([[ccx + CELL * 0.85 - 6, ccy - 4], [ccx + CELL * 0.85 - 6, ccy + 4], [ccx + CELL * 0.85 + 2, ccy]], closed: true, fill: ccol)
+        }
+      }
+      // atoms
+      for b, i in balls {
+        let bx = CX + b.x * CELL
+        let by = CY + b.y * CELL
+        let br = RAD * CELL
+        circle(bx, by, br, fill: #d40000, stroke: #4d0000, width: 1)
+        arc(bx, by, br * 0.78, animT * 260 + i * 137, 58, stroke: #ffffff, width: max(1.5, CELL * 0.13), cap: round)
+        circle(bx - br * 0.38, by - br * 0.42, br * 0.15, fill: #ffffff)
+      }
+      if mode == "play" && paused {
+        rect(CX, CY + CHH / 2 - 34, CHW, 68, fill: alpha(background, 0.75))
+        text("Paused", W / 2, CY + CHH / 2 - 6, size: 24, align: center, color: foreground, bold: true)
+        text("tap Resume below", W / 2, CY + CHH / 2 + 20, size: 12, align: center, color: muted)
+      }
+      text("Area Cleared: ${pct}%", W / 2, AREAY, size: 15, align: center, color: foreground, bold: true)
+      for btn in BUTTONS {
+        rect(btn.x, btn.y, btn.w, btn.h, fill: btn.active ? alpha(accent, 0.35) : surface, stroke: border, width: 1, radius: 8 * corners)
+        text(btn.label, btn.x + btn.w / 2, btn.y + btn.h / 2 + 1, size: 13, align: center, color: foreground, bold: true)
+      }
+      text("Level ${level} · ${atomsNow} atoms", W / 2, CTOP + 2 * BTNROW + 12, size: 11, align: center, color: muted)
+      text("Tap chamber to build · drag to aim", W / 2, CTOP + 2 * BTNROW + 28, size: 11, align: center, color: muted)
+      // level complete
+      if mode == "clear" {
+        rect(CX, CY, CHW, CHH, fill: alpha(background, 0.72))
+        text("Level ${level} complete", W / 2, CY + CHH / 2 - 52, size: 24, align: center, color: accent, bold: true)
+        text("Area cleared: ${pct}%  (${captured} of 560 squares)", W / 2, CY + CHH / 2 - 18, size: 14, align: center, color: foreground)
+        text("Space bonuses: +${bonus80 + bonus90}   Lives bonus: +${bonusLives}", W / 2, CY + CHH / 2 + 8, size: 14, align: center, color: foreground)
+        text("Time bonus: +${bonusTime}   Total bonus: +${bonusTotal}", W / 2, CY + CHH / 2 + 32, size: 14, align: center, color: foreground)
+      }
+      // game over
+      if mode == "over" {
+        rect(PNX, PNY, PNW, PNH, fill: surface, stroke: border, width: 1, radius: 10 * corners)
+        text("Game Over", W / 2, PNY + 52, size: 24, align: center, color: red, bold: true)
+        text(overWhy, W / 2, PNY + 84, size: 13, align: center, color: foreground)
+        text("Score: ${round(score)}", W / 2, PNY + 116, size: 18, align: center, color: foreground, bold: true)
+        text("Best: ${best}    Level reached: ${level}", W / 2, PNY + 144, size: 13, align: center, color: muted)
+        rect(OVERBTN.x, OVERBTN.y, OVERBTN.w, OVERBTN.h, fill: surface, stroke: border, width: 1, radius: 8 * corners)
+        text("New Game", OVERBTN.x + OVERBTN.w / 2, OVERBTN.y + OVERBTN.h / 2 + 1, size: 14, align: center, color: foreground, bold: true)
+      }
+
+      onPress: {
+        if mode == "play" && x >= CX && x < CX + CHW && y >= CY && y < CY + CHH {
+          curC = clamp(floor((x - CX) / CELL), 0, COLS - 1)
+          curR = clamp(floor((y - CY) / CELL), 0, ROWS - 1)
+        }
+      }
+      onDrag: {
+        if mode == "play" && x >= CX && x < CX + CHW && y >= CY && y < CY + CHH {
+          curC = clamp(floor((x - CX) / CELL), 0, COLS - 1)
+          curR = clamp(floor((y - CY) / CELL), 0, ROWS - 1)
+        }
+      }
+      onTap: {
+        handledTap = false
+        if !handledTap && mode == "over" && x >= OVERBTN.x && x < OVERBTN.x + OVERBTN.w && y >= OVERBTN.y && y < OVERBTN.y + OVERBTN.h {
+          level = 1; score = 0; lives = 3; timeLeft = 1500
+          grid = range(COLS * ROWS).map(i => 0)
+          balls = range(2).map(i => {x: 1.5 + random() * (COLS - 3), y: 1.5 + random() * (ROWS - 3), sx: random() < 0.5 ? -1 : 1, sy: random() < 0.5 ? -1 : 1})
+          walls = []; bfsOn = false; paused = false; mode = "play"; orient = "h"; curC = 10; curR = 14; hitAt = -10
+          bonus80 = 0; bonus90 = 0; bonusLives = 0; bonusTime = 0; bonusTotal = 0
+          handledTap = true
+        }
+        if !handledTap {
+          let btn = BUTTONS.find(b => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)
+          if btn != null {
+            if btn.id == "orient" {
+              orient = orient == "v" ? "h" : "v"
+            } else if btn.id == "pause" {
+              if mode == "play" { paused = !paused }
+            } else if btn.id == "speed" {
+              fast = !fast
+            } else if btn.id == "new" {
+              level = 1; score = 0; lives = 3; timeLeft = 1500
+              grid = range(COLS * ROWS).map(i => 0)
+              balls = range(2).map(i => {x: 1.5 + random() * (COLS - 3), y: 1.5 + random() * (ROWS - 3), sx: random() < 0.5 ? -1 : 1, sy: random() < 0.5 ? -1 : 1})
+              walls = []; bfsOn = false; paused = false; mode = "play"; orient = "h"; curC = 10; curR = 14; hitAt = -10
+              bonus80 = 0; bonus90 = 0; bonusLives = 0; bonusTime = 0; bonusTotal = 0
+            }
+            handledTap = true
+          }
+        }
+        if !handledTap && mode == "play" && x >= CX && x < CX + CHW && y >= CY && y < CY + CHH {
+          curC = clamp(floor((x - CX) / CELL), 0, COLS - 1)
+          curR = clamp(floor((y - CY) / CELL), 0, ROWS - 1)
+          if !paused && len(walls) < 8 && grid[curR * COLS + curC] == 0 {
+            let upA = range(orient == "v" ? curR : curC).map(k => (orient == "v" ? curR : curC) - 1 - k).find(a => (orient == "v" ? grid[a * COLS + curC] : grid[curR * COLS + a]) == 1)
+            let dnA = range(orient == "v" ? ROWS - 1 - curR : COLS - 1 - curC).map(k => (orient == "v" ? curR : curC) + 1 + k).find(a => (orient == "v" ? grid[a * COLS + curC] : grid[curR * COLS + a]) == 1)
+            let limNeg = upA == null ? 0 : upA + 1
+            let limPos = dnA == null ? (orient == "v" ? ROWS : COLS) : dnA
+            walls = walls + [{id: nextWallId, o: orient, ln: orient == "v" ? curC : curR, at0: orient == "v" ? curR : curC, neg: 0, pos: 0, limNeg: limNeg, limPos: limPos, maxNeg: (orient == "v" ? curR : curC) + 0.5 - limNeg, maxPos: limPos - ((orient == "v" ? curR : curC) + 0.5), negDone: false, posDone: false, negHit: false, posHit: false, nh: false, ph: false}]
+            nextWallId = nextWallId + 1
+          }
+          handledTap = true
+        }
+      }
+    }
+  }
+}

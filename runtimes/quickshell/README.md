@@ -28,10 +28,16 @@ Quickshell draws everything; `Owl.js` decides what. Each widget is compiled
 once, its sources update values, and only a render tree of plain objects
 reaches QML, so a source that changes a number redraws that number. Sources
 run only while the widget is shown (`active`). An animated widget draws on a
-clock at the host's `frameRate`, and the clock runs only while something on
+clock at its own `fps`, up to the host's `frameRate`, and the clock runs only while something on
 screen reads `time` -- the tree, or a Canvas's drawing -- so a player's bars
 cost nothing while nothing plays. A Canvas whose drawing doesn't read `time`
-is not painted again by the clock.
+is not painted again by the clock. One that does is drawn once a
+frame, whatever else the frame changed.
+
+A `let` is kept until something it was made from changes: a state, a source,
+`time`, or the tile and the wall clock, which any change has asked again. A
+game that moves one state every frame doesn't work its tables and meshes out
+again with it.
 
 ## Embedding it
 
@@ -60,7 +66,7 @@ launcher's long-press editing.
 
 `OwlHost` is where a shell differs: fonts, the scale (`dp`), where persisted
 state lives, how `terminal()`/`app()`/`url()`/`launcher()` start things, what
-`android.media` reads (MPRIS by default), how many frames a second an
+`android.media` reads (MPRIS by default), the most frames a second an
 animated widget draws (`frameRate`, 30), and a hook for an on-screen keyboard.
 
 ## How faithful it is
@@ -71,8 +77,14 @@ compiler and evaluator and `Owl.js` walk the same widgets with the same data
 and must print the same bytes -- every store widget and face, with and without
 data, and a few hundred expressions chosen to break a port -- and `owl check`
 and `Owl.js` must accept and reject the same files with the same messages,
-those and the one-rule files in `test/cases/`. CI runs it on every change to
+those and the one-rule files in `test/cases/`. It also takes every file through
+made-up changes (`test/replay.js`), where the `let`s kept between them must give
+what working them all out again does. CI runs it on every change to
 this folder or to the jar.
+
+`test/bench.sh <commit>` says how fast the working tree draws every store widget
+and face against that commit, in Quickshell itself, offscreen, and whether the
+pictures are the same.
 
 The renderer follows the launcher's (`widgets/render/Render.kt` in
 omarchy-proot): Compose's Row and Column measure order and weights, its
@@ -91,10 +103,11 @@ Where it differs, because Android is not here:
   and **workApps()** report that there is no Android or launcher drawer, and
   `shortcuts(...)` gives an empty list. A shell that has its own can override
   `act()`.
-- **Apps, panels, key bars and strips** (`app "…" { }`, `panel "…" { }`,
-  `keybar "…" { }`, `strip "…" { }`) are refused: there is no app drawer to open
+- **Apps, panels, key bars, strips and wallpapers** (`app "…" { }`, `panel "…" { }`,
+  `keybar "…" { }`, `strip "…" { }`, `wallpaper "…" { }`, owl 32) are refused: there is no app drawer to open
   an app from, no home screen or prompt bar to swipe a panel out of or to hold
-  a strip of apps above, and no soft keyboard for the extra keys to sit over. `query` and `screenTop` are therefore unknown here
+  a strip of apps above, no soft keyboard for the extra keys to sit over, and no
+  phone lock screen or home to draw a wallpaper behind. `query` and `screenTop` are therefore unknown here
   too, and `pressKey()`, `typeText()` and `latch()` report that there's no
   on-screen keyboard; `android.modifiers` holds none.
 - **Secrets** (`state token = null secret`) are kept in
@@ -135,7 +148,7 @@ Where it differs, because Android is not here:
   `calendar(...)` and `airpods("request")` report that there's nothing to ask.
 - **android.motion** is a desktop's, without a gyroscope or accelerometer:
   `available` false and the rest 0, as the launcher gives it on a phone without
-  them. **every frame** runs at the OwlHost's `frameRate` while the widget shows,
+  them. **every frame** runs at the widget's `fps`, up to the OwlHost's `frameRate`, while it shows,
   with `dt` at most 0.1 s, as on the launcher. `dot` on `android.drawer`'s apps
   (owl 20) never shows, since the drawer here has no apps.
 - **scene(...)** (owl 22) is drawn on the same 2D canvas as the rest: its
@@ -170,6 +183,11 @@ Where it differs, because Android is not here:
 - **radius: screen** and **screenRadius** (owl 31) are 0, a desktop's screen
   being square, and **pickImage()** and `x = pickImages()` report that there are
   no phone photos to pick, leaving the state as it was.
+- **appAction(…, "launcher:store")** (owl 32) reports that it acts in the
+  launcher's drawer, like any other `appAction`: this shell has no app store.
+- **Traditional Chinese** (owl 32): a desktop in Chinese as written in Taiwan,
+  Hong Kong or Macau (`zh_TW`, `zh_HK`, `zh_MO`) takes a file's `zht` set, else
+  its `zh` one; `lang()` gives `zh` either way.
 - **match** and **matchAll** take java's flags at the start of a pattern,
   `(?i)`, `(?s)`, `(?m)`, as the launcher's regular expressions do.
 - **Input**'s `lines` wraps and grows up to that many lines, then scrolls;

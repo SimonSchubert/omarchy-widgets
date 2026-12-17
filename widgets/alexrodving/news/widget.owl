@@ -1,5 +1,5 @@
 widget "news" {
-  meta { owl: 24; description: "Headlines from Russian RSS feeds: a tile with the latest titles and a full-screen list with feed switching"; version: "1.0"; license: "MIT"; category: "news" }
+  meta { owl: 24; description: "Headlines from Russian RSS feeds: a tile with the latest titles and a full-screen list with feed switching"; version: "1.1.1"; license: "MIT"; category: "news" }
   page: 1
   order: 8
   size: 6x2
@@ -12,20 +12,24 @@ widget "news" {
     en {
       title: "News"
       all: "all →"
+      allTab: "all"
       loading: "loading…"
       noData: "no data"
       offline: "offline"
       failed: "couldn't load"
       refresh: "refresh"
+      count: n => "${n} stories"
     }
     ru {
       title: "Новости"
       all: "все →"
+      allTab: "все"
       loading: "загружаю…"
       noData: "нет данных"
       offline: "offline"
       failed: "не удалось загрузить"
       refresh: "обновить"
+      count: n => "${n} материалов"
     }
   }
 
@@ -33,6 +37,7 @@ widget "news" {
   source news = cmd("""
     python3 -c '
 import json, re, html, urllib.request, xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 FEEDS = [
   ("habr",  "Habr",         "https://habr.com/ru/rss/articles/"),
   ("lenta", "Lenta.ru",     "https://lenta.ru/rss/news"),
@@ -43,8 +48,7 @@ FEEDS = [
 def clean(s):
     s = html.unescape(re.sub(r"<[^>]+>", " ", s or "")).replace("\xa0", " ")
     return " ".join(s.split())
-out = {}
-for key, name, url in FEEDS:
+def fetch(key, name, url):
     items = []
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android) omalauncher"})
@@ -52,48 +56,65 @@ for key, name, url in FEEDS:
         root = ET.fromstring(raw)
         for it in root.iter("item"):
             link = (it.findtext("link", "") or "").strip()
+            title = clean(it.findtext("title", ""))
             lead = clean(it.findtext("description", ""))
-            if lead == "":
-                lead = clean(it.findtext("category", ""))
-            lead = re.sub(r"\s*(Читать далее|Читать полностью|Фото:.*)$", "", lead)[:240]
-            author = clean(it.findtext("dc:creator", "")) or clean(it.findtext("author", ""))
-            items.append({"t": clean(it.findtext("title", "")),
+            cats = [clean(c.text or "") for c in it.findall("category")]
+            cats = [c for c in cats if c != ""]
+            author = clean(it.findtext("{http://purl.org/dc/elements/1.1/}creator", "")) or clean(it.findtext("author", ""))
+            tag = author if author != "" else (cats[0] if cats else "")
+            # Лид показывается, только если он говорит что-то новое: у части лент он равен заголовку.
+            if lead == "" or lead == title or lead.startswith(title[:40]):
+                lead = ""
+            lead = re.sub(r"\s*(Читать далее|Читать полностью|Фото:.*)$", "", lead)[:200]
+            items.append({"t": title,
                           "u": link,
+                          "k": key,
                           "d": clean(it.findtext("pubDate", "")),
                           "a": author,
+                          "g": tag,
                           "s": lead})
     except Exception:
         items = []
-    out[key] = {"name": name, "items": items[:40]}
+    return key, {"name": name, "items": items[:40]}
+# Ленты читаются одновременно: медленная не задерживает остальные.
+with ThreadPoolExecutor(max_workers=5) as pool:
+    out = dict(pool.map(lambda f: fetch(*f), FEEDS))
 print(json.dumps(out, ensure_ascii=False))
 '
   """) every 20m json timeout 60s status
 
   source now = clock every 10m
 
-  state feed = "habr" persist
+  state feed = "all" persist
 
   let feeds = news.out ?? {}
+  let keys = ["habr", "lenta", "tass", "ria", "kom"]
+  // У каждой ленты свой цвет — как у вкладок в магазине.
+  let tints = {habr: orange, lenta: red, tass: blue, ria: green, kom: magenta}
+  // Список «все»: заголовки из всех лент, свежие сверху.
+  let all = flatten(keys.map(k => get(feeds, k, null) == null ? [] : (get(feeds, k, null).items ?? []))).sortBy(a => -parseTime(a.d)).take(60)
   let cur = get(feeds, feed, null)
-  let items = cur == null ? [] : (cur.items ?? [])
-  let curName = cur == null ? str.title : (cur.name ?? str.title)
+  let items = feed == "all" ? all : (cur == null ? [] : (cur.items ?? []))
+  let curName = feed == "all" ? str.title : (cur == null ? str.title : (cur.name ?? str.title))
+  let tint = feed == "all" ? accent : (tints[feed] ?? accent)
   // Сколько заголовков влезает в плитку: чем она выше, тем больше.
-  let n = tileHeight == null ? 2 : clamp(floor(tileHeight / 75), 2, 12)
+  let n = tileHeight == null ? 2 : clamp(floor((tileHeight - 50) / 62), 1, 18)
   let top = items.take(n)
+  // Лид новости короткий: он идёт под заголовком, когда плитка высокая.
+  let showLead = (tileHeight ?? 0) > 900
 
   onTap: screen()
 
   Column {
-    gap: 6
+    gap: 8
     fill: height
-    justify: spaceBetween
     Row {
       gap: 8
       align: center
-      Text { text: curName; style: muted }
-      Text { text: items == null || len(items) == 0 ? (news == null ? "…" : str.offline) : "${len(items)}"; style: small; color: muted }
+      Text { text: curName; style: muted; color: tint; bold: true }
+      Text { text: len(items) == 0 ? (news == null ? "…" : str.offline) : "${len(items)}"; style: small; color: muted }
       Spacer { weight: 1 }
-      Text { text: str.all; style: small; color: accent }
+      Text { text: str.all; style: small; color: tint }
     }
     if len(top) == 0 {
       Text { text: news == null ? str.loading : str.noData; style: title; color: muted }
@@ -101,14 +122,19 @@ print(json.dumps(out, ensure_ascii=False))
       for a in top {
         Column {
           gap: 2
+          Text { text: a.t; fontSize: 15; fontWeight: 500; color: foreground; maxLines: 2 }
           Row {
-            gap: 8
+            gap: 6
             align: center
-            Text { text: a.t; style: body; color: foreground; weight: 1; maxLines: 2 }
-            Text { text: a.d == null ? "" : fmtAgo(parseTime(a.d), now); style: label; color: muted }
+            if feed == "all" {
+              Text { text: get(feeds, a.k, null) == null ? "" : (get(feeds, a.k, null).name ?? a.k); fontSize: 10; color: tints[a.k] ?? tint; maxLines: 1 }
+            } else if a.g != null && a.g != "" {
+              Text { text: a.g; fontSize: 10; color: tint; maxLines: 1 }
+            }
+            Text { text: a.d == null ? "" : fmtAgo(parseTime(a.d), now); fontSize: 10; color: muted; align: end; maxLines: 1 }
           }
-          if (tileHeight ?? 0) > 480 && a.s != "" {
-            Text { text: a.s; style: small; color: muted; maxLines: 3 }
+          if showLead && a.s != null && a.s != "" {
+            Text { text: a.s; fontSize: 11; color: muted; maxLines: 2 }
           }
         }
       }
@@ -125,10 +151,15 @@ print(json.dumps(out, ensure_ascii=False))
       Row {
         gap: 8
         scroll: true
-        for k in ["habr", "lenta", "tass", "ria", "kom"] {
+        Button {
+          text: str.allTab
+          color: feed == "all" ? foreground : muted
+          onTap: feed = "all"
+        }
+        for k in keys {
           Button {
             text: get(feeds, k, null) == null ? k : (get(feeds, k, null).name ?? k)
-            color: feed == k ? accent : muted
+            color: feed == k ? (tints[k] ?? accent) : muted
             onTap: feed = k
           }
         }
@@ -143,12 +174,20 @@ print(json.dumps(out, ensure_ascii=False))
         for a in items key a.u {
           Column {
             gap: 4
-            Text { text: a.t; style: body; color: foreground }
-            Text { text: a.s; style: small; color: muted; maxLines: 3 }
+            Text { text: a.t; fontSize: 15; fontWeight: 500; color: foreground }
+            if a.s != null && a.s != "" {
+              Text { text: a.s; fontSize: 12; color: muted; maxLines: 3 }
+            }
             Row {
               gap: 8
-              Text { text: a.a == "" ? "" : a.a; style: label; color: muted; weight: 1; maxLines: 1 }
-              Text { text: a.d == null ? "" : fmtAgo(parseTime(a.d), now); style: label; color: muted }
+              if feed == "all" {
+                Text { text: get(feeds, a.k, null) == null ? "" : (get(feeds, a.k, null).name ?? a.k); fontSize: 11; color: tints[a.k] ?? accent; weight: 1; maxLines: 1 }
+              } else if a.g != null && a.g != "" {
+                Text { text: a.g; fontSize: 11; color: tint; weight: 1; maxLines: 1 }
+              } else {
+                Spacer { weight: 1 }
+              }
+              Text { text: a.d == null ? "" : fmtAgo(parseTime(a.d), now); fontSize: 11; color: muted }
             }
             onTap: url(a.u)
           }

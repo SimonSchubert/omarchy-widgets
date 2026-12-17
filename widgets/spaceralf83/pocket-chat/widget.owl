@@ -1,0 +1,477 @@
+widget "pocket chat" {
+  meta {
+    description: "Chat with Mistral from your home screen: voice input, images, markdown answers with collapsible reasoning, a model picker and live usage bars. Needs your own API key."
+    version: "1.1"
+    license: "MIT"
+    category: "productivity"
+    owl: 24
+  }
+  page: 1
+  order: 40
+  size: 3x2
+  minSize: 2x2
+
+  strings {
+    en {
+      error: (code, err) => "error ${code}: ${err}"
+      describe: "Describe this picture."
+      thinks: "thinks"; pictures: "pictures"
+      noKey: "no api key"; thinking: "…thinking"; ready: "ready"
+      tokens: (used, left) => "tokens: ${used} used · ${left} left"
+      tokensOf: (used, all, left) => "tokens ${used} / ${all} · ${left} left"
+      sure: "really?"; new: "＋ new"
+      resetIn: t => "resets in ${t}"
+      of: (a, b) => "${a} of ${b}"
+      history: n => "history · ${n} readings"
+      changeKey: "key ✓ change"
+      keyHint: "Enter your Mistral API key under ⚙. It's kept encrypted on the phone, not in an environment variable and not in this file."
+      start: "Tap 🎤 or ask something below…"
+      you: "you"
+      hideThoughts: "🧠 reasoning ▾ hide"; showThoughts: "🧠 reasoning ▸ show"
+      answering: "mistral is answering…"
+      message: "message mistral…"
+      pick: "📁 pick"; noPictures: "no pictures in ~/Downloads"
+    }
+    de {
+      error: (code, err) => "Fehler ${code}: ${err}"
+      describe: "Beschreibe dieses Bild."
+      thinks: "denkt"; pictures: "bilder"
+      noKey: "kein api key"; thinking: "…denkt"; ready: "bereit"
+      tokens: (used, left) => "tokens: ${used} verbraucht · ${left} frei"
+      tokensOf: (used, all, left) => "tokens ${used} / ${all} · frei ${left}"
+      sure: "wirklich?"; new: "＋ neu"
+      resetIn: t => "reset in ${t}"
+      of: (a, b) => "${a} von ${b}"
+      history: n => "verlauf · ${n} messungen"
+      changeKey: "key ✓ ändern"
+      keyHint: "Über ⚙ den Mistral API Key eingeben. Er wird verschlüsselt auf dem Telefon gespeichert, nicht in einer Umgebungsvariable und nicht in dieser Datei."
+      start: "🎤 drücken oder unten eine Frage stellen…"
+      you: "du"
+      hideThoughts: "🧠 Denkprozess ▾ ausblenden"; showThoughts: "🧠 Denkprozess ▸ anzeigen"
+      answering: "mistral antwortet…"
+      message: "nachricht an mistral…"
+      pick: "📁 wählen"; noPictures: "keine Bilder in ~/Downloads"
+    }
+  }
+
+  // Mistral API key as a `secret`: kept encrypted on the phone, never in this file and
+  // never in an environment variable (vibe-cli's own subscription uses MISTRAL_API_KEY).
+  state key = null secret
+  state model = "mistral-large-latest" persist
+  state budget = 1000000 persist        // token budget, for the "remaining" figure
+  state used = 0 persist                // tokens consumed, summed from the API's usage answers
+  state messages = [] persist           // chat history: [{role, content, time}]
+  state answer = 0                      // post() answer receiver; 0 so the first answer counts as a change
+  state busy = false
+  state problem = ""
+  state pendingImg = ""
+  state imgB64 = ""
+  state showSettings = false
+  state modelMenu = false
+  state confirmNew = false
+  state picking = false                 // the row of pictures is open; only then is ~/Downloads read
+  state expanded = {}                   // which messages' reasoning is open, by index
+
+  source now = clock every 1m
+  source said = android.speech
+  // Billing budget from Mistral's billing API (same key as the chat), like the Omarchy plugin ralf.mistral-usage.
+  source bill = http(key == null ? null : "https://api.mistral.ai/v1/billing/budget", {Authorization: "Bearer ${key}"}) every 5m timeout 15s json status
+  source sub = http(key == null ? null : "https://api.mistral.ai/v1/billing/subscription", {Authorization: "Bearer ${key}"}) every 30m timeout 15s json status
+  // Newest images in ~/Downloads (shared to Linux from another app, or picked with `omalauncher pick`).
+  source imgs = cmd(!picking ? null : """
+    out=$(find ~/Downloads -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \) -printf '%T@\t%f\t%p\n' 2>/dev/null | sort -rn | head -12 | awk -F'\t' '{printf "{\"path\":\"%s\",\"name\":\"%s\"},", $3, $2}' | sed 's/,$//')
+    if [ -z "$out" ]; then echo '[]'; else echo "[$out]"; fi
+  """) every 10s json optional
+
+  let images = imgs ?? []
+  let remaining = max(budget - used, 0)
+  let apiUrl = "https://api.mistral.ai/v1/chat/completions"
+  // Models offered in the dropdown.
+  let models = [
+    {id: "mistral-large-latest", name: "mistral large"},
+    {id: "mistral-medium-latest", name: "mistral medium"},
+    {id: "mistral-small-latest", name: "mistral small"},
+    {id: "magistral-medium-latest", name: "magistral medium · ${str.thinks}"},
+    {id: "magistral-small-latest", name: "magistral small · ${str.thinks}"},
+    {id: "pixtral-large-latest", name: "pixtral large · ${str.pictures}"}
+  ]
+  let modelLabel = find(models, m => m.id == model).name ?? model
+  // Usage metric from /v1/billing/budget: vibe_budget and api_budget, each with
+  // usage_percentage, initial_budget, currency, reset_at, payg_enabled.
+  let vb = bill != null && bill.ok == true ? bill.out.vibe_budget : null
+  let ab = bill != null && bill.ok == true ? bill.out.api_budget : null
+  let apct = ab == null ? null : num(ab.usage_percentage, null)
+  let vpct = vb == null ? null : num(vb.usage_percentage, null)
+  let pct = apct ?? vpct ?? 0
+  let hist = history(pct, 36)
+  let curA = ab == null || ab.currency == null ? "" : ab.currency == "EUR" ? "€" : ab.currency == "USD" ? "$" : ab.currency == "GBP" ? "£" : "${ab.currency} "
+  let spentA = ab == null || apct == null || ab.initial_budget == null ? null : num(ab.initial_budget, 0) * apct / 100
+  let resetA = ab != null && ab.reset_at != null ? parseTime(ab.reset_at) : null
+  let plan = sub != null && sub.ok == true && sub.out != null ? sub.out.plan_name ?? "" : ""
+
+  // One budget meter bar: label, Progress fill, percent; red from 90% on.
+  component MeterRow(lbl, p) {
+    Row {
+      gap: 6
+      align: center
+      Text { text: lbl; style: small; color: muted; width: 30 }
+      Progress { value: p; max: 100; color: p >= 90 ? red : accent; weight: 1; height: 8 }
+      Text { text: "${round(p)}%"; style: small; color: p >= 90 ? red : muted; width: 34; align: end }
+    }
+  }
+  // Display form of the history: an answer whose content is a parts array
+  // ([{type: "thinking", ...}, {type: "text", ...}]) is split into text + reasoning.
+  let shown = map(messages, m => merge(m, {
+    content: startsWith(toJson(m.content ?? ""), "[") ? join(map(filter(m.content, p => p.type == "text"), p => p.text ?? ""), "\n") : m.content,
+    reasoning: m.reasoning ?? (startsWith(toJson(m.content ?? ""), "[") ? join(map(filter(m.content, p => p.type == "thinking"), p => startsWith(toJson(p.thinking ?? ""), "\"") ? (p.thinking ?? "") : join(map(p.thinking ?? [], c => c.text ?? ""), "\n")), "\n") : "")
+  }))
+
+  // Voice input: when dictation ends, send what was heard to the agent.
+  on said.final {
+    if value != "" && key != null && !busy {
+      messages = messages + [{role: "user", content: value, time: now}]
+      busy = true
+      problem = ""
+      answer = post(apiUrl, {model: model, messages: messages.map(m => {role: m.role, content: m.content}), max_tokens: 1024}, {Authorization: "Bearer ${key}", "Content-Type": "application/json"})
+    }
+  }
+
+  // The chat answer: append it and count its tokens.
+  on answer {
+    busy = false
+    if value.ok {
+      // content is either a plain string or a JSON array of parts: [{type: "thinking", ...}, {type: "text", ...}]
+      let raw = value.out.choices[0].message.content ?? ""
+      let arr = startsWith(toJson(raw), "[")
+      let reply = arr ? join(map(filter(raw, p => p.type == "text"), p => p.text ?? ""), "\n") : raw
+      let think = arr ? join(map(filter(raw, p => p.type == "thinking"), p => startsWith(toJson(p.thinking ?? ""), "\"") ? (p.thinking ?? "") : join(map(p.thinking ?? [], c => c.text ?? ""), "\n")), "\n") : (value.out.choices[0].message.reasoning_content ?? value.out.choices[0].message.reasoning ?? "")
+      let reason = len(think) > 8000 ? sub(think, 0, 8000) : think
+      messages = messages + [{role: "assistant", content: reply, reasoning: reason, time: now}]
+      used = used + (value.out.usage.total_tokens ?? 0)
+      problem = ""
+    } else {
+      problem = str.error(value.code, value.err ?? "")
+    }
+    if len(messages) > 60 { messages = drop(messages, len(messages) - 60) }
+  }
+
+  // An image from ~/Downloads was base64'd: send it as an image message.
+  on imgB64 {
+    if value != "" && pendingImg != "" {
+      let mime = first(lines(value))
+      let b64 = last(lines(value))
+      let name = last(split(pendingImg, "/"))
+      messages = messages + [{role: "user", content: "📷 ${name}", time: now}]
+      let apiText = messages.map(m => {role: m.role, content: m.content})
+      let apiMsgs = set(apiText, len(apiText) - 1, {role: "user", content: [{type: "text", text: str.describe}, {type: "image_url", image_url: {url: "data:${mime};base64,${b64}"}}]})
+      busy = true
+      problem = ""
+      answer = post(apiUrl, {model: model, messages: apiMsgs, max_tokens: 1024}, {Authorization: "Bearer ${key}", "Content-Type": "application/json"})
+      pendingImg = ""
+      imgB64 = ""
+    }
+  }
+
+  onTap: { picking = false; screen() }
+
+  Column {
+    gap: 4
+    Row {
+      gap: 6
+      align: center
+      Text { text: "pocket chat"; style: muted; weight: 1; maxLines: 1 }
+      Text { text: key == null ? str.noKey : busy ? str.thinking : str.ready; style: small; color: key == null ? red : accent }
+    }
+    Row {
+      gap: 6
+      Button {
+        text: "🎤"
+        weight: 1
+        onTap: { picking = false; speech("start"); screen() }
+      }
+      Button {
+        text: "🖼"
+        weight: 1
+        onTap: { picking = true; screen() }
+      }
+    }
+    Text {
+      text: str.tokens(fmtNum(used, {compact: true}), fmtNum(remaining, {compact: true}))
+      style: small
+      color: muted
+    }
+    if bill != null && bill.ok == true {
+      Column {
+        gap: 2
+        if ab != null { MeterRow { lbl: "api"; p: apct ?? 0 } }
+        if vb != null { MeterRow { lbl: "vibe"; p: vpct ?? 0 } }
+      }
+    }
+    if problem != "" {
+      Text { text: problem; style: small; color: red; maxLines: 1 }
+    }
+  }
+
+  screen {
+    title: "pocket chat"
+    Column {
+      padding: 12
+      gap: 8
+      Row {
+        gap: 8
+        align: center
+        Text {
+          text: str.tokensOf(fmtNum(used, {compact: true}), fmtNum(budget, {compact: true}), fmtNum(remaining, {compact: true}))
+          style: small
+          color: muted
+          weight: 1
+        }
+        Text {
+          text: confirmNew ? str.sure : str.new
+          style: small
+          color: confirmNew ? red : muted
+          onTap: {
+            if confirmNew {
+              messages = []
+              expanded = {}
+              problem = ""
+              busy = false
+              confirmNew = false
+            } else {
+              confirmNew = true
+            }
+          }
+        }
+        Text { text: "⚙"; color: accent; onTap: showSettings = !showSettings }
+        Text { text: "✕"; color: muted; onTap: close() }
+      }
+      if bill != null && bill.ok == true {
+        Column {
+          gap: 4
+          if ab != null {
+            Row {
+              gap: 6
+              align: center
+              Text { text: "api budget${plan != "" ? " · ${plan}" : ""}"; style: small; color: muted; weight: 1 }
+              if resetA != null { Text { text: str.resetIn(fmtDuration(max(resetA - now, 0))); style: small; color: muted } }
+              Text { text: "${round(apct ?? 0)}%"; style: small; bold: true; color: (apct ?? 0) >= 90 ? red : foreground }
+            }
+            Progress { value: apct ?? 0; max: 100; color: (apct ?? 0) >= 90 ? red : accent; track: alpha(foreground, 0.15) }
+            if ab.initial_budget != null {
+              Text { text: str.of("${curA}${fixed(spentA ?? 0, 2)}", "${curA}${fixed(num(ab.initial_budget, 0), 0)}"); style: small; color: muted }
+            }
+          }
+          if vb != null {
+            Row {
+              gap: 6
+              align: center
+              Text { text: "vibe budget${vb.payg_enabled == true ? " · PAYG" : ""}"; style: small; color: muted; weight: 1 }
+              Text { text: "${round(vpct ?? 0)}%"; style: small; bold: true; color: (vpct ?? 0) >= 90 ? red : foreground }
+            }
+            Progress { value: vpct ?? 0; max: 100; color: (vpct ?? 0) >= 90 ? red : accent; track: alpha(foreground, 0.15) }
+          }
+          if len(hist) > 1 {
+            Text { text: str.history(len(hist)); style: small; color: muted }
+            Row {
+              height: 28
+              gap: 2
+              align: bottom
+              for v in hist {
+                Box { width: 6; height: max(2, 26 * v / 100); radius: 2; background: v >= 90 ? red : accent }
+              }
+            }
+          }
+        }
+      } else if bill != null && bill.ok == false {
+        Text { text: "billing: HTTP ${bill.code} ${bill.err ?? ""}"; color: red; style: small }
+      }
+      if showSettings {
+        if key == null {
+          Input { placeholder: "Mistral API Key"; password: true; focus: true; onSubmit: key = trim(value) }
+        } else {
+          Row {
+            gap: 8
+            align: center
+            Text { text: str.changeKey; style: small; color: accent; onTap: key = null }
+            Box {
+              weight: 1
+              Row {
+                gap: 6
+                align: center
+                padding: [10, 6]
+                border: 1
+                borderColor: border
+                radius: 6 * corners
+                Text { text: modelLabel; weight: 1; maxLines: 1 }
+                Text { text: "▾"; color: muted }
+                onTap: modelMenu = true
+              }
+              Popup {
+                visible: modelMenu
+                position: below
+                onDismiss: modelMenu = false
+                width: 240
+                for m in models key m.id {
+                  Text {
+                    text: m.id == model ? "● ${m.name}" : "　${m.name}"
+                    fill: width
+                    padding: [10, 8]
+                    color: m.id == model ? accent : foreground
+                    onTap: { model = m.id; modelMenu = false }
+                  }
+                }
+              }
+            }
+            Input { width: 90; text: "${budget}"; placeholder: "budget"; onSubmit: { let b = num(trim(value), 0); if b > 0 { budget = b } } }
+          }
+        }
+      }
+      if problem != "" { Text { text: problem; color: red; style: small } }
+      if key == null {
+        Text {
+          text: str.keyHint
+          color: muted
+          style: small
+        }
+      } else {
+        Column {
+          scroll: true
+          weight: 1
+          gap: 8
+          onPull: refresh()
+          if len(messages) == 0 && !busy { Text { text: str.start; color: muted } }
+          for m, i in shown {
+            Column {
+              gap: 2
+              Text {
+                text: m.role == "user" ? "${str.you} · ${fmtTime(m.time, "HH:mm")}" : "mistral · ${fmtTime(m.time, "HH:mm")}"
+                style: label
+                color: m.role == "user" ? accent : muted
+              }
+              // Markdown rendering, line by line: headers, bullet/numbered lists, fenced code, hr, paragraphs; inline bold/italic/code/links via spans.
+              let ls = split(m.content ?? "", "\n")
+              let flags = reduce(ls, (st, l) => merge(st, {out: st.out + [st.inCode], inCode: st.inCode != startsWith(trim(l ?? ""), "```")}), {out: [], inCode: false}).out
+              // Tables: a row line starting with "|", whose next line is a separator (|---|---|), groups all following "|" lines.
+              let trimmed = map(ls, l => trim(l ?? ""))
+              let noLead = map(trimmed, t => startsWith(t, "|") ? sub(t, 1, len(t)) : t)
+              let noPipe = map(noLead, t => endsWith(t, "|") ? sub(t, 0, len(t) - 1) : t)
+              let cellRows = map(noPipe, t => map(split(t, "|"), c => trim(c)))
+              let isSepA = map(noPipe, t => contains(t, "-") && match(t, "^[\\s\\-:|]+$") != null)
+              let tbl = reduce(ls, (st, l, i) => merge(st, {inTbl: st.inTbl ? startsWith(trim(l ?? ""), "|") : (startsWith(trim(l ?? ""), "|") && i + 1 < len(ls) && isSepA[i + 1] == true), start: st.inTbl ? st.start : i, out: st.out + [{inTbl: st.inTbl ? startsWith(trim(l ?? ""), "|") : (startsWith(trim(l ?? ""), "|") && i + 1 < len(ls) && isSepA[i + 1] == true), start: st.inTbl ? st.start : i}]}), {out: [], inTbl: false, start: -1}).out
+              for l, j in ls {
+                Column {
+                  gap: 0
+                  let txt = trim(l ?? "")
+                  let hm = match(txt, "^(#+)\\s*(.*)$")
+                  let bm = match(txt, "^\\s*[-*]\\s+(.*)$")
+                  let nm = match(txt, "^\\s*(\\d+)\\.\\s+(.*)$")
+                  let body = hm != null ? hm[1] : bm != null ? bm[0] : nm != null ? nm[1] : txt
+                  let toks = contains(body, "[") ? reduce(matchAll(body, "(\\[[^\\]]*\\]\\([^)]*\\))|(.)"), (acc, mm) => mm[0] != "" ? acc + [{text: match(mm[0], "\\[([^\\]]*)\\]\\(([^)]*)\\)")[0], color: accent, link: true}] : (len(acc) > 0 && acc[-1].link != true ? set(acc, len(acc) - 1, merge(acc[-1], {text: acc[-1].text + mm[1]})) : acc + [{text: mm[1]}]), []) : [{text: body}]
+                  let sp = flatten(map(toks, t => t.link == true ? [t] : flatten(map(split(t.text, "`"), (seg, si) => si % 2 == 1 ? (seg == "" ? [] : [{text: seg, font: "mono", color: orange}]) : flatten(map(split(seg, "**"), (bp, bj) => bp == "" ? [] : flatten(map(split(bp, "*"), (ip, ik) => ip == "" ? [] : [{text: ip, bold: bj % 2 == 1, italic: ik % 2 == 1}]))))))))
+                  let sepC = j + 1 < len(ls) ? cellRows[j + 1] : []
+                  let al = map(sepC, c => startsWith(c, ":") && endsWith(c, ":") ? "center" : endsWith(c, ":") ? "right" : "start")
+                  let tblRows = filter(range(len(ls)), k => tbl[k].inTbl == true && tbl[k].start == j && isSepA[k] != true)
+                  if startsWith(txt, "```") {
+                    Spacer { height: 0 }
+                  } else if flags[j] == true {
+                    Box { background: alpha(surface, 0.5); padding: [6, 3]; radius: 4 * corners; Text { text: l; font: mono; style: small; color: orange } }
+                  } else if tbl[j].inTbl == true && tbl[j].start == j {
+                    Grid {
+                      columns: max(len(cellRows[j]), 1)
+                      gap: 8
+                      for r in tblRows {
+                        for c, k in cellRows[r] {
+                          Column {
+                            gap: 0
+                            let cb = c ?? ""
+                            let ctoks = contains(cb, "[") ? reduce(matchAll(cb, "(\\[[^\\]]*\\]\\([^)]*\\))|(.)"), (acc, mm) => mm[0] != "" ? acc + [{text: match(mm[0], "\\[([^\\]]*)\\]\\(([^)]*)\\)")[0], color: accent, link: true}] : (len(acc) > 0 && acc[-1].link != true ? set(acc, len(acc) - 1, merge(acc[-1], {text: acc[-1].text + mm[1]})) : acc + [{text: mm[1]}]), []) : [{text: cb}]
+                            let csp = flatten(map(ctoks, t => t.link == true ? [t] : flatten(map(split(t.text, "`"), (seg, si) => si % 2 == 1 ? (seg == "" ? [] : [{text: seg, font: "mono", color: orange}]) : flatten(map(split(seg, "**"), (bp, bj) => bp == "" ? [] : flatten(map(split(bp, "*"), (ip, ik) => ip == "" ? [] : [{text: ip, bold: r == j ? true : bj % 2 == 1, italic: ik % 2 == 1}]))))))))
+                            Text { spans: csp; color: r == j ? accent : foreground; align: k < len(al) ? al[k] : "start" }
+                          }
+                        }
+                      }
+                    }
+                  } else if tbl[j].inTbl == true {
+                    Spacer { height: 0 }
+                  } else if txt == "" {
+                    Spacer { height: 6 }
+                  } else if match(txt, "^-{3,}$") != null {
+                    Box { height: 1; fill: width; background: border }
+                  } else if hm != null {
+                    Text { spans: sp; bold: true; fontSize: len(hm[0]) <= 2 ? 19 : 16; color: accent; align: m.role == "user" ? "end" : "start" }
+                  } else if bm != null {
+                    Row { gap: 6; Text { text: "•"; color: accent }; Text { spans: sp; weight: 1 } }
+                  } else if nm != null {
+                    Row { gap: 6; Text { text: "${nm[0]}."; color: accent; width: 26 }; Text { spans: sp; weight: 1 } }
+                  } else {
+                    Text { spans: sp; align: m.role == "user" ? "end" : "start" }
+                  }
+                }
+              }
+              if m.role == "assistant" && m.reasoning != null && m.reasoning != "" {
+                Column {
+                  gap: 2
+                  Text {
+                    text: get(expanded, "${i}", false) ? str.hideThoughts : str.showThoughts
+                    style: small
+                    color: accent
+                    onTap: expanded = set(expanded, "${i}", !get(expanded, "${i}", false))
+                  }
+                  if get(expanded, "${i}", false) {
+                    Text { text: m.reasoning; style: small; color: muted }
+                  }
+                }
+              }
+            }
+          }
+          if busy { Text { text: str.answering; color: muted; style: small } }
+        }
+        Row {
+          gap: 8
+          align: center
+          Button { text: said.listening ? "⏹" : "🎤"; onTap: speech("toggle") }
+          Input {
+            weight: 1
+            lines: 3
+            placeholder: str.message
+            clear: true
+            onSubmit: {
+              if value != "" && key != null && !busy {
+                messages = messages + [{role: "user", content: value, time: now}]
+                busy = true
+                problem = ""
+                answer = post(apiUrl, {model: model, messages: messages.map(m => {role: m.role, content: m.content}), max_tokens: 1024}, {Authorization: "Bearer ${key}", "Content-Type": "application/json"})
+              }
+            }
+          }
+        }
+        Row {
+          gap: 8
+          align: center
+          Button { text: "🖼"; onTap: picking = !picking }
+          if picking { Button { text: str.pick; onTap: terminal("omalauncher pick") } }
+          if picking { Row {
+            scroll: true
+            gap: 6
+            weight: 1
+            if imgs != null && len(images) == 0 { Text { text: str.noPictures; style: small; color: muted } }
+            for img in images {
+              Image {
+                src: img.path
+                size: 44
+                radius: 8 * corners
+                onTap: {
+                  if !busy && key != null {
+                    pendingImg = img.path
+                    picking = false
+                    imgB64 = run("f=${sh(img.path)}; if command -v magick >/dev/null 2>&1; then echo image/jpeg; magick \"$f\" -auto-orient -resize '1024x1024>' -quality 82 jpg:- 2>/dev/null | base64 -w0; elif command -v convert >/dev/null 2>&1; then echo image/jpeg; convert \"$f\" -auto-orient -resize '1024x1024>' -quality 82 jpg:- 2>/dev/null | base64 -w0; else case \"$f\" in *.png) echo image/png;; *.webp) echo image/webp;; *.gif) echo image/gif;; *) echo image/jpeg;; esac; base64 -w0 \"$f\"; fi")
+                  }
+                }
+              }
+            }
+          } }
+        }
+      }
+    }
+  }
+}

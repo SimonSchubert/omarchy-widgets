@@ -1,0 +1,524 @@
+widget "anime list" {
+  meta {
+    owl: 17
+    description: "Your anime watchlist and what you are watching, with episode progress and artwork, from a public MyAnimeList or AniList profile"
+    version: "1.2"
+    license: "MIT"
+    category: "media"
+  }
+
+  size: 6x4
+  minSize: 3x2
+  padding: 12
+
+  state service = "mal" persist
+  state user = "" persist
+  state draft = ""
+  state tab = "watchlist" persist
+  state alRes = null
+  state alFetchedUser = ""
+
+  source now = clock every 1m
+  source watchlistSrc = http(service != "mal" || user == "" ? null : "https://myanimelist.net/animelist/${enc(user)}/load.json?status=6&order=5&offset=0") every 10m timeout 15s json status
+  source watchingSrc = http(service != "mal" || user == "" ? null : "https://myanimelist.net/animelist/${enc(user)}/load.json?status=1&order=5&offset=0") every 10m timeout 15s json status
+
+  let isAl = service == "anilist"
+  let fmtMap = { TV: "TV", TV_SHORT: "TV Short", MOVIE: "Movie", SPECIAL: "Special", OVA: "OVA", ONA: "ONA", MUSIC: "Music" }
+  let alQuery = "query ($userName: String) { MediaListCollection(userName: $userName, type: ANIME, status_in: [CURRENT, PLANNING], sort: UPDATED_TIME_DESC) { lists { status isCustomList entries { id progress score(format: POINT_10) updatedAt media { id title { userPreferred romaji english } format episodes coverImage { medium } } } } } }"
+
+  // MAL items
+  let malWatchlistRaw = watchlistSrc.ok == true ? (watchlistSrc.out ?? []).filter(a => (a.num_watched_episodes ?? 0) == 0).take(25) : []
+  let malWatchingRaw = watchingSrc.ok == true ? (watchingSrc.out ?? []).take(25) : []
+  let malWatchlistItems = malWatchlistRaw.map(a => {
+    id: int(a.anime_id),
+    title: (a.anime_title_eng ?? "") != "" ? a.anime_title_eng : (a.anime_title ?? "Untitled"),
+    total: a.anime_num_episodes ?? 0,
+    watched: a.num_watched_episodes ?? 0,
+    score: a.score ?? 0,
+    updated: a.updated_at ?? 0,
+    mediaType: a.anime_media_type_string,
+    cover: match(a.anime_image_path ?? "", "(images/anime/[^?]+)")[0] ?? ""
+  })
+  let malWatchingItems = malWatchingRaw.map(a => {
+    id: int(a.anime_id),
+    title: (a.anime_title_eng ?? "") != "" ? a.anime_title_eng : (a.anime_title ?? "Untitled"),
+    total: a.anime_num_episodes ?? 0,
+    watched: a.num_watched_episodes ?? 0,
+    score: a.score ?? 0,
+    updated: a.updated_at ?? 0,
+    mediaType: a.anime_media_type_string,
+    cover: match(a.anime_image_path ?? "", "(images/anime/[^?]+)")[0] ?? ""
+  })
+
+  // AniList items
+  let alOk = alRes != null && alRes.ok == true && alRes.out.data.MediaListCollection != null
+  let alLists = alOk ? (alRes.out.data.MediaListCollection.lists ?? []).filter(l => l.isCustomList != true) : []
+  let alWatchlistRaw = flatten(alLists.filter(l => l.status == "PLANNING").map(l => l.entries ?? [])).filter(e => (e.progress ?? 0) == 0).take(25)
+  let alWatchingRaw = flatten(alLists.filter(l => l.status == "CURRENT").map(l => l.entries ?? [])).take(25)
+  let alWatchlistItems = alWatchlistRaw.map(e => {
+    id: int(e.media.id),
+    title: (e.media.title.english ?? "") != "" ? e.media.title.english : (e.media.title.userPreferred ?? e.media.title.romaji ?? "Untitled"),
+    total: e.media.episodes ?? 0,
+    watched: e.progress ?? 0,
+    score: e.score ?? 0,
+    updated: e.updatedAt ?? 0,
+    mediaType: get(fmtMap, e.media.format ?? "", e.media.format),
+    cover: startsWith(e.media.coverImage.medium ?? "", "https://s4.anilist.co/") ? replace(e.media.coverImage.medium, "https://s4.anilist.co/", "") : ""
+  })
+  let alWatchingItems = alWatchingRaw.map(e => {
+    id: int(e.media.id),
+    title: (e.media.title.english ?? "") != "" ? e.media.title.english : (e.media.title.userPreferred ?? e.media.title.romaji ?? "Untitled"),
+    total: e.media.episodes ?? 0,
+    watched: e.progress ?? 0,
+    score: e.score ?? 0,
+    updated: e.updatedAt ?? 0,
+    mediaType: get(fmtMap, e.media.format ?? "", e.media.format),
+    cover: startsWith(e.media.coverImage.medium ?? "", "https://s4.anilist.co/") ? replace(e.media.coverImage.medium, "https://s4.anilist.co/", "") : ""
+  })
+
+  let watchlistItems = isAl ? alWatchlistItems : malWatchlistItems
+  let watchingItems = isAl ? alWatchingItems : malWatchingItems
+  let watchlistReady = isAl ? alOk : watchlistSrc.ok == true
+  let watchingReady = isAl ? alOk : watchingSrc.ok == true
+  let activeSrc = tab == "watchlist" ? watchlistSrc : watchingSrc
+  let activeItems = tab == "watchlist" ? watchlistItems : watchingItems
+  let alFetchKey = isAl && user != "" ? user : ""
+  let isLoading = isAl
+    ? (user != "" && alRes == null)
+    : (user != "" && activeSrc == null)
+  let hasError = isAl
+    ? (user != "" && alRes != null && !alOk)
+    : (user != "" && activeSrc != null && activeSrc.ok == false)
+  let compact = (tileWidth ?? 360) < 260
+
+  on alFetchKey first {
+    if value != "" && value != alFetchedUser {
+      alFetchedUser = value
+      alRes = null
+      alRes = post("https://graphql.anilist.co", {
+        query: alQuery,
+        variables: { userName: value }
+      })
+    }
+  }
+
+  every 10m {
+    if isAl && user != "" {
+      alRes = post("https://graphql.anilist.co", {
+        query: alQuery,
+        variables: { userName: user }
+      })
+    }
+  }
+
+  component AnimeRow(item, isWatching, isAnilist) {
+    let total = item.total ?? 0
+    let watched = item.watched ?? 0
+    let epText = isWatching ? (total > 0 ? "${watched}/${total}" : "${watched} ep") : (total > 0 ? "${total} ep" : null)
+    let scoreText = (item.score ?? 0) > 0 ? "${item.score}/10" : null
+    let agoText = (item.updated ?? 0) > 0 ? fmtAgo(item.updated, now) : null
+    let metaParts = isWatching
+      ? [item.mediaType, scoreText, agoText].filter(p => p != null)
+      : [item.mediaType, epText, agoText].filter(p => p != null)
+    let coverPath = item.cover ?? ""
+
+    Column {
+      fill: width
+      gap: 0
+      onTap: {
+        if isAnilist {
+          url("https://anilist.co/anime/${int(item.id)}")
+        } else {
+          url("https://myanimelist.net/anime/${int(item.id)}")
+        }
+      }
+
+      Row {
+        fill: width
+        gap: compact ? 8 : 10
+        align: center
+        padding: [0, 8]
+
+        Box {
+          width: compact ? 28 : 34
+          height: compact ? 40 : 48
+          radius: 4 * corners
+          clip: true
+          background: alpha(foreground, 0.08)
+          if coverPath != "" {
+            if isAnilist {
+              Image {
+                src: "https://s4.anilist.co/${coverPath}"
+                width: compact ? 28 : 34
+                height: compact ? 40 : 48
+                fit: cover
+              }
+            } else {
+              Image {
+                src: "https://cdn.myanimelist.net/${coverPath}"
+                width: compact ? 28 : 34
+                height: compact ? 40 : 48
+                fit: cover
+              }
+            }
+          }
+        }
+
+        Column {
+          weight: 1
+          gap: 4
+
+          Row {
+            fill: width
+            gap: 8
+            align: top
+            Text {
+              text: item.title ?? "Untitled"
+              fontSize: compact ? 13 : 14
+              fontWeight: 400
+              color: foreground
+              maxLines: compact ? 1 : 2
+              weight: 1
+            }
+            if isWatching && epText != null {
+              Text {
+                text: epText
+                fontSize: 12
+                font: mono
+                color: alpha(foreground, 0.62)
+                maxLines: 1
+              }
+            }
+          }
+
+          if isWatching && total > 0 {
+            Progress {
+              value: clamp(watched, 0, total)
+              max: total
+              height: 2
+              fill: width
+              color: foreground
+              track: alpha(foreground, 0.14)
+            }
+          }
+
+          if len(metaParts) > 0 {
+            Text {
+              text: join(metaParts, " · ")
+              fontSize: 11
+              color: alpha(foreground, 0.52)
+              maxLines: 1
+            }
+          }
+        }
+      }
+
+      Box { height: 1; fill: width; background: alpha(foreground, 0.1) }
+    }
+  }
+
+  Column {
+    fill: true
+    gap: 0
+
+    // Header
+    Row {
+      fill: width
+      align: center
+      gap: 6
+      Text {
+        text: user == "" ? "anime list" : "@${user}"
+        fontSize: compact ? 13 : 15
+        fontWeight: 400
+        color: foreground
+        maxLines: 1
+        weight: 1
+      }
+
+      if user != "" {
+        Text {
+          text: "↻"
+          fontSize: 14
+          color: alpha(foreground, 0.55)
+          padding: [5, 2]
+          onTap: {
+            if isAl {
+              alRes = null
+              alRes = post("https://graphql.anilist.co", {
+                query: alQuery,
+                variables: { userName: user }
+              })
+            } else {
+              refresh()
+            }
+          }
+        }
+        Text {
+          text: compact ? "×" : "disconnect"
+          fontSize: compact ? 15 : 11
+          color: alpha(foreground, 0.55)
+          padding: [5, 2]
+          onTap: {
+            draft = user
+            user = ""
+            alFetchedUser = ""
+            alRes = null
+          }
+        }
+      }
+    }
+
+    Spacer { height: 8 }
+
+    if user == "" {
+      // Connect account view
+      Column {
+        fill: width
+        weight: 1
+        gap: 10
+        justify: center
+
+        // Service selector
+        Row {
+          fill: width
+          gap: 8
+          Box {
+            weight: 1
+            border: 1
+            borderColor: !isAl ? foreground : alpha(foreground, 0.2)
+            radius: 4 * corners
+            padding: [8, 5]
+            onTap: service = "mal"
+            Text {
+              text: "MyAnimeList"
+              fontSize: 11
+              fontWeight: !isAl ? 500 : 300
+              color: !isAl ? foreground : alpha(foreground, 0.5)
+              align: center
+              maxLines: 1
+            }
+          }
+          Box {
+            weight: 1
+            border: 1
+            borderColor: isAl ? foreground : alpha(foreground, 0.2)
+            radius: 4 * corners
+            padding: [8, 5]
+            onTap: service = "anilist"
+            Text {
+              text: "AniList"
+              fontSize: 11
+              fontWeight: isAl ? 500 : 300
+              color: isAl ? foreground : alpha(foreground, 0.5)
+              align: center
+              maxLines: 1
+            }
+          }
+        }
+
+        Text {
+          text: isAl ? "connect anilist account" : "connect mal account"
+          fontSize: compact ? 13 : 14
+          color: foreground
+          maxLines: 1
+        }
+
+        Box {
+          fill: width
+          border: 1
+          borderColor: alpha(foreground, 0.28)
+          radius: 4 * corners
+          padding: [10, 7]
+          Input {
+            text: draft
+            placeholder: isAl ? "anilist username" : "mal username"
+            underline: false
+            color: foreground
+            fontSize: 13
+            onChange: draft = value
+            onSubmit: {
+              let clean = trim(value)
+              if clean != "" {
+                alFetchedUser = ""
+                alRes = null
+                user = clean
+                draft = clean
+              }
+            }
+          }
+        }
+
+        Box {
+          fill: width
+          border: 1
+          borderColor: foreground
+          radius: 4 * corners
+          padding: [12, 7]
+          onTap: {
+            let clean = trim(draft)
+            if clean != "" {
+              alFetchedUser = ""
+              alRes = null
+              user = clean
+              draft = clean
+            }
+          }
+          Text {
+            text: "connect"
+            fontSize: 12
+            fontWeight: 500
+            color: foreground
+            align: center
+          }
+        }
+      }
+    } else {
+      // Two tabs: Watchlist | Watching
+      Row {
+        fill: width
+        gap: 0
+        Column {
+          weight: 1
+          gap: 5
+          align: center
+          padding: [0, 2, 0, 0]
+          onTap: tab = "watchlist"
+          Text {
+            text: "Watchlist${!compact && watchlistReady ? " (${len(watchlistItems)})" : ""}"
+            fontSize: compact ? 12 : 13
+            fontWeight: tab == "watchlist" ? 500 : 300
+            color: tab == "watchlist" ? foreground : alpha(foreground, 0.5)
+            align: center
+            maxLines: 1
+          }
+          Box {
+            height: 1.5
+            fill: width
+            background: tab == "watchlist" ? foreground : transparent
+          }
+        }
+
+        Column {
+          weight: 1
+          gap: 5
+          align: center
+          padding: [0, 2, 0, 0]
+          onTap: tab = "watching"
+          Text {
+            text: "Watching${!compact && watchingReady ? " (${len(watchingItems)})" : ""}"
+            fontSize: compact ? 12 : 13
+            fontWeight: tab == "watching" ? 500 : 300
+            color: tab == "watching" ? foreground : alpha(foreground, 0.5)
+            align: center
+            maxLines: 1
+          }
+          Box {
+            height: 1.5
+            fill: width
+            background: tab == "watching" ? foreground : transparent
+          }
+        }
+      }
+
+      Box { height: 1; fill: width; background: alpha(foreground, 0.14) }
+
+      if isLoading {
+        Column {
+          fill: width
+          weight: 1
+          justify: center
+          align: center
+          Text { text: "loading…"; fontSize: 12; color: alpha(foreground, 0.55); align: center }
+        }
+      } else if hasError {
+        Column {
+          fill: width
+          weight: 1
+          justify: center
+          gap: 8
+          Text {
+            text: "couldn't load @${user}"
+            fontSize: 13
+            color: foreground
+            maxLines: 1
+          }
+          Text {
+            text: "Check username and public list setting."
+            fontSize: 11
+            color: alpha(foreground, 0.55)
+          }
+          Row {
+            gap: 8
+            Box {
+              border: 1
+              borderColor: alpha(foreground, 0.35)
+              radius: 4 * corners
+              padding: [10, 5]
+              onTap: {
+                if isAl {
+                  alRes = null
+                  alRes = post("https://graphql.anilist.co", {
+                    query: alQuery,
+                    variables: { userName: user }
+                  })
+                } else {
+                  refresh()
+                }
+              }
+              Text { text: "retry"; fontSize: 12; color: foreground }
+            }
+            Box {
+              border: 1
+              borderColor: alpha(foreground, 0.35)
+              radius: 4 * corners
+              padding: [10, 5]
+              onTap: {
+                draft = user
+                user = ""
+                alFetchedUser = ""
+                alRes = null
+              }
+              Text { text: "switch"; fontSize: 12; color: foreground }
+            }
+          }
+        }
+      } else if len(activeItems) == 0 {
+        Column {
+          fill: width
+          weight: 1
+          justify: center
+          align: center
+          gap: 4
+          Text {
+            text: tab == "watchlist" ? "no unwatched anime" : "not watching anything"
+            fontSize: 12
+            color: alpha(foreground, 0.55)
+            align: center
+          }
+        }
+      } else {
+        Column {
+          fill: width
+          weight: 1
+          lazy: true
+          gap: 0
+          onPull: {
+            if isAl {
+              alRes = null
+              alRes = post("https://graphql.anilist.co", {
+                query: alQuery,
+                variables: { userName: user }
+              })
+            } else {
+              refresh()
+            }
+          }
+
+          for item in activeItems key item.id {
+            AnimeRow { item: item; isWatching: tab == "watching"; isAnilist: isAl }
+          }
+        }
+      }
+    }
+  }
+}

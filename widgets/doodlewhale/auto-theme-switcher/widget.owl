@@ -1,0 +1,1244 @@
+widget "auto theme switcher" {
+  meta {
+    description: "Switches the Omarchy theme at local sunrise and sunset, computed offline"
+    version: "1.4.1"
+    license: "MIT"
+    category: "system"
+    owl: 18
+  }
+  size: 3x3
+  minSize: 3x2
+  requires { pacman: ["python"] }
+
+  strings {
+    en {
+      title: "auto theme switcher"
+      day: "day"
+      night: "night"
+      next: t => "next ${t}"
+      on: "on"
+      off: "off"
+      needLocation: "set a location"
+      allowLocation: "allow location"
+      polar: "no sunrise or sunset"
+      error: "error"
+      settings: "settings"
+      switching: "automatic switching"
+      dayTheme: "day theme"
+      nightTheme: "night theme"
+      latitude: "latitude"
+      longitude: "longitude"
+      offset: "shift sunrise and sunset"
+      offsetHint: "minutes later, or earlier if negative"
+      hold: "keep this theme until the next change"
+      applyNow: "switch to the theme for now"
+      save: "save"
+      installed: "installed themes"
+      hint: "Pick a theme below, or type its Omarchy directory name."
+      sunrise: "sunrise"
+      sunset: "sunset"
+      usePhone: "use this phone's location"
+      usingPhone: "this phone"
+      notSet: "not set"
+      location: "location"
+      themes: "themes"
+    }
+  }
+
+  // Persisted on the phone by the launcher, not in this file.
+  state enabled = false persist
+  state dayTheme = "flexoki-light" persist
+  state nightTheme = "ristretto" persist
+  state latText = "" persist
+  state lonText = "" persist
+  state offsetMin = 0 persist
+  state lastBoundary = "" persist
+  state overrideUntil = 0 persist
+  // Next boundary, then the ones after it. Persisted so `at` is armed after a restart, off this page.
+  state dueAt = 0 persist
+  state upcoming = [] persist
+  state kick = 0
+  state draftDay = "flexoki-light"
+  state draftNight = "ristretto"
+  state draftLat = ""
+  state draftLon = ""
+  state draftOffset = "0"
+  state draftEnabled = false
+  // Last fix from the phone, so sunrise still runs when this page is off screen.
+  state phoneLat = "" persist
+  state phoneLon = "" persist
+  // Set when "use this phone" is tapped, until a fix arrives and replaces typed coordinates.
+  state preferPhone = false
+  state draftsReady = false
+
+  // Copy saved settings into the form once persist has loaded, before the screen opens.
+  when !draftsReady {
+    draftDay = dayTheme
+    draftNight = nightTheme
+    draftLat = latText
+    draftLon = lonText
+    draftOffset = "${offsetMin}"
+    draftEnabled = enabled
+    draftsReady = true
+  }
+
+  source here = android.location
+
+  on here first {
+    if value != null && value.available && value.lat != null && value.lon != null {
+      phoneLat = fixed(value.lat, 4)
+      phoneLon = fixed(value.lon, 4)
+      if preferPhone {
+        latText = ""
+        lonText = ""
+        draftLat = ""
+        draftLon = ""
+        preferPhone = false
+        lastBoundary = ""
+        kick = kick + 1
+      }
+    }
+  }
+
+  // Typed coordinates win. An empty pair falls back to the phone.
+  let useLat = latText != "" ? latText : phoneLat
+  let useLon = lonText != "" ? lonText : phoneLon
+  let placed = useLat != "" && useLon != ""
+
+  // Raw """ strings cannot interpolate. Install the engine with no values, then apply with sh()/int().
+  source engine = cmd("""
+set -e
+dir="$HOME/.local/share/omalauncher/auto-theme-switcher"
+mkdir -p "$dir"
+engine="$dir/sun_theme.py"
+tmp="$engine.new"
+cat > "$tmp" <<'END_SUN_THEME'
+#!/usr/bin/env python3
+# Sunrise/sunset theme switching for Omalauncher.
+# NOAA solar position locally; edits only the theme key in style.toml. Stdlib only.
+# This file must not contain triple-quoted strings: it is embedded in an OWL raw cmd.
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+# Apparent sunrise/sunset: 90 deg + 0.833 deg (solar radius + refraction).
+SOLAR_ZENITH_DEG = 90.833
+J2000 = 2451545.0
+OBLIQUITY_DEG = 23.4397
+UNIX_EPOCH_JD = 2440587.5
+DEG = math.pi / 180.0
+
+STYLE_DEFAULT = Path.home() / ".config" / "omalauncher" / "style" / "style.toml"
+# The last sunrise or sunset that was applied, also by a switch made off the widget's page.
+APPLIED_FILE = Path(__file__).resolve().parent / "last-boundary"
+THEME_DIRS = (
+    Path.home() / ".config" / "omarchy" / "themes",
+    Path.home() / ".local" / "share" / "omarchy" / "themes",
+)
+
+# Quoted or bare theme = value, optional trailing comment.
+THEME_LINE = re.compile(
+    r"^(\s*theme\s*=\s*)"
+    r"(?:(?P<q>[\"'])(?P<quoted>.*?)(?P=q)|(?P<bare>[A-Za-z0-9._-]+))"
+    r"(?P<suffix>\s*(?:#.*)?)?$"
+)
+
+THEME_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+@dataclass(frozen=True)
+class SolarEvents:
+    sunrise: datetime
+    sunset: datetime
+
+
+def _wrap_degrees(value: float) -> float:
+    return value % 360.0
+
+
+def julian_day(moment: datetime) -> float:
+    if moment.tzinfo is None:
+        moment = moment.astimezone()
+    return moment.timestamp() / 86400.0 + UNIX_EPOCH_JD
+
+
+def solar_events(day: date, latitude: float, longitude: float) -> SolarEvents | None:
+    if not math.isfinite(latitude) or not math.isfinite(longitude):
+        return None
+    if abs(latitude) > 90.0 or abs(longitude) > 180.0:
+        return None
+
+    # Local civil noon for that calendar day (TZ/DST from the process zone).
+    noon = datetime(day.year, day.month, day.day, 12, 0, 0).astimezone()
+    day_number = round(julian_day(noon) - J2000 + 0.0008 + longitude / 360.0)
+    mean_solar_day = day_number - longitude / 360.0
+
+    anomaly = _wrap_degrees(357.5291 + 0.98560028 * mean_solar_day)
+    center = (
+        1.9148 * math.sin(anomaly * DEG)
+        + 0.02 * math.sin(2 * anomaly * DEG)
+        + 0.0003 * math.sin(3 * anomaly * DEG)
+    )
+    ecliptic = _wrap_degrees(anomaly + center + 180.0 + 102.9372)
+    transit = (
+        J2000
+        + mean_solar_day
+        + 0.0053 * math.sin(anomaly * DEG)
+        - 0.0069 * math.sin(2 * ecliptic * DEG)
+    )
+    declination = math.asin(math.sin(ecliptic * DEG) * math.sin(OBLIQUITY_DEG * DEG))
+
+    denom = math.cos(latitude * DEG) * math.cos(declination)
+    if denom == 0.0:
+        return None
+    cos_hour = (
+        math.cos(SOLAR_ZENITH_DEG * DEG)
+        - math.sin(latitude * DEG) * math.sin(declination)
+    ) / denom
+    if not math.isfinite(cos_hour) or cos_hour > 1.0 or cos_hour < -1.0:
+        return None
+
+    hour_angle = math.acos(cos_hour) / DEG
+    sunrise = _from_julian(transit - hour_angle / 360.0)
+    sunset = _from_julian(transit + hour_angle / 360.0)
+    return SolarEvents(sunrise=sunrise, sunset=sunset)
+
+
+def _from_julian(jd: float) -> datetime:
+    return datetime.fromtimestamp((jd - UNIX_EPOCH_JD) * 86400.0).astimezone()
+
+
+def minute_of_day(moment: datetime) -> int:
+    local = moment.astimezone()
+    return local.hour * 60 + local.minute
+
+
+def apply_offset(moment: datetime, offset_minutes: int) -> datetime:
+    return moment + timedelta(minutes=offset_minutes)
+
+
+def period_at(now: datetime, sunrise: datetime, sunset: datetime) -> str:
+    if sunrise <= now < sunset:
+        return "day"
+    return "night"
+
+
+def resolve_boundary_token(
+    now: datetime,
+    today: SolarEvents,
+    yesterday: SolarEvents | None,
+) -> str:
+    # Pre-dawn night keeps yesterday's sunset date so the token does not flip at midnight.
+    period = period_at(now, today.sunrise, today.sunset)
+    if period == "day":
+        start = today.sunrise
+        label = "day"
+    elif now >= today.sunset:
+        start = today.sunset
+        label = "night"
+    else:
+        start = (
+            yesterday.sunset
+            if yesterday is not None
+            else today.sunset - timedelta(days=1)
+        )
+        label = "night"
+    local = start.astimezone()
+    return f"{local.date().isoformat()}@{label}@{minute_of_day(local)}"
+
+
+def next_boundary(
+    now: datetime,
+    today: SolarEvents,
+    tomorrow: SolarEvents | None,
+) -> datetime:
+    if now < today.sunrise:
+        return today.sunrise
+    if now < today.sunset:
+        return today.sunset
+    if tomorrow is not None:
+        return tomorrow.sunrise
+    # Tomorrow unknown (rare); nudge forward so `at` is not stuck on a past time.
+    return today.sunset + timedelta(hours=12)
+
+
+# Enough sunrise/sunset pairs to keep switching for a few days away from this page.
+UPCOMING_LIMIT = 8
+
+
+def upcoming_boundaries(
+    now: datetime,
+    latitude: float,
+    longitude: float,
+    offset_minutes: int,
+    count: int = UPCOMING_LIMIT,
+) -> list[int]:
+    found: list[int] = []
+    day = now.date() - timedelta(days=1)
+    for _ in range(count + 16):
+        raw = solar_events(day, latitude, longitude)
+        day = day + timedelta(days=1)
+        if raw is None:
+            continue
+        sunrise = apply_offset(raw.sunrise, offset_minutes)
+        sunset = apply_offset(raw.sunset, offset_minutes)
+        if sunrise >= sunset:
+            continue
+        for moment in (sunrise, sunset):
+            if moment > now:
+                found.append(int(moment.timestamp()))
+        if len(found) >= count:
+            break
+    return found[:count]
+
+
+def sanitize_theme(name: str) -> str | None:
+    text = str(name or "").strip()
+    if not text or not THEME_NAME.match(text) or text in (".", ".."):
+        return None
+    return text
+
+
+def read_theme(text: str) -> str | None:
+    for line in text.splitlines():
+        match = THEME_LINE.match(line)
+        if not match:
+            continue
+        if match.group("quoted") is not None:
+            return match.group("quoted")
+        return match.group("bare")
+    return None
+
+
+def set_theme_text(text: str, theme: str) -> tuple[str, bool]:
+    safe = sanitize_theme(theme)
+    if safe is None:
+        raise ValueError(f"invalid theme name: {theme!r}")
+
+    if text == "":
+        return f'version = 1\ntheme = "{safe}"\n', True
+
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    found = False
+    changed = False
+    for line in lines:
+        raw = line[:-1] if line.endswith("\n") else line
+        ended = line.endswith("\n")
+        match = THEME_LINE.match(raw)
+        if match and not found:
+            found = True
+            current = match.group("quoted")
+            if current is None:
+                current = match.group("bare")
+            quote = match.group("q") or '"'
+            suffix = match.group("suffix") or ""
+            if current == safe and match.group("q"):
+                out.append(line)
+            else:
+                prefix = match.group(1)
+                new_raw = f"{prefix}{quote}{safe}{quote}{suffix}"
+                out.append(new_raw + ("\n" if ended else ""))
+                changed = True
+        else:
+            out.append(line)
+
+    if not found:
+        if out and not out[-1].endswith("\n"):
+            out[-1] = out[-1] + "\n"
+        out.append(f'theme = "{safe}"\n')
+        changed = True
+
+    return "".join(out), changed
+
+
+def atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".style-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_style_text(path: Path) -> tuple[str | None, str | None]:
+    # Returns (text, error). Missing file is empty text, not an error.
+    if not path.exists():
+        return "", None
+    if not path.is_file():
+        return None, f"not a file: {path}"
+    try:
+        return path.read_text(encoding="utf-8"), None
+    except UnicodeDecodeError:
+        return None, "style.toml is not valid UTF-8"
+    except OSError as exc:
+        return None, f"cannot read style.toml: {exc}"
+
+
+def read_applied() -> str:
+    try:
+        return APPLIED_FILE.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def write_applied(token: str) -> None:
+    try:
+        atomic_write(APPLIED_FILE, token)
+    except OSError:
+        pass
+
+
+def theme_exists(name: str) -> bool:
+    safe = sanitize_theme(name)
+    if safe is None:
+        return False
+    return any((root / safe).is_dir() for root in THEME_DIRS)
+
+
+def list_themes() -> list[str]:
+    names: set[str] = set()
+    for root in THEME_DIRS:
+        if not root.is_dir():
+            continue
+        try:
+            children = root.iterdir()
+        except OSError:
+            continue
+        for child in children:
+            if child.is_dir() and sanitize_theme(child.name) == child.name:
+                names.add(child.name)
+    return sorted(names)
+
+
+@dataclass
+class Status:
+    ok: bool
+    enabled: bool
+    period: str | None
+    sunrise: str | None
+    sunset: str | None
+    next_switch: str | None
+    next_unix: int | None
+    desired: str | None
+    current: str | None
+    boundary: str | None
+    polar: bool
+    changed: bool
+    applied: bool
+    skipped: str | None
+    error: str | None
+    themes: list[str] | None = None
+    upcoming: list[int] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "enabled": self.enabled,
+            "period": self.period,
+            "sunrise": self.sunrise,
+            "sunset": self.sunset,
+            "next_switch": self.next_switch,
+            "next_unix": self.next_unix,
+            "desired": self.desired,
+            "current": self.current,
+            "boundary": self.boundary,
+            "polar": self.polar,
+            "changed": self.changed,
+            "applied": self.applied,
+            "skipped": self.skipped,
+            "error": self.error,
+            "themes": self.themes,
+            "upcoming": self.upcoming,
+        }
+
+
+def _fmt_hm(moment: datetime | None) -> str | None:
+    if moment is None:
+        return None
+    return moment.astimezone().strftime("%H:%M")
+
+
+def compute_status(
+    *,
+    now: datetime | None = None,
+    latitude: float | None,
+    longitude: float | None,
+    day_theme: str,
+    night_theme: str,
+    offset_minutes: int = 0,
+    enabled: bool = True,
+    last_boundary: str = "",
+    override_until: int = 0,
+    style_path: Path = STYLE_DEFAULT,
+    do_apply: bool = False,
+    include_themes: bool = False,
+) -> Status:
+    now = (now or datetime.now().astimezone()).astimezone()
+    themes = list_themes() if include_themes else None
+
+    style_text, style_error = read_style_text(style_path)
+    current = read_theme(style_text) if style_text is not None else None
+    if style_error is not None:
+        return Status(
+            ok=False,
+            enabled=enabled,
+            period=None,
+            sunrise=None,
+            sunset=None,
+            next_switch=None,
+            next_unix=None,
+            desired=None,
+            current=current,
+            boundary=None,
+            polar=False,
+            changed=False,
+            applied=False,
+            skipped=None,
+            error=style_error,
+            themes=themes,
+        )
+
+    if latitude is None or longitude is None:
+        return Status(
+            ok=False,
+            enabled=enabled,
+            period=None,
+            sunrise=None,
+            sunset=None,
+            next_switch=None,
+            next_unix=None,
+            desired=None,
+            current=current,
+            boundary=None,
+            polar=False,
+            changed=False,
+            applied=False,
+            skipped="need-location",
+            error="latitude and longitude are required",
+            themes=themes,
+            upcoming=[],
+        )
+
+    today = now.date()
+    raw_today = solar_events(today, latitude, longitude)
+    raw_yesterday = solar_events(today - timedelta(days=1), latitude, longitude)
+    raw_tomorrow = solar_events(today + timedelta(days=1), latitude, longitude)
+
+    if raw_today is None:
+        return Status(
+            ok=True,
+            enabled=enabled,
+            period=None,
+            sunrise=None,
+            sunset=None,
+            next_switch=None,
+            next_unix=None,
+            desired=None,
+            current=current,
+            boundary=None,
+            polar=True,
+            changed=False,
+            applied=False,
+            skipped="polar",
+            error=None,
+            themes=themes,
+            upcoming=[],
+        )
+
+    today_ev = SolarEvents(
+        sunrise=apply_offset(raw_today.sunrise, offset_minutes),
+        sunset=apply_offset(raw_today.sunset, offset_minutes),
+    )
+    # Offset that puts sunset before sunrise cannot describe a day period.
+    if today_ev.sunrise >= today_ev.sunset:
+        return Status(
+            ok=True,
+            enabled=enabled,
+            period=None,
+            sunrise=_fmt_hm(raw_today.sunrise),
+            sunset=_fmt_hm(raw_today.sunset),
+            next_switch=None,
+            next_unix=None,
+            desired=None,
+            current=current,
+            boundary=None,
+            polar=True,
+            changed=False,
+            applied=False,
+            skipped="offset-wrap",
+            error=None,
+            themes=themes,
+            upcoming=[],
+        )
+
+    yesterday_ev = None
+    if raw_yesterday is not None:
+        yesterday_ev = SolarEvents(
+            sunrise=apply_offset(raw_yesterday.sunrise, offset_minutes),
+            sunset=apply_offset(raw_yesterday.sunset, offset_minutes),
+        )
+    tomorrow_ev = None
+    if raw_tomorrow is not None:
+        tomorrow_ev = SolarEvents(
+            sunrise=apply_offset(raw_tomorrow.sunrise, offset_minutes),
+            sunset=apply_offset(raw_tomorrow.sunset, offset_minutes),
+        )
+
+    period = period_at(now, today_ev.sunrise, today_ev.sunset)
+    desired = sanitize_theme(day_theme if period == "day" else night_theme)
+    token = resolve_boundary_token(now, today_ev, yesterday_ev)
+    times = upcoming_boundaries(now, latitude, longitude, offset_minutes)
+    nxt = (
+        datetime.fromtimestamp(times[0]).astimezone()
+        if times
+        else next_boundary(now, today_ev, tomorrow_ev)
+    )
+
+    status = Status(
+        ok=True,
+        enabled=enabled,
+        period=period,
+        sunrise=_fmt_hm(today_ev.sunrise),
+        sunset=_fmt_hm(today_ev.sunset),
+        next_switch=_fmt_hm(nxt),
+        next_unix=int(nxt.timestamp()),
+        desired=desired,
+        current=current,
+        boundary=token,
+        polar=False,
+        changed=False,
+        applied=False,
+        skipped=None,
+        error=None,
+        themes=themes,
+        upcoming=times,
+    )
+
+    if not do_apply:
+        return status
+    if not enabled:
+        status.skipped = "disabled"
+        return status
+    if override_until and int(now.timestamp()) < int(override_until):
+        status.skipped = "override"
+        return status
+    # An empty last_boundary forces the theme; otherwise each boundary applies once, so a
+    # theme picked by hand stays until the next one.
+    if last_boundary and token in (last_boundary, read_applied()):
+        status.skipped = "same-boundary"
+        return status
+    if desired is None:
+        status.ok = False
+        status.error = "desired theme is empty or invalid"
+        return status
+
+    # If theme trees exist on disk, refuse unknown names so we do not strand style.toml.
+    if any(root.is_dir() for root in THEME_DIRS) and not theme_exists(desired):
+        status.ok = False
+        status.error = f"theme not found: {desired}"
+        return status
+
+    assert style_text is not None
+    try:
+        new_text, changed = set_theme_text(style_text, desired)
+    except ValueError as exc:
+        status.ok = False
+        status.error = str(exc)
+        return status
+
+    status.changed = changed
+    if not changed:
+        write_applied(token)
+        status.applied = True
+        status.skipped = "already"
+        return status
+
+    try:
+        atomic_write(style_path, new_text)
+    except OSError as exc:
+        status.ok = False
+        status.error = f"cannot write style.toml: {exc}"
+        return status
+
+    write_applied(token)
+    status.applied = True
+    status.current = desired
+    return status
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Omalauncher sunrise/sunset theme switcher"
+    )
+    parser.add_argument(
+        "command",
+        choices=("status", "apply", "themes", "set-theme"),
+    )
+    parser.add_argument("--lat", default="")
+    parser.add_argument("--lon", default="")
+    parser.add_argument("--day", default="flexoki-light")
+    parser.add_argument("--night", default="ristretto")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--enabled", type=int, default=1)
+    parser.add_argument("--last-boundary", default="")
+    parser.add_argument("--override-until", type=int, default=0)
+    parser.add_argument("--style", type=Path, default=STYLE_DEFAULT)
+    parser.add_argument("--theme", default="")
+    parser.add_argument("--kick", type=int, default=0)
+    parser.add_argument("--now", default="")
+    return parser
+
+
+def _parse_coord(raw: str, limit: float) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or abs(value) > limit:
+        return None
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    now = None
+    if args.now:
+        now = datetime.fromisoformat(args.now)
+        if now.tzinfo is None:
+            now = now.astimezone()
+
+    if args.command == "themes":
+        print(json.dumps({"ok": True, "themes": list_themes()}))
+        return 0
+
+    if args.command == "set-theme":
+        safe = sanitize_theme(args.theme)
+        if safe is None:
+            print(json.dumps({"ok": False, "error": "missing or invalid --theme"}))
+            return 1
+        text, err = read_style_text(args.style)
+        if err is not None:
+            print(json.dumps({"ok": False, "error": err}))
+            return 1
+        assert text is not None
+        try:
+            new_text, changed = set_theme_text(text, safe)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 1
+        if changed:
+            try:
+                atomic_write(args.style, new_text)
+            except OSError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+                return 1
+        print(json.dumps({"ok": True, "changed": changed, "current": safe}))
+        return 0
+
+    status = compute_status(
+        now=now,
+        latitude=_parse_coord(args.lat, 90.0),
+        longitude=_parse_coord(args.lon, 180.0),
+        day_theme=args.day.strip(),
+        night_theme=args.night.strip(),
+        offset_minutes=args.offset,
+        enabled=bool(args.enabled),
+        last_boundary=args.last_boundary,
+        override_until=args.override_until,
+        style_path=args.style,
+        do_apply=args.command == "apply",
+        include_themes=True,
+    )
+    print(json.dumps(status.as_dict()))
+    return 0 if status.ok or status.skipped in ("need-location", "polar", "offset-wrap") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+END_SUN_THEME
+mv "$tmp" "$engine"
+echo ready
+""") every 24h
+
+  source report = cmd("python3 \"$HOME/.local/share/omalauncher/auto-theme-switcher/sun_theme.py\" apply --lat ${sh(useLat)} --lon ${sh(useLon)} --day ${sh(dayTheme)} --night ${sh(nightTheme)} --offset ${int(offsetMin)} --enabled ${int(enabled ? 1 : 0)} --last-boundary ${sh(lastBoundary)} --override-until ${int(overrideUntil)} --kick ${int(kick)} --style \"$HOME/.config/omalauncher/style/style.toml\"") every 30m json timeout 30s
+
+  let status = report
+  let rise = status.sunrise
+  let sett = status.sunset
+  let ready = engine == "ready"
+  let hasError = status != null && status.error != null && status.skipped != "need-location"
+  let period = !placed ? "" : status.polar ? "polar" : (status.period ?? "")
+  let dayOn = enabled && period == "day"
+  let nightOn = enabled && period == "night"
+  let usingPhone = latText == "" && lonText == "" && phoneLat != "" && phoneLon != ""
+  let askPhone = here != null && !here.granted && !placed
+  let low = tileHeight != null && tileHeight < 168
+  let nextLabel = status.next_switch == null ? "" : str.next(status.next_switch)
+
+  on report {
+    if value != null && value.boundary != null && value.applied {
+      lastBoundary = value.boundary
+    }
+    // Page is showing, so replace the persisted queue. Keep dueAt when it is still in the new list.
+    if value != null && value.upcoming != null {
+      let times = value.upcoming
+      if count(times) == 0 {
+        dueAt = 0
+        upcoming = []
+      } else if dueAt == 0 || !contains(times, dueAt) {
+        dueAt = times[0]
+        upcoming = drop(times, 1)
+      } else {
+        let i = indexOf(times, dueAt)
+        upcoming = drop(times, i + 1)
+      }
+    }
+  }
+
+  when ready {
+    kick = kick + 1
+  }
+
+  // Sources pause off this page. run still applies the theme, then the next persisted time is armed.
+  at dueAt {
+    let fired = dueAt
+    if enabled && placed {
+      run("python3 \"$HOME/.local/share/omalauncher/auto-theme-switcher/sun_theme.py\" apply --lat ${sh(useLat)} --lon ${sh(useLon)} --day ${sh(dayTheme)} --night ${sh(nightTheme)} --offset ${int(offsetMin)} --enabled 1 --last-boundary ${sh(lastBoundary)} --override-until ${int(overrideUntil)} --style \"$HOME/.config/omalauncher/style/style.toml\"")
+    }
+    let rest = filter(upcoming, t => num(t) > fired)
+    upcoming = drop(rest, 1)
+    dueAt = count(rest) > 0 ? rest[0] : 0
+  }
+
+  onTap: {
+    draftDay = dayTheme
+    draftNight = nightTheme
+    draftLat = latText
+    draftLon = lonText
+    draftOffset = "${offsetMin}"
+    draftEnabled = enabled
+    screen()
+  }
+
+  // A round sun or moon in an open sky, over hill arcs. Circles, not a pixel grid.
+  component Sky() {
+    Canvas {
+      fill: true
+      let mode = !placed ? "lost" : period == "day" ? "day" : period == "night" ? "night" : period == "polar" ? "polar" : "wait"
+      let daySky = mode == "day"
+      let nightSky = mode == "night"
+      let sky = daySky ? mix(blue, cyan, 0.22) : nightSky ? mix(color0, blue, 0.28) : mix(blue, purple, 0.34)
+      let farC = daySky ? mix(green, blue, 0.42) : nightSky ? mix(color0, green, 0.55) : mix(green, purple, 0.36)
+      let nearC = daySky ? mix(green, yellow, 0.16) : nightSky ? mix(green, color0, 0.28) : mix(green, orange, 0.14)
+      let sunC = yellow
+      let rayC = mix(yellow, white, 0.45)
+      let moonC = mix(white, yellow, 0.12)
+      let crater = mix(white, blue, 0.28)
+
+      rect(0, 0, width, height, fill: sky)
+      // Hill centers sit below the canvas, so each crest is a smooth arc.
+      circle(width * 0.22, height * 1.16, height * 0.4, fill: farC)
+      circle(width * 0.58, height * 1.18, height * 0.4, fill: farC)
+      circle(width * 0.94, height * 1.14, height * 0.42, fill: farC)
+      rect(0, height * 0.88, width, height, fill: nearC)
+      circle(width * 0.38, height * 1.06, height * 0.24, fill: nearC)
+      circle(width * 0.8, height * 1.08, height * 0.24, fill: nearC)
+
+      if daySky {
+        let sunR = min(height * 0.19, width * 0.11)
+        let sunX = sunR * 1.9
+        let sunY = sunR * 1.75
+        for i in range(8) {
+          rotate(i * 45 + 22, sunX, sunY) {
+            line(sunX, sunY - sunR * 1.22, sunX, sunY - sunR * 1.42, stroke: rayC, width: max(sunR * 0.09, 2), cap: round)
+          }
+        }
+        circle(sunX, sunY, sunR, fill: sunC)
+        circle(sunX - sunR * 0.32, sunY - sunR * 0.32, sunR * 0.2, fill: mix(yellow, white, 0.72))
+        let cr = min(height, width) * 0.05
+        let cx = width * 0.74
+        let cy = height * 0.26
+        circle(cx, cy, cr, fill: white)
+        circle(cx - cr * 0.72, cy + cr * 0.22, cr * 0.78, fill: white)
+        circle(cx + cr * 0.68, cy + cr * 0.12, cr * 0.86, fill: white)
+      } else if nightSky {
+        let moonR = min(height * 0.18, width * 0.1)
+        let moonX = width - moonR * 2.05
+        let moonY = moonR * 1.95
+        circle(width * 0.14, height * 0.18, 1.8, fill: white)
+        circle(width * 0.3, height * 0.34, 1.3, fill: alpha(white, 0.7))
+        circle(width * 0.46, height * 0.16, 2, fill: alpha(white, 0.85))
+        circle(width * 0.58, height * 0.3, 1.2, fill: alpha(white, 0.6))
+        circle(moonX, moonY, moonR, fill: moonC)
+        circle(moonX - moonR * 0.28, moonY - moonR * 0.18, moonR * 0.16, fill: crater)
+        circle(moonX + moonR * 0.24, moonY + moonR * 0.16, moonR * 0.1, fill: crater)
+        circle(moonX + moonR * 0.06, moonY - moonR * 0.34, moonR * 0.07, fill: crater)
+      } else if mode == "polar" {
+        let orb = min(height * 0.14, width * 0.08)
+        let sunX = width * 0.28
+        let moonX = width * 0.72
+        let orbY = height * 0.3
+        for i in range(8) {
+          rotate(i * 45 + 22, sunX, orbY) {
+            line(sunX, orbY - orb * 1.22, sunX, orbY - orb * 1.46, stroke: rayC, width: max(orb * 0.1, 2), cap: round)
+          }
+        }
+        circle(sunX, orbY, orb, fill: sunC)
+        circle(sunX - orb * 0.3, orbY - orb * 0.3, orb * 0.18, fill: mix(yellow, white, 0.7))
+        circle(moonX, orbY, orb, fill: moonC)
+        circle(moonX - orb * 0.26, orbY - orb * 0.16, orb * 0.14, fill: crater)
+      } else if mode == "lost" {
+        let orb = min(height * 0.14, width * 0.08)
+        let y = height * 0.3
+        circle(width * 0.28, y, orb, fill: sunC)
+        circle(width * 0.28 - orb * 0.3, y - orb * 0.3, orb * 0.18, fill: mix(yellow, white, 0.7))
+        circle(width * 0.72, y, orb, fill: moonC)
+        circle(width * 0.72 - orb * 0.24, y - orb * 0.14, orb * 0.14, fill: crater)
+      } else {
+        let c = width * 0.5
+        let y = height * 0.3
+        let s = min(height, width) * 0.055
+        circle(c, y, s, fill: white)
+        circle(c - s * 0.72, y + s * 0.22, s * 0.78, fill: white)
+        circle(c + s * 0.68, y + s * 0.12, s * 0.86, fill: white)
+      }
+    }
+  }
+  Column {
+    gap: low ? 8 : 6
+    fill: height
+    justify: low ? "spaceBetween" : "start"
+    Column {
+      gap: 2
+      Row {
+        align: center
+        Text { text: str.title; style: small; color: muted; weight: 1; maxLines: 1 }
+        Text {
+          text: !ready ? "…" : period == "day" ? str.day : period == "night" ? str.night : period == "polar" ? str.polar : enabled ? str.on : str.off
+          style: label
+          color: !enabled || !ready ? muted : period == "day" ? yellow : period == "night" ? accent : muted
+        }
+      }
+      if hasError {
+        Text { text: status.error; style: small; color: red; maxLines: 2 }
+      }
+    }
+
+    if !low {
+      Box {
+        weight: 1
+        fill: width
+        clip: true
+        radius: 10 * corners
+        Sky { fill: true }
+      }
+    }
+
+    if status.polar {
+      Text { text: str.polar; style: body; color: muted; maxLines: 2 }
+    } else if !placed {
+      Text {
+        text: askPhone ? str.allowLocation : str.needLocation
+        style: body
+        color: accent
+        maxLines: 2
+      }
+    } else {
+      Row {
+        align: bottom
+        Column {
+          weight: 1
+          gap: 0
+          Text {
+            text: rise == null ? "—" : rise
+            style: low ? "body" : "title"
+            color: yellow
+            maxLines: 1
+          }
+          Text { text: str.sunrise; style: label; color: muted; maxLines: 1 }
+        }
+        Column {
+          weight: 1
+          gap: 0
+          align: end
+          Text {
+            text: sett == null ? "—" : sett
+            style: low ? "body" : "title"
+            color: orange
+            align: end
+            maxLines: 1
+          }
+          Text { text: str.sunset; style: label; color: muted; align: end; maxLines: 1 }
+        }
+      }
+    }
+
+    Column {
+      gap: 4
+      Row {
+        align: center
+        gap: 8
+        Text { text: str.day; style: label; color: dayOn ? yellow : muted }
+        Text {
+          text: dayTheme == "" ? "—" : dayTheme
+          style: small
+          weight: 1
+          maxLines: 1
+          color: dayOn ? yellow : foreground
+        }
+      }
+      Row {
+        align: center
+        gap: 8
+        Text { text: str.night; style: label; color: nightOn ? accent : muted }
+        Text {
+          text: nightTheme == "" ? "—" : nightTheme
+          style: small
+          weight: 1
+          maxLines: 1
+          color: nightOn ? accent : foreground
+        }
+      }
+      if nextLabel != "" && !low {
+        Text { text: nextLabel; style: small; color: muted; maxLines: 1 }
+      }
+    }
+  }
+
+  screen {
+    title: str.settings
+    Column {
+      scroll: true
+      gap: 12
+      padding: 4
+
+      Box {
+        height: 168
+        fill: width
+        clip: true
+        radius: 10 * corners
+        Sky { fill: true }
+      }
+
+      Column {
+        gap: 4
+        padding: 12
+        radius: 10 * corners
+        background: surface
+        Row {
+          align: center
+          Text {
+            text: hasError ? str.error : !placed ? str.needLocation : period == "day" ? str.day : period == "night" ? str.night : period == "polar" ? str.polar : "…"
+            style: title
+            weight: 1
+            maxLines: 1
+            color: hasError ? red : period == "day" ? yellow : period == "night" ? accent : foreground
+          }
+          Text { text: enabled ? str.on : str.off; color: enabled ? accent : muted }
+        }
+        Row {
+          Column {
+            weight: 1
+            gap: 0
+            Text { text: str.sunrise; style: label; color: muted }
+            Text { text: rise == null ? "—" : rise; style: title; color: yellow; maxLines: 1 }
+          }
+          Column {
+            weight: 1
+            gap: 0
+            align: end
+            Text { text: str.sunset; style: label; color: muted; align: end }
+            Text { text: sett == null ? "—" : sett; style: title; color: orange; align: end; maxLines: 1 }
+          }
+        }
+        if nextLabel != "" {
+          Text { text: nextLabel; style: small; color: muted; maxLines: 1 }
+        }
+        if hasError {
+          Text { text: status.error; style: small; color: red; maxLines: 3 }
+        }
+      }
+
+      Row {
+        align: center
+        padding: 4
+        Text { text: str.switching; weight: 1 }
+        Button {
+          text: draftEnabled ? str.on : str.off
+          color: draftEnabled ? accent : muted
+          onTap: {
+            draftEnabled = !draftEnabled
+            enabled = draftEnabled
+            lastBoundary = ""
+            kick = kick + 1
+          }
+        }
+      }
+
+      Column {
+        gap: 8
+        padding: 12
+        radius: 10 * corners
+        background: surface
+        Text { text: str.location; style: muted }
+        Text {
+          text: usingPhone ? "${str.usingPhone} · ${phoneLat}, ${phoneLon}" : placed ? "${useLat}, ${useLon}" : askPhone ? str.allowLocation : str.needLocation
+          style: small
+          color: placed ? foreground : accent
+          maxLines: 2
+        }
+        Button {
+          text: str.usePhone
+          onTap: {
+            location("request")
+            preferPhone = true
+            if here != null && here.available && here.lat != null && here.lon != null {
+              phoneLat = fixed(here.lat, 4)
+              phoneLon = fixed(here.lon, 4)
+              latText = ""
+              lonText = ""
+              draftLat = ""
+              draftLon = ""
+              preferPhone = false
+              lastBoundary = ""
+              kick = kick + 1
+            }
+          }
+        }
+        Row {
+          gap: 10
+          Column {
+            weight: 1
+            gap: 4
+            Text { text: str.latitude; style: label; color: muted }
+            Input { text: draftLat; placeholder: str.notSet; onChange: draftLat = value }
+          }
+          Column {
+            weight: 1
+            gap: 4
+            Text { text: str.longitude; style: label; color: muted }
+            Input { text: draftLon; placeholder: str.notSet; onChange: draftLon = value }
+          }
+        }
+      }
+
+      Column {
+        gap: 6
+        padding: 12
+        radius: 10 * corners
+        background: surface
+        Text { text: str.offset; style: muted }
+        Input { text: draftOffset; placeholder: "0"; onChange: draftOffset = value }
+        Text { text: str.offsetHint; style: small; color: muted }
+      }
+
+      Column {
+        gap: 8
+        padding: 12
+        radius: 10 * corners
+        background: surface
+        Text { text: str.themes; style: muted }
+        Text { text: str.hint; style: small; color: muted }
+        Text { text: str.dayTheme; style: label; color: muted }
+        Input { text: draftDay; placeholder: str.notSet; onChange: draftDay = value }
+        Text { text: str.nightTheme; style: label; color: muted }
+        Input { text: draftNight; placeholder: str.notSet; onChange: draftNight = value }
+        Button {
+          text: str.save
+          onTap: {
+            dayTheme = trim(draftDay)
+            nightTheme = trim(draftNight)
+            latText = trim(draftLat)
+            lonText = trim(draftLon)
+            offsetMin = int(num(draftOffset, 0))
+            enabled = draftEnabled
+            lastBoundary = ""
+            kick = kick + 1
+            refresh()
+            close()
+          }
+        }
+        Button {
+          text: str.applyNow
+          color: muted
+          onTap: {
+            lastBoundary = ""
+            overrideUntil = 0
+            kick = kick + 1
+            refresh()
+          }
+        }
+        Button {
+          text: str.hold
+          color: muted
+          onTap: {
+            if status.next_unix != null && status.next_unix > 0 {
+              overrideUntil = status.next_unix
+            }
+            close()
+          }
+        }
+      }
+
+      Text { text: str.installed; style: muted }
+      for t in (status.themes ?? []) key t {
+        Row {
+          gap: 6
+          align: center
+          Text {
+            text: t
+            weight: 1
+            maxLines: 1
+            color: draftDay == t || draftNight == t ? foreground : muted
+          }
+          Button {
+            text: str.day
+            color: draftDay == t ? yellow : muted
+            onTap: {
+              draftDay = t
+              dayTheme = t
+              lastBoundary = ""
+              kick = kick + 1
+            }
+          }
+          Button {
+            text: str.night
+            color: draftNight == t ? accent : muted
+            onTap: {
+              draftNight = t
+              nightTheme = t
+              lastBoundary = ""
+              kick = kick + 1
+            }
+          }
+        }
+      }
+    }
+  }
+}

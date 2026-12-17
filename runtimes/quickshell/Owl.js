@@ -22,6 +22,19 @@
 // object would not). Colors, gradients and functions are the three classes
 // below; a 3D mesh (owl 22) is a fourth, Mesh, further down.
 
+// All of it is inside one function. Qt looks a library's own top-level names up
+// through the QML context every time they're called, which was a third of a
+// drawing that calls run() and num() a hundred thousand times; a function's
+// inner names it finds at once. What QML uses is handed out at the end.
+
+var owl = (function() {
+
+// Before their first use, or Qt warns of each one inside a function.
+// The name a widget reads its strings { } by: str.feels.
+var STRINGS = "str"
+var clockRead = false
+var COLOR_PROPS = ["color", "background", "borderColor", "track", "tint", "fallback"]
+
 // ------------------------------------------------------------------ values
 
 function Col(theme, argb, alpha) {
@@ -364,10 +377,11 @@ function isLetter(c) {
 function isLetterOrDigit(c) { return isLetter(c) || isDigit(c) }
 function isSpace(c) { return c === " " || c === "\t" || c === "\r" || c === "\n" || c === "\f" || c === "\u000b" || c === " " }
 
+var NO_PARTS = []
+
 function token(type, textIn, pos, nl, extra) {
-  var t = { type: type, text: textIn, pos: pos, nl: nl, num: 0, pair: null, parts: [] }
-  if (extra) for (var k in extra) t[k] = extra[k]
-  return t
+  return { type: type, text: textIn, pos: pos, nl: nl, num: extra && extra.num !== undefined ? extra.num : 0,
+    pair: extra && extra.pair || null, parts: extra && extra.parts || NO_PARTS }
 }
 
 function trimIndent(s) {
@@ -405,13 +419,19 @@ function lex(src, start, end) {
 
   function add(t) { out.push(t); nl = false }
 
+  // Qt's engine makes an object of each charAt and each `+=` of one, and a file can be a megabyte of pictures:
+  // read a character at a time, its strings left hundreds of megabytes for the garbage collector, whose runs then
+  // stalled the widget's frames. So what's scanned is read as codes, and taken out in one piece.
   function skipSpace() {
     while (i < stop) {
-      var c = src.charAt(i)
-      if (c === "\n") { nl = true; i++ }
-      else if (isSpace(c)) i++
-      else if (src.substr(i, 2) === "//") { while (i < stop && src.charAt(i) !== "\n") i++ }
-      else if (src.substr(i, 2) === "/*") {
+      var c = src.charCodeAt(i)
+      if (c === 10) { nl = true; i++ }
+      else if (c === 32 || (c >= 9 && c <= 13) || c === 160) i++
+      else if (c !== 47) return
+      else if (src.charCodeAt(i + 1) === 47) {
+        var end = src.indexOf("\n", i)
+        i = end < 0 || end > stop ? stop : end
+      } else if (src.charCodeAt(i + 1) === 42) {
         var close = src.indexOf("*/", i + 2)
         if (close < 0 || close >= stop) throw new CompileError("unterminated comment", i)
         if (src.slice(i, close).indexOf("\n") >= 0) nl = true
@@ -491,9 +511,34 @@ function lex(src, start, end) {
     throw new CompileError("unterminated ${", from - 2)
   }
 
+  // The text up to the next of the characters given by their codes, which it moves to.
+  function plain(a, b, c, d) {
+    var from = i
+    while (i < stop) {
+      var k = src.charCodeAt(i)
+      if (k === a || k === b || k === c || k === d) break
+      i++
+    }
+    return src.slice(from, i)
+  }
+
+  // A string's text from i to its closing quote, or null when there's more to it than plain text.
+  function plainString(quote) {
+    var close = src.indexOf(quote, i)
+    if (close < 0 || close >= stop) return null
+    var body = src.slice(i, close)
+    return body.indexOf("\\") >= 0 || (quote === "\"" && (body.indexOf("${") >= 0 || body.indexOf("\n") >= 0)) ? null : body
+  }
+
   function string() {
     var s = i
     i++
+    var whole = plainString("\"")
+    if (whole !== null) {
+      i += whole.length + 1
+      add(token(T_STR, src.slice(s, i), s, nl, { parts: [{ lit: whole }] }))
+      return
+    }
     var parts = []
     var buf = ""
     while (i < stop && src.charAt(i) !== "\n") {
@@ -513,8 +558,9 @@ function lex(src, start, end) {
         i++
         continue
       }
-      buf += c
-      i++
+      // A $ that starts no ${ is itself.
+      if (c === "$") { buf += c; i++ }
+      buf += plain(34, 92, 36, 10)
     }
     throw new CompileError("unterminated string", s)
   }
@@ -522,6 +568,12 @@ function lex(src, start, end) {
   function singleQuoted() {
     var s = i
     i++
+    var whole = plainString("'")
+    if (whole !== null) {
+      i += whole.length + 1
+      add(token(T_STR, src.slice(s, i), s, nl, { parts: [{ lit: whole }] }))
+      return
+    }
     var buf = ""
     while (i < stop) {
       var c = src.charAt(i)
@@ -535,8 +587,8 @@ function lex(src, start, end) {
         i += 2
         continue
       }
-      buf += c
-      i++
+      if (c === "\\") { buf += c; i++ }
+      buf += plain(39, 92, 39, 92)
     }
     throw new CompileError("unterminated string", s)
   }
@@ -560,7 +612,11 @@ function lex(src, start, end) {
     var s = i
     var c = src.charAt(i)
     if (isLetter(c) || c === "_") {
-      while (i < stop && (isLetterOrDigit(src.charAt(i)) || src.charAt(i) === "_")) i++
+      while (i < stop) {
+        var w = src.charCodeAt(i)
+        if ((w >= 97 && w <= 122) || (w >= 65 && w <= 90) || (w >= 48 && w <= 57) || w === 95 || (w > 127 && isLetter(src.charAt(i)))) i++
+        else break
+      }
       add(token(T_IDENT, src.slice(s, i), s, nl))
     } else if (isDigit(c)) {
       number()
@@ -591,6 +647,10 @@ var BLOCK_DECLS = ["meta", "requires", "strings"]
 var DECLS = ["source", "state", "let", "asset", "component", "meta", "requires", "strings"]
 var TRIGGERS = ["every", "at", "when", "on"]
 var LEVELS = [["??"], ["||"], ["&&"], ["==", "!="], ["<", "<=", ">", ">="], ["+", "-"], ["*", "/", "%"]]
+
+// An operator's row in LEVELS.
+var LEVEL_OF = {}
+LEVELS.forEach(function(ops, level) { ops.forEach(function(op) { LEVEL_OF[op] = level }) })
 
 function Parser(src, tokens) {
   this.src = src
@@ -632,16 +692,17 @@ Parser.prototype = {
   },
 
   // What the file is, from its first word: a widget, a face (a whole home
-  // page), an app, a panel, a key bar or the strip of apps. This runtime draws widgets and faces; it
-  // has no app drawer, no home screen to swipe a panel out of or to hold a strip above its prompt bar, and no
-  // soft keyboard for the extra keys to sit over.
+  // page), an app, a panel, a key bar, the strip of apps or a wallpaper. This runtime draws widgets and faces;
+  // it has no app drawer, no home screen to swipe a panel out of or to hold a strip above its prompt bar, no
+  // soft keyboard for the extra keys to sit over, and no phone lock screen or home to draw a wallpaper behind.
   widget: function() {
-    var kind = ["widget", "face", "app", "panel", "keybar", "strip"].filter(function(w) { return this.isId(this.t(), w) }, this)[0]
-    if (!kind) this.fail("an owl file starts with: widget \"name\" {, face \"name\" {, app \"name\" {, panel \"name\" {, keybar \"name\" { or strip \"name\" {")
+    var kind = ["widget", "face", "app", "panel", "keybar", "strip", "wallpaper"].filter(function(w) { return this.isId(this.t(), w) }, this)[0]
+    if (!kind) this.fail("an owl file starts with: widget \"name\" {, face \"name\" {, app \"name\" {, panel \"name\" {, keybar \"name\" {, strip \"name\" { or wallpaper \"name\" {")
     if (kind === "app") this.fail("this is an app, and only the launcher has an app drawer to open it from")
     if (kind === "panel") this.fail("this is a panel, and only the launcher has the home screen and prompt bar that open it")
     if (kind === "keybar") this.fail("this is a key bar, and only the launcher has the soft keyboard it sits over")
     if (kind === "strip") this.fail("this is a strip of apps, and only the launcher has the home screen and prompt bar it sits above")
+    if (kind === "wallpaper") this.fail("this is a wallpaper, and only the launcher draws one behind the phone's lock screen and home")
     this.next()
     var name = this.t().type === T_STR ? this.literalString(this.next()) : null
     this.punct("{")
@@ -903,16 +964,18 @@ Parser.prototype = {
     return c
   },
 
+  // What binds at least as tightly as `level`. One call an operand, not one for each level around it.
   binary: function(level) {
-    if (level === LEVELS.length) return this.unary()
-    var left = this.binary(level + 1)
-    while (this.t().type === T_PUNCT && LEVELS[level].indexOf(this.t().text) >= 0) {
-      var op = this.next()
-      left = { k: "bin", op: op.text, a: left, b: this.binary(level + 1), pos: op.pos }
+    var left = this.unary()
+    for (;;) {
+      var op = this.tokens[this.p]
+      if (op.type !== T_PUNCT) return left
+      var at = LEVEL_OF[op.text]
+      if (at === undefined || at < level) return left
+      this.p++
+      left = { k: "bin", op: op.text, a: left, b: this.binary(at + 1), pos: op.pos }
     }
-    return left
   },
-
   unary: function() {
     if (this.isP(this.t(), "!") || this.isP(this.t(), "-")) {
       var op = this.next()
@@ -1826,9 +1889,10 @@ function parseWithPattern(s, pattern, z) {
     mo = jan.getUTCMonth(); d = jan.getUTCDate()
   } else if (month !== null && v.hasOwnProperty("d")) {
     // A month and day without a year: this year's, where the day has to exist.
+    clockRead = true
     y = today.y; mo = month; d = v.d
     if (d < 1 || d > daysIn(y, mo)) return null
-  } else { y = today.y; mo = today.M; d = today.d }
+  } else { clockRead = true; y = today.y; mo = today.M; d = today.d }
   if (mo < 0 || mo > 11 || d < 1 || d > 31) return null
   if (d > daysIn(y, mo)) d = daysIn(y, mo)
   var h = 0, mi = 0, sec = 0, nanos = 0
@@ -2658,6 +2722,9 @@ var OPERATORS = {
 
 var MAX_MESH_TRIANGLES = 65536
 var MAX_SCENE_TRIANGLES = 60000
+// The most triangles the models of one frame may have, all its scenes together, those out of view or turned away
+// too: each is worked through before it's known not to show. What shows is held to MAX_SCENE_TRIANGLES a frame.
+var MAX_FRAME_TRIANGLES = 240000
 // The most triangles a mesh may have for a Bsp; past it the scene sorts it by depth alone.
 var MAX_BSP_TRIANGLES = 8192
 var FLOAT_MAX = 3.4028234663852886e38
@@ -3476,7 +3543,10 @@ var DEFAULT_LIGHT = [fr(0.4), 1, fr(0.6)]
 //
 // light is the direction toward the light, in the world; ambient how bright faces turned from it still are, 0 to
 // 1; fog an ARGB color that faces fade into as they near the camera's far end, from halfway there, or null.
-function Scene3d(camera, width, height, light, ambient, fog) {
+//
+// count is the frame's, shared by its scenes: shown, the triangles staged so far, and worked, those gone through.
+function Scene3d(camera, width, height, light, ambient, fog, count) {
+  this.count = count
   this.cam = camera
   this.w = width
   this.h = height
@@ -3554,6 +3624,9 @@ Scene3d.prototype = {
     }
     var pts = drawn.points
     var count = pts.length / 3
+    // Before anything is made for it; a mesh can have points no triangle uses.
+    this.count.worked += Math.max(drawn.triangles, Math.ceil(count / 3))
+    if (this.count.worked > MAX_FRAME_TRIANGLES) throw new WidgetError("models of more than " + MAX_FRAME_TRIANGLES + " triangles in one frame")
     var px = new Float64Array(count), py = new Float64Array(count), pz = new Float64Array(count)
     for (var i = 0; i < count; i++) {
       var x = pts[3 * i], y = pts[3 * i + 1], z = pts[3 * i + 2]
@@ -3666,33 +3739,58 @@ Scene3d.prototype = {
 
   // Projects corners a, b, c of src (9 numbers each) and stages the triangle.
   stage: function(src, a, b, c, texIndex) {
-    if (this.staged.length >= MAX_SCENE_TRIANGLES) throw new WidgetError("more than " + MAX_SCENE_TRIANGLES + " triangles in one scene")
-    var t = [(src[9 * a + 2] + src[9 * b + 2] + src[9 * c + 2]) / 3]
-    var at = [a, b, c]
-    for (var k = 0; k < 3; k++) {
-      var o = 9 * at[k]
-      var s = this.focal / src[o + 2]
-      t.push(this.w / 2 + src[o] * s, this.h / 2 - src[o + 1] * s)
-    }
-    for (var ch = 3; ch < 7; ch++)
-      t.push(clampNum(Math.floor((src[9 * a + ch] + src[9 * b + ch] + src[9 * c + ch]) / 3 + 0.5), 0, 255))
-    t.push(texIndex)
-    if (texIndex >= 0) for (k = 0; k < 3; k++) t.push(src[9 * at[k] + 7], src[9 * at[k] + 8])
+    if (++this.count.shown > MAX_SCENE_TRIANGLES) throw new WidgetError("more than " + MAX_SCENE_TRIANGLES + " triangles in one frame")
+    a *= 9
+    b *= 9
+    c *= 9
+    var x = this.w / 2, y = this.h / 2
+    var za = src[a + 2], zb = src[b + 2], zc = src[c + 2]
+    var sa = this.focal / za, sb = this.focal / zb, sc = this.focal / zc
+    // Written out in one go: an array grown number by number is made anew several times over.
+    var t = [(za + zb + zc) / 3, x + src[a] * sa, y - src[a + 1] * sa, x + src[b] * sb, y - src[b + 1] * sb, x + src[c] * sc, y - src[c + 1] * sc,
+      channel((src[a + 3] + src[b + 3] + src[c + 3]) / 3), channel((src[a + 4] + src[b + 4] + src[c + 4]) / 3),
+      channel((src[a + 5] + src[b + 5] + src[c + 5]) / 3), channel((src[a + 6] + src[b + 6] + src[c + 6]) / 3), texIndex]
+    if (texIndex >= 0) t.push(src[a + 7], src[a + 8], src[b + 7], src[b + 8], src[c + 7], src[c + 8])
     this.staged.push(t)
   },
 
   // The staged triangles far to near; ties keep the order the models came in.
   finish: function() {
-    var staged = this.staged
-    staged.forEach(function(t, i) { t.i = i })
-    staged.sort(function(x, y) { return y[0] - x[0] || x.i - y.i })
-    return staged
+    return farToNear(this.staged)
   }
 }
 
+function channel(x) { return x >= 254.5 ? 255 : x > 0 ? Math.floor(x + 0.5) : 0 }
+
+// Triangles by their depth, t[0], the farthest first, ties as they came: merged from the runs already in order,
+// which the models' own are, without a call per comparison as sort() has.
+function farToNear(list) {
+  var n = list.length
+  var ends = []
+  for (var i = 1; i <= n; i++) if (i === n || !(list[i][0] <= list[i - 1][0])) ends.push(i)
+  var from = list
+  while (ends.length > 1) {
+    var to = new Array(n), merged = [], start = 0
+    for (var r = 0; r < ends.length; r += 2) {
+      var mid = ends[r], end = r + 1 < ends.length ? ends[r + 1] : mid
+      var a = start, b = mid
+      for (var k = start; k < end; k++) to[k] = b >= end || (a < mid && from[a][0] >= from[b][0]) ? from[a++] : from[b++]
+      merged.push(end)
+      start = end
+    }
+    from = to
+    ends = merged
+  }
+  return from
+}
+
+// 0 to 255 as two hex digits.
+var HEX = []
+for (var hx = 0; hx < 256; hx++) HEX.push((hx < 16 ? "0" : "") + hx.toString(16))
+
 // ---------------------------------------------------------------- compiler
 
-var LEVEL = 31
+var LEVEL = 32
 var MAX_NODES = 500
 var MAX_SCREEN_NODES = 1000
 var MAX_ASSET_BYTES = 2097152
@@ -3896,6 +3994,14 @@ SINCE["launcher(\"lock\")"] = 30
 var RADIUS_SCREEN = "radius: screen"
 var PICK_INTO_STATE = "x = pickImages()"
 ;["screenRadius", RADIUS_SCREEN, "pickImage", PICK_INTO_STATE].forEach(function(k) { SINCE[k] = 31 })
+// owl 32: the launcher's app store as an app, which a widget acts on as launcher:store, and wallpaper files,
+// which only the launcher has.
+var STORE_APP = "launcher:store"
+var STORE_ACTION = "appAction(…, \"" + STORE_APP + "\")"
+var WALLPAPER_FILE = "wallpaper \"…\" { }"
+;[STORE_ACTION, WALLPAPER_FILE].forEach(function(k) { SINCE[k] = 32 })
+// Traditional Chinese, as strings { } sets name it; a file without a zht set shows its zh one (owl 32).
+var TRADITIONAL_CHINESE = "zht"
 // The handlers where reading the clipboard, placing a call, sending a text or deleting calls can come from.
 var PASTE_HANDLERS = ["onTap", "onLongPress"]
 var CALL_HANDLERS = ["onTap", "onLongPress"]
@@ -3908,8 +4014,6 @@ var SMS_SEND_COMMAND = "send text messages when you tap"
 var RTL_LANGUAGES = ["ar", "fa", "he", "ur", "ps", "sd", "ug", "yi", "dv", "ckb"]
 // What a frame's dt is at most, as on the launcher: after a pause nothing jumps.
 var MAX_FRAME_DT = 0.1
-// The name a widget reads its strings { } by: str.feels.
-var STRINGS = "str"
 
 // A pin: value as 64 lowercase hex digits, without openssl's colons or spaces; null if it isn't a SHA-256.
 function normalizePin(pin) {
@@ -4129,6 +4233,30 @@ Env.prototype = {
   },
   child: function(values) { return new Env(this.host, this, values) },
   lets: function(evs) { return new Env(this.host, this, evs.map(function(ev) { return new Lazy(ev) })) }
+}
+
+// An operator on two expressions. Two numbers, as most are, are worked out here; OPERATORS has the rest.
+function binary(name, x, y) {
+  var op = OPERATORS[name]
+  switch (name) {
+  case "+": return function(env) {
+    var a = x.k ? x.c : x.f(env), b = y.k ? y.c : y.f(env)
+    return typeof a === "number" && typeof b === "number" ? a + b : op(a, b)
+  }
+  case "-": return function(env) {
+    var a = x.k ? x.c : x.f(env), b = y.k ? y.c : y.f(env)
+    return typeof a === "number" && typeof b === "number" ? a - b : op(a, b)
+  }
+  case "*": return function(env) {
+    var a = x.k ? x.c : x.f(env), b = y.k ? y.c : y.f(env)
+    return typeof a === "number" && typeof b === "number" ? a * b : op(a, b)
+  }
+  case "==": return function(env) {
+    var a = x.k ? x.c : x.f(env), b = y.k ? y.c : y.f(env)
+    return typeof a === "number" && typeof b === "number" ? a === b || (a !== a && b !== b) : op(a, b)
+  }
+  }
+  return function(env) { return op(x.k ? x.c : x.f(env), y.k ? y.c : y.f(env)) }
 }
 
 function Budget(limit) {
@@ -4735,7 +4863,9 @@ Compiler.prototype = {
       })
     })
     var mine = {}
-    d.sets.filter(function(x) { return x.language === self.language }).forEach(function(set) {
+    var set = d.sets.filter(function(x) { return x.language === self.language })[0]
+      || d.sets.filter(function(x) { return self.language === TRADITIONAL_CHINESE && x.language === "zh" })[0]
+    ;(set ? [set] : []).forEach(function(set) {
       set.fields.forEach(function(f) { mine[f.name] = f })
     })
     var chosen = {}
@@ -5370,6 +5500,7 @@ Compiler.prototype = {
     if ((c.name === "screen" || c.name === "close") && this.screenAction === null) this.screenAction = c.pos
     // The reviewer sees what a widget would ask, as it sees a command.
     // Uninstalling and removing take apps away: the reviewer sees which entries a widget uses.
+    if (c.name === "appAction" && args.length > 1 && args[1].k && args[1].c === STORE_APP) this.since(STORE_ACTION, c.pos)
     if (c.name === "appAction") this.commands.push("act on an app from the drawer's menu: " + (first !== null ? first : "any of its entries"))
     if (c.name === "ask") this.commands.push(first !== null ? "ask the agent: " + first : "ask the agent something built from widget values")
     if (c.name === "run" || c.name === "terminal" || c.name === "app") {
@@ -5741,8 +5872,7 @@ Compiler.prototype = {
       if (e.op === "&&") return this.fold([x, y], function(env) { var v = run(x, env); return !truthy(v) ? v : run(y, env) })
       if (e.op === "||") return this.fold([x, y], function(env) { var v = run(x, env); return truthy(v) ? v : run(y, env) })
       if (e.op === "??") return this.fold([x, y], function(env) { var v = run(x, env); return v !== null ? v : run(y, env) })
-      var op = OPERATORS[e.op]
-      return this.fold([x, y], function(env) { return op(run(x, env), run(y, env)) })
+      return this.fold([x, y], binary(e.op, x, y))
     }
     case "cond": {
       var c = this.ex(e.c, s)
@@ -5773,9 +5903,8 @@ Compiler.prototype = {
       return new Ev(function(env) {
         return new Fn(n, function(args) {
           env.host.budget.tick(1)
-          var slots = []
-          for (var i = 0; i < n; i++) slots.push(i < args.length ? args[i] : null)
-          return run(body, new Env(env.host, env, slots))
+          // What it was given past its own names has no name to read it by, and one left out reads as null.
+          return run(body, new Env(env.host, env, args))
         })
       })
     }
@@ -5787,6 +5916,10 @@ Compiler.prototype = {
     var ref = this.lookup(e.name, s)
     if (ref !== null && ref.local) {
       var depth = ref.depth, i = ref.index
+      if (depth === 0) return new Ev(function(env) {
+        var v = env.slots[i]
+        return v === undefined ? null : v instanceof Lazy ? env.local(0, i) : v
+      })
       return new Ev(function(env) { return env.local(depth, i) })
     }
     if (ref !== null) {
@@ -5871,7 +6004,8 @@ Compiler.prototype = {
     if (e.args.length < b.min || e.args.length > b.max)
       this.fail(e.name + " takes " + (b.min === b.max ? String(b.min) : b.min + "-" + b.max) + " arguments, not " + e.args.length, e.pos)
     // The language the file is compiled for, the one strings picks.
-    if (e.name === "lang") return evOf(this.language)
+    // Traditional Chinese is zh to lang(), as it is a Chinese all the same.
+    if (e.name === "lang") return evOf(this.language === TRADITIONAL_CHINESE ? "zh" : this.language)
     // A secret in a request's URL, as enc(token).
     var urlSecret = e.name === "enc" && this.inUrl && e.args.length === 1 && this.isSecret(e.args[0], s) ? e.args[0] : null
     var args = urlSecret !== null ? [this.withSecrets(function() { return self.ex(urlSecret, s) })] : e.args.map(function(a) { return self.ex(a, s) })
@@ -5949,6 +6083,24 @@ function formatError(src, e) {
 // and drives the instance with setSource(), frame() and the handlers that
 // render() hands out.
 
+// Among the tile's names a let read: the wall clock. parseTime of a time without a date is today's, which sets
+// `clockRead`.
+var CLOCK = " clock"
+
+// What working something out read: the globals, by slot, the tile's names, and whether `time`. Lists, not
+// objects keyed by slot: Qt's engine keeps an object's number keys as an array as long as the highest, so noting
+// slot 1500 of a big widget took 12 KB for each let of each frame, and while its garbage collector was at work,
+// a hundred times as long as the let.
+// `noted` says by slot which Reading noted it last, one such list for each depth they're nested to, so each is
+// noted once; a cached let's slot stands there for all it was made from.
+function Reading(id, noted) {
+  this.id = id
+  this.noted = noted
+  this.time = false
+  this.slots = []
+  this.tiles = []
+}
+
 // `secrets` are the secret states kept from before, {name: {hosts, value}}: each comes back only while the
 // file still sends it to the same servers (program.secretHosts).
 function Instance(program, host, persisted, secrets) {
@@ -5958,19 +6110,30 @@ function Instance(program, host, persisted, secrets) {
   this.values = []
   this.letCache = []
   this.letTime = []
+  // The slots that are lets, and, per let, the tile's names it read (tileWidth, cols..., and CLOCK for the
+  // wall clock): letTiles. tileSeen is what each of those names was when a let last read it, and looked
+  // false once something changed, so the next let read asks the host for them again.
+  this.letSlots = []
+  this.letTiles = []
+  this.tileSeen = {}
+  this.looked = true
+  this.zoneOffset = new Date().getTimezoneOffset()
   this.sampled = []
   this.time = 0
+  // What's being worked out, innermost last, and what each has read so far: a let, a render or a drawing.
   this.tracking = []
+  // Each depth's `noted`, kept from one Reading to the next.
+  this.depths = []
+  this.readings = 0
   this.readsTime = false
   // What the host needs to skip work nobody would see: the globals a render,
-  // or a drawing inside reading(), read (`reads`, a set of slots while one
-  // records), what each cached let was made from (`letDeps`), and the globals
-  // that changed since the host last asked (`dirty`). Bookkeeping only: no
-  // value or render depends on it.
-  this.reads = null
+  // or a drawing inside reading(), read (a Reading's slots), and the globals
+  // that changed since the host last asked (`dirty`).
+  // letDeps is what each cached let was made from: a change to one of those
+  // slots, and to no other, has the let worked out again.
   this.renderReads = null
   this.letDeps = []
-  this.dirty = {}
+  this.dirty = []
   this.triggerLast = []
   this.firing = 0
   this.budget = new Budget(200000)
@@ -5983,6 +6146,7 @@ function Instance(program, host, persisted, secrets) {
   program.globals.forEach(function(g, slot) {
     self.values[slot] = null
     self.letCache[slot] = undefined
+    if (g.type === "let") self.letSlots.push(slot)
     if (g.type === "state") {
       if (g.persist && saved.hasOwnProperty(g.name)) self.values[slot] = fromJson(saved[g.name])
       else if (g.secret && kept.hasOwnProperty(g.name) && kept[g.name]
@@ -6026,8 +6190,12 @@ Instance.prototype = {
         return self.time
       },
       tile: function(name) {
-        var v = self.host.tile(name)
-        return name === "linux" ? v !== false : v === undefined ? null : v
+        var v = self.tileNow(name)
+        if (self.tracking.length) {
+          self.tileSeen[name] = v
+          self.noteTile(name)
+        }
+        return v
       },
       act: function(name, args) { self.host.act(name, args) },
       runInto: function(cmd, slot) { self.host.runInto(cmd, slot) },
@@ -6053,62 +6221,103 @@ Instance.prototype = {
     }
   },
 
+  // Only the innermost notes a read; endReading hands it on.
   noteRead: function(slot) {
-    if (this.reads) this.reads[slot] = true
-    for (var i = 0; i < this.tracking.length; i++) if (this.tracking[i].slots) this.tracking[i].slots[slot] = true
+    var n = this.tracking.length
+    if (!n) return
+    var into = this.tracking[n - 1]
+    if (into.noted[slot] === into.id) return
+    into.noted[slot] = into.id
+    into.slots.push(slot)
   },
 
-  // The globals f() reads, also counted as read by whatever records around it.
+  startReading: function() {
+    var depth = this.tracking.length
+    if (depth === this.depths.length) this.depths.push(this.program.globals.map(function() { return 0 }))
+    var reading = new Reading(++this.readings, this.depths[depth])
+    this.tracking.push(reading)
+    return reading
+  },
+
+  // What it read, whatever it's part of read too.
+  endReading: function() {
+    var done = this.tracking.pop()
+    var n = this.tracking.length
+    if (!n) return
+    if (done.time) this.tracking[n - 1].time = true
+    for (var i = 0; i < done.slots.length; i++) this.noteRead(done.slots[i])
+    for (var t = 0; t < done.tiles.length; t++) this.noteTile(done.tiles[t])
+  },
+
+  tileNow: function(name) {
+    if (name === CLOCK) return null
+    var v = this.host.tile(name)
+    return name === "linux" ? v !== false : v === undefined ? null : v
+  },
+
+  noteTile: function(name) {
+    var n = this.tracking.length
+    if (n && this.tracking[n - 1].tiles.indexOf(name) < 0) this.tracking[n - 1].tiles.push(name)
+  },
+
+  // The slots of the globals f() reads, also counted as read by whatever it's part of.
   reading: function(f) {
-    var outer = this.reads
-    this.reads = {}
-    try {
-      f()
-    } finally {
-      var got = this.reads
-      this.reads = outer
-      if (outer) for (var k in got) outer[k] = true
-    }
-    return got
+    var got = this.startReading()
+    try { f() } finally { this.endReading() }
+    return got.slots
   },
 
   // Whether a global that changed since the last ask was read by the last
-  // render, or is in `also` (what drawings read). Asking clears the changes.
+  // render, or is in `also` (what drawings read, by slot). Asking clears the changes.
   needsRender: function(also) {
-    var hit = false
-    for (var k in this.dirty) {
-      if ((this.renderReads && this.renderReads[k]) || (also && also[k])) { hit = true; break }
-    }
-    this.dirty = {}
-    return hit
+    var changes = this.dirty
+    this.dirty = []
+    for (var i = 0; i < changes.length; i++)
+      if ((this.renderReads && this.renderReads.indexOf(changes[i]) >= 0) || (also && also[changes[i]])) return true
+    return false
   },
+
+  noteChange: function(slot) { if (this.dirty.indexOf(slot) < 0) this.dirty.push(slot) },
 
   markTime: function() {
     this.readsTime = true
-    for (var i = 0; i < this.tracking.length; i++) this.tracking[i].time = true
+    if (this.tracking.length) this.tracking[this.tracking.length - 1].time = true
   },
 
   read: function(slot) {
     var g = this.program.globals[slot]
     if (g.type === "let") {
+      if (!this.looked) this.look()
       var cached = this.letCache[slot]
       if (cached !== undefined) {
         if (this.letTime[slot]) this.markTime()
+        var into = this.tracking.length ? this.tracking[this.tracking.length - 1] : null
+        if (into === null || into.noted[slot] === into.id) return cached
+        into.noted[slot] = into.id
         var deps = this.letDeps[slot]
-        if (deps) for (var d = 0; d < deps.length; d++) this.noteRead(deps[d])
+        for (var d = 0; d < deps.length; d++) this.noteRead(deps[d])
+        var tiles = this.letTiles[slot]
+        for (var t = 0; t < tiles.length; t++) this.noteTile(tiles[t])
         return cached
       }
-      var frame = { time: false, slots: {} }
-      this.tracking.push(frame)
+      var frame = this.startReading()
       var v
+      var clock = clockRead
+      clockRead = false
       try {
         v = run(g.value, this.env)
+        if (clockRead) {
+          this.tileSeen[CLOCK] = null
+          this.noteTile(CLOCK)
+        }
       } finally {
-        this.tracking.pop()
+        clockRead = clock
+        this.endReading()
       }
       this.letCache[slot] = v
       this.letTime[slot] = frame.time
-      this.letDeps[slot] = Object.keys(frame.slots).map(Number)
+      this.letDeps[slot] = frame.slots
+      this.letTiles[slot] = frame.tiles
       if (frame.time) this.markTime()
       return v
     }
@@ -6122,15 +6331,47 @@ Instance.prototype = {
     return value === undefined ? null : value
   },
 
+  // Every let, for what isn't tracked: the palette, or the tile's size as it changes.
   invalidate: function() {
     for (var i = 0; i < this.letCache.length; i++) this.letCache[i] = undefined
   },
 
+  // The lets made from a global that changed. A game's `every frame` writes a state or two, and its tables
+  // and meshes are lets that read neither: worked out again each frame, they were most of it.
+  invalidateSlot: function(slot) {
+    this.looked = false
+    var lets = this.letSlots
+    for (var i = 0; i < lets.length; i++) {
+      var l = lets[i]
+      if (this.letCache[l] !== undefined && this.letDeps[l].indexOf(slot) >= 0) this.letCache[l] = undefined
+    }
+  },
+
+  // The lets made from something no write names -- the tile, the wall clock, the machine's time zone -- which
+  // any change has always brought up to date: asked again once after one, by the first let read.
+  look: function() {
+    this.looked = true
+    var offset = new Date().getTimezoneOffset()
+    if (offset !== this.zoneOffset) {
+      this.zoneOffset = offset
+      return this.invalidate()
+    }
+    for (var name in this.tileSeen) {
+      var v = this.tileNow(name)
+      if (name !== CLOCK && v === this.tileSeen[name]) continue
+      this.tileSeen[name] = v
+      for (var i = 0; i < this.letSlots.length; i++) {
+        var l = this.letSlots[i]
+        if (this.letCache[l] !== undefined && this.letTiles[l].indexOf(name) >= 0) this.letCache[l] = undefined
+      }
+    }
+  },
+
   write: function(slot, v) {
     if (equals(this.values[slot], v)) return
-    this.dirty[slot] = true
+    this.noteChange(slot)
     this.values[slot] = v
-    this.invalidate()
+    this.invalidateSlot(slot)
     this.changed()
   },
 
@@ -6153,9 +6394,12 @@ Instance.prototype = {
         }
       }
     }
-    if (!equals(this.values[slot], v)) this.dirty[slot] = true
+    if (!equals(this.values[slot], v)) this.noteChange(slot)
+    // Equal isn't the same: a map's keys may come in another order.
+    var same = this.values[slot] === v
     this.values[slot] = v
-    this.invalidate()
+    if (same) this.looked = false
+    else this.invalidateSlot(slot)
     this.sample()
     this.changed()
   },
@@ -6170,15 +6414,18 @@ Instance.prototype = {
 
   sample: function() {
     var self = this
+    var taken = []
     this.program.globals.forEach(function(g, slot) {
       if (g.type !== "sampled") return
       var v = self.guard(g.name, function() { return run(g.of, self.env) }, null)
       var samples = self.sampled[slot]
       samples.push(v)
       if (samples.length > g.keep) samples.splice(0, samples.length - g.keep)
-      self.dirty[slot] = true
+      self.noteChange(slot)
+      taken.push(slot)
     })
-    this.invalidate()
+    // After them all, so each is taken with the others as they were.
+    for (var i = 0; i < taken.length; i++) this.invalidateSlot(taken[i])
   },
 
   // A frame of an animated widget: `time` moved, so whatever read it is stale.
@@ -6294,6 +6541,16 @@ Instance.prototype = {
     return this.program.triggers.some(function(t) { return t.kind === "frame" })
   },
 
+  // The frames a second it asks for with `fps`, or null for the host's own. For the host to ask after a render and
+  // on each frame, since it may go by `time`; that alone is no reason to render, so readsTime stays as it was.
+  frameRate: function() {
+    if (!this.program.fps) return null
+    var was = this.readsTime
+    var fps = num(this.evalSafe(this.program.fps, this.env))
+    this.readsTime = was
+    return fps
+  },
+
   stepFrame: function(dt) {
     var self = this
     var d = Math.max(0, Math.min(dt, MAX_FRAME_DT))
@@ -6319,9 +6576,17 @@ Instance.prototype = {
   // closures that run against this instance.
   render: function(screen) {
     var self = this
+    var result
+    var reads = this.reading(function() { result = self.rendered(screen) })
+    // The screen's reads count with the tile's: either on show is reason to draw again.
+    if (screen && this.renderReads) this.renderReads.forEach(function(slot) { if (reads.indexOf(slot) < 0) reads.push(slot) })
+    this.renderReads = reads
+    return result
+  },
+
+  rendered: function(screen) {
+    var self = this
     this.readsTime = false
-    var outerReads = this.reads
-    this.reads = {}
     var out = []
     var nodes = screen ? this.program.screen : this.program.root
     this.guard("render", function() { self.nodes(nodes || [], self.env, out) }, null)
@@ -6337,10 +6602,8 @@ Instance.prototype = {
     if (screen) result.title = this.program.screenTitle ? text(this.evalSafe(this.program.screenTitle, this.env)) : this.program.name
     // Last: the background and title above can be what reads `time`.
     result.readsTime = this.readsTime
-    // The screen's reads count with the tile's: either on show is reason to draw again.
-    if (screen && this.renderReads) for (var k in this.renderReads) this.reads[k] = true
-    this.renderReads = this.reads
-    this.reads = outerReads
+    // Among the render's reads, so a change to what `fps` goes by renders, and the host asks for it again.
+    this.frameRate()
     return result
   },
 
@@ -6463,7 +6726,7 @@ Instance.prototype = {
   draw: function(list, env, width, height) {
     var self = this
     var out = []
-    var count = { n: 0 }
+    var count = { n: 0, shown: 0, worked: 0 }
     try {
       // The widget's lets a frame reads first are worked out on the instance's
       // budget, not the draw's. A draw starts that budget again, as a render
@@ -6581,7 +6844,7 @@ Instance.prototype.drawScene = function(n, env, camera, named, out, count) {
   var light = named.light !== undefined ? vec3(named.light, 0) : DEFAULT_LIGHT
   var ambient = named.ambient !== undefined ? num(named.ambient) : null
   var fog = named.fog !== undefined ? argb(named.fog, this.hostBridge) : null
-  var s = new Scene3d(new Camera(camera), size[0], size[1], light, ambient === null ? 0.35 : ambient, fog)
+  var s = new Scene3d(new Camera(camera), size[0], size[1], light, ambient === null ? 0.35 : ambient, fog, count)
   this.scene = s
   try {
     this.drawList(n.children, env, [], count)
@@ -6590,17 +6853,17 @@ Instance.prototype.drawScene = function(n, env, camera, named, out, count) {
   }
   var tris = s.finish()
   if (!tris.length) return
-  var op = { op: "scene", xy: [], cols: [] }
+  var op = { op: "scene", xy: new Array(6 * tris.length), cols: new Array(tris.length) }
   if (s.textures.length) {
     op.srcs = s.textures
     op.tex = []
     op.uv = []
   }
-  function r2(x) { return Math.round(x * 100) / 100 }
   for (var i = 0; i < tris.length; i++) {
     var t = tris[i]
-    op.xy.push(r2(t[1]), r2(t[2]), r2(t[3]), r2(t[4]), r2(t[5]), r2(t[6]))
-    op.cols.push(hex8(((t[10] << 24) | (t[7] << 16) | (t[8] << 8) | t[9]) >>> 0))
+    for (var j = 0; j < 6; j++) op.xy[6 * i + j] = Math.round(t[j + 1] * 100) / 100
+    // #rrggbb as a canvas reads it, or #aarrggbb for one that shows what's behind.
+    op.cols[i] = "#" + (t[10] === 255 ? "" : HEX[t[10]]) + HEX[t[7]] + HEX[t[8]] + HEX[t[9]]
     if (op.tex) {
       op.tex.push(t[11])
       for (var k = 12; k < 18; k++) op.uv.push(t[11] >= 0 ? Math.round(t[k] * 10000) / 10000 : 0)
@@ -6640,8 +6903,6 @@ function trimRows(s) {
 }
 
 function envLets(env, evs) { return env.lets(evs) }
-
-var COLOR_PROPS = ["color", "background", "borderColor", "track", "tint", "fallback"]
 
 // A value for QML: Maps become objects, colors their #aarrggbb text.
 function plain(v) {
@@ -6728,13 +6989,47 @@ function mixArgb(x, y, t) {
 
 // ----------------------------------------------------------------- exports
 
-// QML's JS engine has no `module`; node does, and the tests use it.
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = {
-    compile: compile, parse: parse, lex: lex, formatError: formatError, Instance: Instance,
-    CompileError: CompileError, WidgetError: WidgetError, Col: Col, Gradient: Gradient, Fn: Fn,
-    show: show, text: text, num: num, parseJson: parseJson, toJson: toJson, fromJson: fromJson,
-    themeFromToml: themeFromToml, setWeekStart: setWeekStart, setZoneReader: setZoneReader, hex8: hex8, argb: argb, fmtTime: fmtTime, fixed: fixed, numText: numText,
-    run: run, Env: Env
-  }
+return {
+  compile: compile, parse: parse, lex: lex, formatError: formatError, Instance: Instance,
+  CompileError: CompileError, WidgetError: WidgetError, Col: Col, Gradient: Gradient, Fn: Fn, show: show,
+  text: text, num: num, parseJson: parseJson, toJson: toJson, fromJson: fromJson, themeFromToml: themeFromToml,
+  setWeekStart: setWeekStart, setZoneReader: setZoneReader, hex8: hex8, argb: argb, fmtTime: fmtTime,
+  fixed: fixed, numText: numText, run: run, Env: Env,
+  LEVEL: LEVEL, TWO: TWO, isLetterOrDigit: isLetterOrDigit
 }
+
+})()
+
+var compile = owl.compile
+var parse = owl.parse
+var lex = owl.lex
+var formatError = owl.formatError
+var Instance = owl.Instance
+var CompileError = owl.CompileError
+var WidgetError = owl.WidgetError
+var Col = owl.Col
+var Gradient = owl.Gradient
+var Fn = owl.Fn
+var show = owl.show
+var text = owl.text
+var num = owl.num
+var parseJson = owl.parseJson
+var toJson = owl.toJson
+var fromJson = owl.fromJson
+var themeFromToml = owl.themeFromToml
+var setWeekStart = owl.setWeekStart
+var setZoneReader = owl.setZoneReader
+var hex8 = owl.hex8
+var argb = owl.argb
+var fmtTime = owl.fmtTime
+var fixed = owl.fixed
+var numText = owl.numText
+var run = owl.run
+var Env = owl.Env
+// For the Omarchy plugin: its store's check of a widget's level, and a share link's code made short.
+var LEVEL = owl.LEVEL
+var TWO = owl.TWO
+var isLetterOrDigit = owl.isLetterOrDigit
+
+// QML's JS engine has no `module`; node does, and the tests use it.
+if (typeof module !== "undefined" && module.exports) module.exports = owl

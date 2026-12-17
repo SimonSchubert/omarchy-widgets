@@ -1,0 +1,525 @@
+face "productivity terminal" {
+  // Baseada na face "terminal", de SimonSchubert (licença MIT).
+  // Notas e lembretes ficam em ~/.terminal-notes; no foco, os apps de "distracting" somem.
+  meta { owl: 19; description: "A productivity terminal in Portuguese: apps within thumb reach, agenda, notes with reminders, voice input, focus mode, media controls and quick search"; version: "1.0.1"; license: "MIT"; category: "productivity" }
+
+  source modes = android.modes
+  statusBar: false
+
+  source now = clock every 1s
+  source dev = android.device
+  source sys = android.system every 1m
+  source bat = android.battery
+  source n = android.notifications
+  source apps = android.apps
+  source cal = android.calendar
+  source wx = http("https://wttr.in/?format=j1&lang=pt") every 30m timeout 10s json
+  source notesFile = file("~/.terminal-notes")
+  source media = android.media
+  source said = android.speech
+  source alarm = android.alarm
+
+  let mono = "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
+  let host = lower(replace(trim(dev.model ?? "phone"), " ", "-"))
+  let cur = wx.current_condition[0]
+  let place = lower(wx.nearest_area[0].areaName[0].value ?? "")
+  let level = bat.level ?? 0
+  let bars = round(level / 10)
+  let events = (cal.events ?? []).take(4)
+  let notes = lines(notesFile ?? "").filter(l => trim(l) != "")
+  state q = ""
+  state pinned = [] persist
+  state pinMode = false
+  // O nome no prompt, definido em [nome].
+  state userName = "" persist
+  state naming = false
+  let who = userName == "" ? "user" : userName
+  state draft = ""
+  // Cronômetro de foco: guarda o horário em que termina.
+  state endsAt = 0 persist
+  state ownDnd = false persist
+  at endsAt {
+    if ownDnd { dnd("all"); ownDnd = false }
+    notify("foco", "25 minutos terminaram")
+    endsAt = 0
+  }
+  // Lembretes: linhas de ~/.terminal-notes terminadas em " @<horário unix>" (a hora é calculada ao gravar a nota).
+  let reminders = notes.filter(l => !startsWith(l, "x ") && match(l, " @([0-9]+)$") != null).map(l => { t: num(match(l, " @([0-9]+)$")[0]), text: split(l, " @")[0] })
+  state doneAt = 0 persist
+  let nextAt = min(reminders.filter(r => r.t > doneAt).map(r => r.t)) ?? 0
+  at nextAt {
+    notify("lembrete", join(reminders.filter(r => r.t == nextAt).map(r => r.text), " · "))
+    doneAt = nextAt
+  }
+  // Foco: esconde estes apps (a busca ainda os encontra) e as notificações.
+  let distracting = ["youtube", "netflix", "instagram", "tiktok", "facebook", "reddit", "x"]
+  let left = endsAt > now ? endsAt - now : 0
+  let focusing = left > 0
+  // Resposta a uma notificação.
+  state replyKey = ""
+  state replyWho = ""
+  // Ditado: o que for dito vira nota ou lembrete.
+  on said.final {
+    if value { run("t=$(printf '%s' ${sh(value)} | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:].]*$//' -e 's/ @[0-9]*$//'); [ -n \"$t\" ] || exit 0; m=$(printf ' %s ' \"$t\" | grep -oE ' ([01]?[0-9]|2[0-3])([:h][0-5][0-9]|[hH]) | (às|As|as|Às) ([01]?[0-9]|2[0-3])( horas?)? ' | head -n 1); hm=$(printf '%s' \"$m\" | grep -oE '[0-9]+' | paste -sd: -); case $hm in '') ;; *:*) ;; *) hm=$hm:00 ;; esac; if [ -n \"$hm\" ]; then if printf '%s' \"$t\" | grep -qE '[Aa]manh(ã|a)'; then at=$(date -d \"tomorrow $hm\" +%s); else at=$(date -d \"today $hm\" +%s); [ \"$at\" -le \"$(date +%s)\" ] && at=$(date -d \"tomorrow $hm\" +%s); fi; t=\"$t @$at\"; fi; printf '%s\n' \"$t\" >> ~/.terminal-notes") }
+  }
+  let all = values(groupBy((apps ?? []).sortBy(a => -a.score), a => a.name)).map(g => g[0])
+  let clockApp = flatten([
+    all.filter(a => lower(a.name) == "relógio" || lower(a.name) == "clock" || contains(lower(a.package), "clockpackage") || contains(lower(a.package), "deskclock")),
+    all.filter(a => contains(lower(a.name), "relógio") || contains(lower(a.name), "clock"))
+  ])[0]
+  let weatherApp = flatten([
+    all.filter(a => lower(a.name) == "clima" || lower(a.name) == "weather" || contains(lower(a.package), "daemonapp")),
+    all.filter(a => contains(lower(a.name), "clima") || contains(lower(a.name), "weather") || contains(lower(a.package), "weather"))
+  ])[0]
+  let pinnedApps = filter(map(pinned, k => find(all, a => a.key == k)), a => a != null && !(focusing && indexOf(distracting, lower(a.name)) >= 0))
+  let rest = all.filter(a => (!a.system || a.score > 0) && indexOf(pinned, a.key) < 0 && !(focusing && indexOf(distracting, lower(a.name)) >= 0)).take(max(0, 14 - len(pinnedApps)))
+  let needle = lower(trim(q))
+  let found = needle == "" ? [] : flatten([
+    all.filter(a => startsWith(lower(a.name), needle)),
+    all.filter(a => !startsWith(lower(a.name), needle) && contains(lower(a.name), needle))
+  ]).take(12)
+
+  let hasMedia = media != null && media.title != null
+  let cameraApp = flatten([
+    all.filter(a => lower(a.name) == "câmera" || lower(a.name) == "camera"),
+    all.filter(a => contains(lower(a.package), "camera"))
+  ])[0]
+  // "g texto" pesquisa no Google, "y texto" no YouTube; "12*3" faz a conta.
+  let web = match(q, "^ *([gGyY]) +(.+)")
+  let sum = match(q, "^ *([0-9]+(?:[.,][0-9]+)?) *([-+*x/]) *([0-9]+(?:[.,][0-9]+)?) *$")
+  let va = sum == null ? 0 : num(replace(sum[0], ",", "."))
+  let vb = sum == null ? 0 : num(replace(sum[2], ",", "."))
+  let raw = sum == null ? null : sum[1] == "+" ? va + vb : sum[1] == "-" ? va - vb : sum[1] == "/" ? (vb == 0 ? null : va / vb) : va * vb
+  let result = raw == null ? null : round(raw * 1000000) / 1000000
+
+  let ink = mix(green, foreground, 0.55)
+  let soft = mix(foreground, background, 0.25)
+  let matrixGreen = green
+
+  background: alpha(background, 0.45)
+  padding: 0
+
+  component Prompt(cmd) {
+    Text { spans: [{text: "${who}@${host}", color: green, bold: true}, ":", {text: "~", color: blue, bold: true}, "$ ", {text: cmd, color: foreground}]; font: mono; fontSize: 13; maxLines: 1 }
+  }
+
+  component Out(line, tint = soft) {
+    Text { text: line; font: mono; fontSize: 13; color: tint; maxLines: 1 }
+  }
+
+  component AppName(app, hit = false) {
+    let isPinned = indexOf(pinned, app.key) >= 0
+    Text {
+      text: (isPinned ? "*" : "") + lower(replace(trim(app.name), " ", "-"))
+      font: mono
+      fontSize: 14
+      bold: true
+      maxLines: 1
+      padding: [8, 8]
+      radius: 6 * corners
+      color: hit ? background : isPinned ? matrixGreen : blue
+      background: hit ? green : alpha(green, 0.09)
+      onTap: {
+        if pinMode {
+          haptic()
+          pinned = indexOf(pinned, app.key) >= 0 ? filter(pinned, k => k != app.key) : flatten([pinned, [app.key]])
+        } else {
+          q = ""
+          androidApp(app.key)
+        }
+      }
+      onLongPress: {
+        haptic()
+        pinned = indexOf(pinned, app.key) >= 0 ? filter(pinned, k => k != app.key) : flatten([pinned, [app.key]])
+      }
+    }
+  }
+
+  component Toggle(label, on = false) {
+    Text { text: label; font: mono; fontSize: 12; maxLines: 1; align: center; fill: width; padding: [2, 9]; radius: 6 * corners; color: on ? background : ink; background: on ? green : alpha(green, 0.09) }
+  }
+
+  component Control(kind) {
+    Box {
+      size: 36
+      onTap: { haptic(); media(kind) }
+      Canvas {
+        let cx = width / 2
+        let cy = height / 2
+        let d = min(width, height) * 0.8
+        if kind == "toggle" {
+          circle(cx, cy, d / 2, fill: matrixGreen)
+          if media.playing == true {
+            rect(cx - d * 0.15, cy - d * 0.18, d * 0.11, d * 0.36, fill: background)
+            rect(cx + d * 0.04, cy - d * 0.18, d * 0.11, d * 0.36, fill: background)
+          } else {
+            path([[cx - d * 0.12, cy - d * 0.2], [cx + d * 0.21, cy], [cx - d * 0.12, cy + d * 0.2]], closed: true, fill: background)
+          }
+        } else {
+          let dir = kind == "next" ? 1 : -1
+          path([[cx - d * 0.19 * dir, cy - d * 0.2], [cx + d * 0.1 * dir, cy], [cx - d * 0.19 * dir, cy + d * 0.2]], closed: true, fill: matrixGreen)
+          rect(dir > 0 ? cx + d * 0.1 : cx - d * 0.18, cy - d * 0.2, d * 0.08, d * 0.4, fill: matrixGreen)
+        }
+      }
+    }
+  }
+
+  Box {
+    fill: true
+
+    Column {
+      fill: true
+      gap: 10
+      padding: [12, 9]
+
+      Spacer { height: 6 }
+
+      // Informações e notas: rolam se não couberem.
+      Column {
+        weight: 1
+        fill: width
+        scroll: true
+        gap: 10
+
+        Column {
+          // Some enquanto o teclado está aberto.
+          visible: screenInset < 120
+          fill: width
+          gap: 3
+          padding: [12, 9]
+          background: alpha(background, 0.8)
+          frost: 24
+          border: 1
+          borderColor: alpha(green, 0.45)
+          radius: 6 * corners
+
+          Box {
+            fill: width
+            onTap: if clockApp != null { androidApp(clockApp.key) }
+            Out { line: "${lower(fmtTime(now, "EEE d MMM yyyy"))}  ${fmtTime(now, "HH:mm:ss")}"; tint: ink }
+          }
+          Out { line: "up ${fmtDuration(sys.uptime ?? 0)} · mem ${fmtBytes(sys.memory.used ?? 0)}/${fmtBytes(sys.memory.total ?? 0)} · ${fmtBytes(sys.storage.free ?? 0)} livre"; tint: soft }
+          Text {
+            spans: [
+              "bat [",
+              {text: sub("##########", 0, bars), color: level < 20 ? red : green},
+              {text: sub("··········", 0, 10 - bars), color: alpha(soft, 0.6)},
+              "] ${level}%",
+              {text: bat.charging ? "  carregando" : "", color: soft}
+            ]
+            font: mono
+            fontSize: 13
+            color: ink
+            maxLines: 1
+            onTap: settings("battery")
+          }
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Text {
+              weight: 1
+              text: alarm.set ? "alarme ${lower(fmtTime(alarm.time, "EEE HH:mm"))}" : "sem alarme"
+              font: mono
+              fontSize: 13
+              color: alarm.set ? ink : soft
+              maxLines: 1
+              padding: [0, 8]
+              onTap: if alarm.app != null { androidApp(alarm.app) } else if clockApp != null { androidApp(clockApp.key) }
+            }
+            Text {
+              text: left > 0 ? "[parar ${pad(floor(left / 60), 2, "0")}:${pad(floor(left % 60), 2, "0")}]" : "[foco 25 min]"
+              font: mono
+              fontSize: 12
+              color: left > 0 ? soft : matrixGreen
+              maxLines: 1
+              padding: [8, 8]
+              onTap: {
+                haptic()
+                if endsAt > now {
+                  endsAt = 0
+                  if ownDnd { dnd("all"); ownDnd = false }
+                } else {
+                  endsAt = now + 1500
+                  if modes.dnd != true { dnd("priority"); ownDnd = true }
+                }
+              }
+            }
+          }
+          Spacer { height: 6 }
+
+          Column {
+            fill: width
+            gap: 3
+            onTap: if weatherApp != null { androidApp(weatherApp.key) } else { url("https://wttr.in") }
+            Prompt { cmd: "curl wttr.in" }
+            if cur {
+              Text { spans: [{text: "${cur.temp_C}°C ", color: soft, bold: true}, lower(trim(cur.lang_pt[0].value ?? cur.weatherDesc[0].value)), {text: place == "" ? "" : "  @ ${place}", color: soft}]; font: mono; fontSize: 13; color: ink; maxLines: 1 }
+            } else {
+              Out { line: "conectando…" }
+            }
+          }
+          Spacer { height: 6 }
+
+          Box {
+            fill: width
+            onTap: calendar("open")
+            Prompt { cmd: "cal --proximos" }
+          }
+          if !cal.granted {
+            Text { text: "toque para permitir a agenda"; font: mono; fontSize: 13; color: soft; maxLines: 1; onTap: calendar("request") }
+          } else if len(events) == 0 {
+            Out { line: "nada nos próximos 14 dias" }
+          } else {
+            for e in events key e.id {
+              Text {
+                spans: [{text: "[${lower(fmtTime(e.start, e.allDay ? "EEE d" : "EEE d HH:mm"))}] ", color: soft}, e.title]
+                font: mono
+                fontSize: 13
+                color: ink
+                maxLines: 1
+                onTap: calendar("open", e)
+              }
+            }
+          }
+          Spacer { height: 6 }
+
+          Box {
+            fill: width
+            onTap: settings("notifications")
+            Prompt { cmd: "tail -5 notify.log" }
+          }
+          if focusing {
+            Out { line: "(foco: ocultas)" }
+          } else if !n.available {
+            Text { text: "tail: sem permissão (toque para permitir)"; font: mono; fontSize: 13; color: red; maxLines: 1; onTap: notification("open", "") }
+          } else if n.count == 0 {
+            Out { line: "(vazio)" }
+          } else {
+            for item in n.items.take(5) key item.key {
+              Row {
+                fill: width
+                align: center
+                gap: 6
+                Text {
+                  spans: [{text: "[${fmtTime(item.time, "HH:mm")}] ", color: soft}, {text: "${lower(item.app ?? "")} ", color: cyan}, item.title]
+                  font: mono
+                  fontSize: 13
+                  color: ink
+                  maxLines: 1
+                  weight: 1
+                  padding: [0, 4]
+                  onTap: notification("open", item.key)
+                  onLongPress: { haptic(); notification("dismiss", item.key) }
+                }
+                if len((item.actions ?? []).filter(x => x.reply)) > 0 {
+                  Text { text: "[responder]"; font: mono; fontSize: 12; color: matrixGreen; maxLines: 1; padding: [4, 6]; onTap: { haptic(); replyKey = item.key; replyWho = item.title ?? item.app } }
+                }
+              }
+            }
+          }
+        }
+
+        Column {
+          fill: width
+          gap: 3
+          padding: [12, 9]
+          background: alpha(background, 0.8)
+          frost: 24
+          border: 1
+          borderColor: alpha(green, 0.45)
+          radius: 6 * corners
+
+          Prompt { cmd: "cat ~/.terminal-notes" }
+          // Toque marca como feita; segurar apaga.
+          for note, i in notes {
+            let done = startsWith(note, "x ")
+            Text {
+              text: done ? "[x] ${split(sub(note, 2, len(note)), " @")[0]}" : match(note, " @([0-9]+)$") != null ? "[ ] ${split(note, " @")[0]}  → ${lower(fmtTime(num(match(note, " @([0-9]+)$")[0]), "EEE HH:mm"))}" : "[ ] ${note}"
+              font: mono
+              fontSize: 13
+              color: done ? soft : ink
+              maxLines: 2
+              padding: [0, 7]
+              onTap: { haptic(); run("sed -i '/^[[:space:]]*$/d' ~/.terminal-notes && sed -i '${int(i + 1)}{s/^x //;t;s/^/x /}' ~/.terminal-notes") }
+              onLongPress: { haptic(); run("sed -i '/^[[:space:]]*$/d' ~/.terminal-notes && sed -i '${int(i + 1)}d' ~/.terminal-notes") }
+            }
+          }
+          Row {
+            gap: 6
+            align: center
+            Text { text: "+"; font: mono; fontSize: 13; color: matrixGreen; bold: true }
+            Box {
+              weight: 1
+              Text { visible: draft == ""; text: said.listening == true ? (said.text == "" ? "ouvindo…" : said.text) : said.error != null ? said.error : "nota ou 18:00 ligar"; color: soft; font: mono; fontSize: 13; maxLines: 1; padding: [0, 5, 0, 0] }
+              Input {
+                fill: width
+                color: foreground
+                fontSize: 13
+                underline: false
+                clear: true
+                onChange: draft = value
+                onSubmit: if trim(value) != "" { draft = ""; run("t=$(printf '%s' ${sh(trim(value))} | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:].]*$//' -e 's/ @[0-9]*$//'); [ -n \"$t\" ] || exit 0; m=$(printf ' %s ' \"$t\" | grep -oE ' ([01]?[0-9]|2[0-3])([:h][0-5][0-9]|[hH]) | (às|As|as|Às) ([01]?[0-9]|2[0-3])( horas?)? ' | head -n 1); hm=$(printf '%s' \"$m\" | grep -oE '[0-9]+' | paste -sd: -); case $hm in '') ;; *:*) ;; *) hm=$hm:00 ;; esac; if [ -n \"$hm\" ]; then if printf '%s' \"$t\" | grep -qE '[Aa]manh(ã|a)'; then at=$(date -d \"tomorrow $hm\" +%s); else at=$(date -d \"today $hm\" +%s); [ \"$at\" -le \"$(date +%s)\" ] && at=$(date -d \"tomorrow $hm\" +%s); fi; t=\"$t @$at\"; fi; printf '%s\n' \"$t\" >> ~/.terminal-notes") }
+              }
+            }
+            Text { text: said.listening == true ? "[parar]" : "[voz]"; font: mono; fontSize: 12; color: said.listening == true ? soft : matrixGreen; maxLines: 1; padding: [6, 6]; onTap: { haptic(); speech("toggle") } }
+          }
+        }
+      }
+
+      Row {
+        visible: hasMedia && screenInset < 120 && replyKey == ""
+        fill: width
+        align: center
+        gap: 8
+        padding: [10, 8]
+        background: alpha(background, 0.8)
+        frost: 24
+        border: 1
+        borderColor: alpha(green, 0.45)
+        radius: 6 * corners
+        Column {
+          weight: 1
+          gap: 2
+          onTap: media("open")
+          Text { text: media.title ?? ""; font: mono; fontSize: 12; color: ink; bold: true; maxLines: 1 }
+          Text { text: media.artist ?? lower(media.app ?? ""); font: mono; fontSize: 11; color: soft; maxLines: 1 }
+        }
+        Control { kind: "previous" }
+        Control { kind: "toggle" }
+        Control { kind: "next" }
+      }
+
+      if replyKey != "" {
+        Column {
+          fill: width
+          gap: 6
+          padding: [12, 9]
+          background: alpha(background, 0.8)
+          frost: 24
+          border: 1
+          borderColor: alpha(green, 0.45)
+          radius: 6 * corners
+          Row {
+            fill: width
+            align: center
+            Text { weight: 1; text: "responder a ${replyWho}"; font: mono; fontSize: 13; color: soft; maxLines: 1 }
+            Text { text: "[cancelar]"; font: mono; fontSize: 12; color: soft; padding: [4, 6]; onTap: replyKey = "" }
+          }
+          Input {
+            fill: width
+            color: foreground
+            fontSize: 14
+            clear: true
+            onSubmit: if trim(value) != "" { notification("reply", replyKey, trim(value)); haptic(); replyKey = "" }
+          }
+        }
+      }
+
+      // Apps e busca: fixos embaixo, ao alcance do polegar.
+      Column {
+        visible: replyKey == ""
+        fill: width
+        gap: 8
+        padding: [10, 10]
+        background: alpha(background, 0.8)
+        frost: 24
+        border: 1
+        borderColor: alpha(green, 0.45)
+        radius: 6 * corners
+
+        Row {
+          fill: width
+          align: center
+          gap: 4
+          Box {
+            weight: 1
+            padding: [4, 6]
+            onTap: launcher("drawer")
+            Prompt { cmd: needle == "" || web != null || sum != null ? "ls ~/apps" : "ls | grep ${needle}" }
+          }
+          Text { text: pinMode ? "[ok]" : "[fixar]"; font: mono; fontSize: 11; color: pinMode ? matrixGreen : soft; bold: pinMode; padding: [6, 8]; onTap: { haptic(); pinMode = !pinMode } }
+          Text { text: "[nome]"; font: mono; fontSize: 11; color: naming ? matrixGreen : soft; padding: [6, 8]; onTap: { haptic(); naming = !naming } }
+          Text { text: "[config]"; font: mono; fontSize: 11; color: soft; padding: [6, 8]; onTap: launcher("settings") }
+        }
+        if naming {
+          Input {
+            fill: width
+            placeholder: "seu nome (enter salva)"
+            color: foreground
+            fontSize: 14
+            clear: true
+            onSubmit: { userName = lower(replace(trim(value), " ", "-")); naming = false }
+          }
+        }
+        if web != null {
+          Out { line: "enter: pesquisar '${web[1]}' no ${lower(web[0]) == "g" ? "google" : "youtube"}"; tint: matrixGreen }
+        } else if sum != null {
+          Out { line: result == null ? "não dá para dividir por zero" : "= ${result}   (enter copia)"; tint: matrixGreen }
+        } else if needle == "" {
+          Flow {
+            gap: 8
+            for a in pinnedApps key a.key { AppName { app: a } }
+          }
+          Flow {
+            gap: 8
+            for a in rest key a.key { AppName { app: a } }
+          }
+        } else {
+          Flow {
+            gap: 8
+            for a, i in found key a.key { AppName { app: a; hit: i == 0 } }
+          }
+          if len(found) == 0 {
+            Out { line: "nada encontrado; enter pergunta ao agente" }
+          }
+        }
+        Row {
+          visible: screenInset < 120
+          fill: width
+          gap: 6
+          Box { weight: 1; onTap: { haptic(); torch("toggle") }; Toggle { label: "lanterna"; on: modes.torch == true } }
+          Box { weight: 1; onTap: { haptic(); dnd("toggle") }; Toggle { label: "silêncio"; on: modes.dnd == true } }
+          Box { weight: 1; onTap: settings("wifi"); Toggle { label: "wi-fi"; on: modes.wifi == true } }
+          Box { weight: 1; onTap: if cameraApp != null { androidApp(cameraApp.key) }; Toggle { label: "câmera" } }
+        }
+        Row {
+          gap: 0
+          align: center
+          padding: [4, 6]
+          Prompt { cmd: "" }
+          Box {
+            weight: 1
+            Text { visible: q == ""; text: "app, g google, y youtube"; color: soft; font: mono; fontSize: 14; maxLines: 1; padding: [0, 5, 0, 0] }
+            Input {
+              fill: width
+              text: q
+                color: foreground
+              fontSize: 14
+              underline: false
+              clear: true
+              onChange: q = value
+              onSubmit: {
+                if web != null {
+                  if lower(web[0]) == "g" {
+                    url("https://www.google.com/search?q=${enc(web[1])}")
+                  } else {
+                    url("https://www.youtube.com/results?search_query=${enc(web[1])}")
+                  }
+                } else if sum != null {
+                  if result != null { copy("${result}") }
+                } else if len(found) > 0 && needle != "" {
+                  androidApp(found[0].key)
+                } else if trim(value) != "" {
+                  ask(value)
+                }
+                q = ""
+              }
+            }
+          }
+        }
+      }
+      Spacer { height: screenInset }
+    }
+  }
+}

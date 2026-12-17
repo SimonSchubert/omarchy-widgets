@@ -1,0 +1,149 @@
+widget "black hole" {
+  meta { owl: 21; description: "A black hole bending the light of its disk and the stars behind it. Tilt the phone to look around, tap for another color"; version: "1.0"; license: "MIT"; category: "fun" }
+  size: 6x4
+  minSize: 2x2
+  padding: 0
+  fps: modes.saver ? 8 : 24
+
+  source modes = android.modes
+  source tilt = android.motion
+
+  // Disk colors, cool outer edge to hot inner one; a tap picks the next.
+  state look = 0 persist
+  let looks = [["#ff5a14", "#ffd9a0"], ["#2f6bff", "#d4ecff"], [magenta, foreground], [accent, foreground]]
+  let pick = looks[look % len(looks)]
+
+  // How far the view is from the one a phone in the hand has (y near 0.6).
+  let lean = clamp((tilt.y ?? 0.6) - 0.6, -0.6, 0.4)
+  let side = clamp(tilt.x ?? 0, -0.6, 0.6)
+
+  onTap: look = (look + 1) % len(looks)
+
+  // Each pixel's light ray is followed back from the eye, bent by gravity
+  // (Schwarzschild; lengths are in radii of the event horizon).
+  Shader {
+    fill: true
+    fallback: background
+    uniforms: { cool: pick[0], hot: pick[1], lean: lean, side: side }
+    code: """
+      uniform half4 cool;
+      uniform half4 hot;
+      uniform float lean;
+      uniform float side;
+
+      const int STEPS = 56;
+      const float INNER = 2.5;
+      const float OUTER = 7.5;
+
+      float hash(float2 p) {
+        float3 q = fract(float3(p.xyx) * 0.1031);
+        q += dot(q, q.yzx + 33.33);
+        return fract((q.x + q.y) * q.z);
+      }
+
+      // Smooth noise that repeats every `wrap` cells in y, to close the ring.
+      float noise(float2 p, float wrap) {
+        float2 i = floor(p);
+        float2 f = p - i;
+        f = f * f * (3.0 - 2.0 * f);
+        float y0 = mod(i.y, wrap);
+        float y1 = mod(i.y + 1.0, wrap);
+        return mix(mix(hash(float2(i.x, y0)), hash(float2(i.x + 1.0, y0)), f.x),
+                   mix(hash(float2(i.x, y1)), hash(float2(i.x + 1.0, y1)), f.x), f.y);
+      }
+
+      // Streaks of gas, the inner ones orbiting faster.
+      float gas(float r, float a, float t, float seed) {
+        float turn = fract(a / 6.2831853 + t * 1.1 / pow(r, 1.5));
+        float n = 0.6 * noise(float2(r * 3.0 + seed, turn * 9.0), 9.0);
+        return n + 0.4 * noise(float2(r * 9.0 + seed, turn * 22.0), 22.0);
+      }
+
+      // Light and cover of the disk where a ray crosses it.
+      float4 disk(float3 p, float3 v) {
+        float r = length(p.xz);
+        if (r < INNER || r > OUTER) return float4(0.0);
+        float a = atan(p.z, p.x);
+        // Two layers fade over each other, so the streaks never wind up.
+        float c = time / 24.0;
+        float f0 = fract(c);
+        float f1 = fract(c + 0.5);
+        float g = mix(gas(r, a, f1 * 24.0, 40.0 + 17.0 * mod(floor(c + 0.5), 50.0)),
+                      gas(r, a, f0 * 24.0, 17.0 * mod(floor(c), 50.0)),
+                      1.0 - abs(2.0 * f0 - 1.0));
+        float body = smoothstep(INNER, INNER + 0.5, r) * (1.0 - smoothstep(4.0, OUTER, r));
+        float dens = body * smoothstep(0.2, 0.8, g);
+        float heat = pow(INNER / r, 1.6);
+        // The side turning toward the eye is brighter.
+        float3 way = float3(p.z, 0.0, -p.x) / r;
+        float beam = 1.0 / (1.0 + 0.95 / sqrt(r) * dot(way, normalize(v)));
+        float3 col = mix(float3(cool.rgb), float3(hot.rgb), clamp(heat * beam * 0.9, 0.0, 1.0));
+        return float4(col * heat * beam * beam * 2.6 * (0.3 + g), 1.0) * dens;
+      }
+
+      float3 sky(float3 d) {
+        float2 s = float2(atan(d.x, -d.z), asin(clamp(d.y, -1.0, 1.0)));
+        s.x += time * 0.004;
+        float2 g = s * 26.0;
+        float2 id = floor(g);
+        float h = hash(id + 71.0);
+        float3 col = float3(0.0);
+        if (h > 0.45) {
+          float2 at = 0.2 + 0.6 * float2(hash(id + 13.0), hash(id + 37.0));
+          float m = length(g - id - at);
+          float size = 0.03 + 0.05 * hash(id + 5.0);
+          float tw = 0.75 + 0.25 * sin(time * (0.6 + h) + h * 90.0);
+          float3 tint = mix(float3(1.0, 0.82, 0.65), float3(0.7, 0.83, 1.0), hash(id + 91.0));
+          col = tint * tw * (1.0 - smoothstep(size * 0.4, size * 1.6, m)) * (0.35 + 1.4 * hash(id + 29.0));
+        }
+        float n = noise(s * 3.0 + 9.0, 512.0) * noise(s * 7.0 + 30.0, 512.0);
+        return col + float3(cool.rgb) * n * n * 0.22;
+      }
+
+      half4 main(float2 p) {
+        // Fit the disk to the tile, whatever its shape.
+        float unit = max(17.0 / size.x, 11.5 / size.y);
+        float2 q = (p - 0.5 * size) * float2(unit, -unit);
+        float roll = -0.16 + side * 0.35 + 0.02 * sin(time * 0.11);
+        q = float2(q.x * cos(roll) - q.y * sin(roll), q.x * sin(roll) + q.y * cos(roll));
+
+        float inc = clamp(0.17 - lean * 0.3 + 0.03 * sin(time * 0.17), 0.04, 0.6);
+        float far = 18.0;
+        float3 back = float3(0.0, sin(inc), cos(inc));
+        float3 up = float3(0.0, cos(inc), -sin(inc));
+        float3 v = normalize(float3(1.0, 0.0, 0.0) * q.x + up * q.y - back * far);
+        // Space is nearly flat out there: start close to the hole.
+        float3 x = back * far + v * (far - 10.0);
+
+        float3 ang = cross(x, v);
+        float h2 = dot(ang, ang);
+        float3 light = float3(0.0);
+        float through = 1.0;
+        bool fell = false;
+        float near = 100.0;
+
+        for (int i = 0; i < STEPS; i++) {
+          float r2 = dot(x, x);
+          float r = sqrt(r2);
+          near = min(near, r);
+          if (r < 1.02) { fell = true; break; }
+          if (r > 11.0 && dot(x, v) > 0.0) break;
+          float dt = max(0.14 * r, 0.1);
+          v -= x * (1.5 * h2 / (r2 * r2 * r) * dt);
+          float3 next = x + v * dt;
+          if (x.y * next.y < 0.0) {
+            float4 d = disk(mix(x, next, x.y / (x.y - next.y)), v);
+            light += d.rgb * through;
+            through *= 1.0 - 0.85 * d.a;
+          }
+          x = next;
+        }
+        // Right by the hole the stars are squeezed into noise: fade them out.
+        if (!fell) light += sky(normalize(v)) * through * smoothstep(2.2, 5.0, near);
+
+        light = 1.0 - exp(-light * 1.25);
+        return half4(half3(light), 1.0);
+      }
+    """
+  }
+}

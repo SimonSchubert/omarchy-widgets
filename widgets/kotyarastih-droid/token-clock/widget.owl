@@ -1,0 +1,511 @@
+// DeepSeek on the home screen: what is left on the account, what today and the week
+// cost, and whether tokens are cheap this minute. DeepSeek charges double in its peak
+// hours (01:00–04:00 and 06:00–10:00 UTC, Monday to Friday), so the timer beside the
+// balance counts to the cheaper hours — or to the end of them, in red.
+//
+// The days are the phone's days: the time zone comes from the phone, so the bars, the
+// "today" figure and the peak hours shown as the phone's clock all agree, wherever the
+// phone is.
+widget "token clock" {
+  size: 6x4
+  minSize: 3x4
+
+  meta {
+    owl: 24
+    description: "For DeepSeek: the balance and what today and the week cost, with the token price this minute, a timer to the cheaper hours, and the week day by day, split by OpenCode's history"
+    version: "1.8.1"
+    license: "MIT"
+    category: "finance"
+  }
+
+  requires { pacman: ["python"] }
+
+  strings {
+    en {
+      updated: t => "balance · updated ${t}"
+      agoNow: "just now"
+      agoMin: n => "${n} min ago"
+      agoHour: n => "${n} h ago"
+      noKey: "no key"
+      error: c => "error ${c}"
+      today: "today"
+      leftDays: n => "lasts ~${n} days"
+      leftHours: n => "lasts ~${n} h"
+      also: n => "also ${n}"
+      priceHead: "1M tokens · USD"
+      peakTag: "peak hours: ×2"
+      offTag: "off-peak: −50%"
+      inOut: (a, b) => "in $${a} · out $${b}"
+      costlyUntil: t => "costly: cheaper at ${t}"
+      soonCostly: t => "costly soon: from ${t}"
+      cheapUntil: t => "cheap: half price until ${t}"
+      peakLine: l => "peak 01:00–04:00 and 06:00–10:00 UTC, ${l} here"
+      peakAnd: "and"
+      cheap: "cheap"
+      costly: "costly"
+      unsplit: "no split"
+      splitNote: "colour by opencode history"
+      week: s => "7 days · ${s}"
+      weekCostly: s => " · costly ${s}"
+      collecting: "collecting history — fills up in a week"
+      timerDays: (d, hm) => "${d} d ${hm}"
+      refresh: "⟳ refresh"
+      account: "account ↗"
+      keyHint: "DeepSeek API key (platform.deepseek.com)"
+    }
+    ru {
+      updated: t => "баланс · обновлено ${t}"
+      agoNow: "только что"
+      agoMin: n => "${n} м назад"
+      agoHour: n => "${n} ч назад"
+      noKey: "нет ключа"
+      error: c => "ошибка ${c}"
+      today: "сегодня"
+      leftDays: n => "хватит на ~${n} дн."
+      leftHours: n => "хватит на ~${n} ч"
+      also: n => "ещё ${n}"
+      priceHead: "1M токенов · USD"
+      peakTag: "часы пик: ×2"
+      offTag: "off-peak: −50%"
+      inOut: (a, b) => "вход $${a} · выход $${b}"
+      costlyUntil: t => "дорого: скидка с ${t}"
+      soonCostly: t => "скоро дорого: с ${t}"
+      cheapUntil: t => "выгодно: дешевле вдвое до ${t}"
+      peakLine: l => "пик 01:00–04:00 и 06:00–10:00 UTC, по местному ${l}"
+      peakAnd: "и"
+      cheap: "дешевле"
+      costly: "дорого"
+      unsplit: "без разбивки"
+      splitNote: "цвет — по истории opencode"
+      week: s => "7 дней · ${s}"
+      weekCostly: s => " · дорого ${s}"
+      collecting: "копит историю — заполнится за неделю"
+      timerDays: (d, hm) => "${d} д ${hm}"
+      refresh: "⟳ обновить"
+      account: "кабинет ↗"
+      keyHint: "ключ API DeepSeek (platform.deepseek.com)"
+    }
+  }
+
+  // The API key is typed once on the phone and kept encrypted, never in the file.
+  state key = null secret
+
+  source sys = android.system every 5m
+  source now = clock every 1s
+  // The phone's time zone, as Android has it: the bars and "today" are the phone's
+  // days, and the peak hours show as the phone's clock. Empty when Android hasn't
+  // answered yet, and the script then falls back to the phone's Linux.
+  let tz = sys == null ? null : sys.timezone
+  let tzArg = tz ?? ""
+
+  // OpenCode keeps what every answer cost, at the off-peak price; a message sent in
+  // the peak hours cost double. The balance API only gives the total, so this is where
+  // a day's split into cheap and costly comes from. Days follow the time zone given,
+  // the same the widget counts them in.
+  let spendCode = """
+import datetime, json, os, sqlite3, sys, time
+from zoneinfo import ZoneInfo
+
+DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+
+
+def zone_of(name):
+    try:
+        return ZoneInfo(name) if name else None
+    except Exception:
+        return None
+
+
+def is_peak(ts):
+    d = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+    return d.weekday() < 5 and (1 <= d.hour < 4 or 6 <= d.hour < 10)
+
+
+days = 8
+if len(sys.argv) > 1:
+    try:
+        days = max(1, min(int(sys.argv[1]), 60))
+    except ValueError:
+        pass
+zone = zone_of(sys.argv[2] if len(sys.argv) > 2 else "")
+
+now = int(time.time())
+first = now - (days + 1) * 86400
+out = {}
+for i in range(days + 1):
+    key = datetime.datetime.fromtimestamp(now - i * 86400, zone).strftime("%Y-%m-%d")
+    out[key] = {"peak": 0.0, "off": 0.0}
+if os.path.exists(DB):
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=4)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "select time_created as t, "
+            "json_extract(data,'$.cost') as cost "
+            "from session_message where type='assistant' "
+            "and json_extract(data,'$.model.providerID')='deepseek' "
+            "and json_extract(data,'$.cost') is not null "
+            "and time_created>=?",
+            (first * 1000,),
+        )
+        for row in rows:
+            cost = float(row["cost"] or 0)
+            if cost <= 0:
+                continue
+            ts = row["t"] / 1000
+            key = datetime.datetime.fromtimestamp(ts, zone).strftime("%Y-%m-%d")
+            if key not in out:
+                out[key] = {"peak": 0.0, "off": 0.0}
+            which = "peak" if is_peak(ts) else "off"
+            out[key][which] += cost * (2 if which == "peak" else 1)
+        con.close()
+    except (sqlite3.Error, OSError, ValueError):
+        pass
+for v in out.values():
+    v["peak"] = round(v["peak"], 6)
+    v["off"] = round(v["off"], 6)
+print(json.dumps({"now": now, "tz": sys.argv[2] if len(sys.argv) > 2 else "", "days": out}, ensure_ascii=False))
+"""
+
+  source spend = cmd("python3 -c ${sh(spendCode)} 8 ${sh(tzArg)}") every 5m json timeout 20s status
+
+  // The balance: {out, err, code, ok}; without a key the source waits.
+  source bal = http(key == null ? null : "https://api.deepseek.com/user/balance", {Authorization: "Bearer ${key}"}) every 5m json status
+
+  // An account can hold several currencies (CNY, USD): take the one with more money.
+  let infos = bal == null || !bal.ok ? [] : bal.out.balance_infos ?? []
+  let info = infos.sortBy(i => -num(i.total_balance))[0]
+  let amount = info == null ? null : num(info.total_balance)
+  let cur = info == null ? "" : info.currency
+  let sym = cur == "USD" ? "$" : cur == "CNY" ? "¥" : cur == "" ? "" : "${cur} "
+  // No key typed, or the server no longer takes it.
+  let needKey = key == null || bal != null && bal.code == 401
+  // A day's spend by tariff, from OpenCode's history: {date: {peak, off}}.
+  let spendDays = spend != null && spend.ok && spend.out != null ? (spend.out.days ?? {}) : {}
+
+  state fetchedAt = 0 persist
+  on bal { fetchedAt = now }
+
+  // What was spent, day by day: the API only gives the balance, so a spend is its fall.
+  // Every drop adds to the day it was seen on; top-ups don't count.
+  state days = {} persist
+  state last = null persist
+  state lastCur = "" persist
+
+  on amount {
+    if amount != null {
+      let day = fmtTime(now, "yyyy-MM-dd")
+      // The currency changed: the last balance can't be compared to this one.
+      let drop = last == null || cur != lastCur ? 0 : last - amount
+      if drop > 0.000001 {
+        // Days are kept per currency: currencies don't add up.
+        days = set(days, "${day}|${cur}", get(days, "${day}|${cur}", 0) + drop)
+      }
+      last = amount
+      lastCur = cur
+      // Keep the last two months only.
+      let cutoff = now - 60 * 86400
+      days = reduce(keys(days), (m, k) => parseTime(sub(k, 0, 10)) < cutoff ? m : set(m, k, get(m, k)), {})
+    }
+  }
+
+  // The last 7 days, oldest on the left; today is the last bar.
+  let dayKeys = range(7).map(i => fmtTime(now - (6 - i) * 86400, "yyyy-MM-dd"))
+  let labels = dayKeys.map(k => fmtTime(parseTime(k), "EEE"))
+  let vals = dayKeys.map(k => get(days, "${k}|${cur}", 0))
+  // A bar's colour: green for off-peak, red for peak. The proportion comes from
+  // OpenCode's history (the balance gives only a day's sum), and the sum from the
+  // balance's falls, so the bars add up to what was really spent.
+  let splitPeak = dayKeys.map(k => num(get(get(spendDays, k, {}), "peak", 0)))
+  let splitOff = dayKeys.map(k => num(get(get(spendDays, k, {}), "off", 0)))
+  let peakParts = range(7).map(i => splitPeak[i] + splitOff[i] > 0 ? vals[i] * splitPeak[i] / (splitPeak[i] + splitOff[i]) : 0)
+  let offParts = range(7).map(i => splitPeak[i] + splitOff[i] > 0 ? vals[i] * splitOff[i] / (splitPeak[i] + splitOff[i]) : 0)
+  let unknownParts = range(7).map(i => splitPeak[i] + splitOff[i] > 0 ? 0 : vals[i])
+  let hasUnknown = sum(unknownParts) > 0.000001
+  let peakSum = sum(peakParts)
+  let peak = max(0.0001, max(vals))
+  let todaySpend = vals[6]
+  let weekSpend = sum(vals)
+  let known = count(vals, v => v > 0)
+  // How long the balance lasts at today's rate.
+  let avg = known == 0 ? null : weekSpend / known
+  let daysLeft = avg == null || avg <= 0 || amount == null ? null : floor(amount / avg)
+  let leftText = daysLeft == null ? null : daysLeft >= 1 ? str.leftDays(daysLeft) : str.leftHours(max(1, round(amount / avg * 24)))
+  // Other currencies on the account, if there is something there.
+  let others = infos.filter(i => i.currency != cur && num(i.total_balance) > 0)
+  let otherText = len(others) == 0 ? null : others.map(i => "${i.currency} ${fmtNum(num(i.total_balance), 2)}").join(" · ")
+  let underText = leftText == null ? otherText == null ? "" : str.also(otherText) : otherText == null ? leftText : "${leftText} · ${str.also(otherText)}"
+  let agoMin = fetchedAt == 0 ? null : floor((now - fetchedAt) / 60)
+  let agoText = agoMin == null ? "" : agoMin < 1 ? str.agoNow : agoMin < 60 ? str.agoMin(agoMin) : str.agoHour(floor(agoMin / 60))
+
+  // The price of tokens by the clock: DeepSeek charges half outside its peak hours.
+  // Peak hours are 01:00–04:00 and 06:00–10:00 UTC, Monday to Friday (China's
+  // holidays count as off-peak too, they aren't here).
+  // Prices per 1M tokens from https://api-docs.deepseek.com/quick_start/pricing (December 2026):
+  // deepseek-flash  $0.30 / $1.20 (input without cache / output), deepseek-v4-pro  $1.32 / $3.96; off-peak is half.
+  let wd = indexOf(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], fmtTime(now, "EEE", "UTC", "en"))
+  let hUtc = num(fmtTime(now, "HH", "UTC"))
+  let mUtc = num(fmtTime(now, "mm", "UTC"))
+  let sUtc = num(fmtTime(now, "ss", "UTC"))
+  let peakNow = wd >= 0 && wd < 5 && (hUtc >= 1 && hUtc < 4 || hUtc >= 6 && hUtc < 10)
+  // The peak hours are published in UTC, and the phone looks at its own clock: show
+  // which local hours 01:00, 04:00, 06:00 and 10:00 UTC are today.
+  let dayStart = now - (hUtc * 3600 + mUtc * 60 + sUtc)
+  let peakLocalTimes = [1, 4, 6, 10].map(h => fmtTime(dayStart + h * 3600, "HH:mm"))
+  let peakLocal = "${peakLocalTimes[0]}–${peakLocalTimes[1]} ${str.peakAnd} ${peakLocalTimes[2]}–${peakLocalTimes[3]}"
+  // To the end of the current tariff and to the start of the peak hours, in minutes.
+  let minsToOff = hUtc < 4 ? (4 - hUtc) * 60 - mUtc : (10 - hUtc) * 60 - mUtc
+  // In the peak hours, the same count in seconds, for the big timer.
+  let secToOff = max(0, minsToOff * 60 - sUtc)
+  let starts = range(8).map(d => [1, 6].map(h => ({wd: (wd + d) % 7, min: d * 1440 + h * 60 - hUtc * 60 - mUtc}))).flatten(1)
+  let minsToPeak = min(starts.filter(c => c.wd < 5 && c.min > 0).map(c => c.min))
+  let secToPeak = max(0, minsToPeak * 60 - sUtc)
+  // The big timer beside the balance: in the peak hours, to the discount; outside,
+  // to their start. Faint so it doesn't shout; red in the peak and 15 minutes before.
+  let soonPeak = !peakNow && secToPeak <= 15 * 60
+  let timerSecs = peakNow ? secToOff : secToPeak
+  let bigTimer = timerSecs >= 86400
+    ? str.timerDays(floor(timerSecs / 86400), "${pad(floor(timerSecs % 86400 / 3600), 2, "0")}:${pad(floor(timerSecs % 3600 / 60), 2, "0")}")
+    : timerSecs >= 3600
+      ? "${floor(timerSecs / 3600)}:${pad(floor(timerSecs % 3600 / 60), 2, "0")}:${pad(timerSecs % 60, 2, "0")}"
+      : "${floor(timerSecs / 60)}:${pad(timerSecs % 60, 2, "0")}"
+  let timerColor = peakNow || soonPeak ? "#ff6b6b" : alpha(foreground, 0.35)
+  let nextMins = max(0, peakNow ? minsToOff : minsToPeak)
+  let nextWhen = fmtTime(now + nextMins * 60, nextMins >= 1440 ? "EEE HH:mm" : "HH:mm")
+  let mult = peakNow ? 1 : 0.5
+  let fIn = fmtNum(0.30 * mult, 2)
+  let fOut = fmtNum(1.20 * mult, 2)
+  let pIn = fmtNum(1.32 * mult, 2)
+  let pOut = fmtNum(3.96 * mult, 2)
+
+  Column {
+    gap: 6
+
+    // The balance: what's left on the left, today on the right; in the costly hours
+    // the big timer sits between them. It lies over the plot, so it doesn't move it.
+    Box {
+      align: center
+      Row {
+        align: center
+        Column {
+          weight: 1
+          gap: 0
+          Text {
+            text: agoMin == null ? "balance" : str.updated(agoText)
+            style: muted
+          }
+          if needKey {
+            Text { text: str.noKey; style: title; color: yellow }
+          } else if bal != null && !bal.ok {
+            Text { text: str.error(bal.code); style: title; color: red }
+          } else {
+            Text {
+              text: amount == null ? "…" : "${sym}${fmtNum(amount, 2)}"
+              fontSize: 32
+              fontWeight: 300
+              maxLines: 1
+              color: amount == null ? foreground : amount < 0.01 ? red : amount < 1 ? yellow : foreground
+            }
+            if underText != "" {
+              Text { text: underText; style: small; color: muted; maxLines: 1 }
+            }
+          }
+        }
+        Column {
+          align: end
+          gap: 0
+          Text { text: str.today; style: muted }
+          Text {
+            text: todaySpend > 0 ? "−${sym}${fmtNum(todaySpend, 2)}" : needKey ? "" : "0"
+            style: title
+            color: todaySpend > 0 ? accent : muted
+          }
+        }
+      }
+      Text {
+        text: bigTimer
+        fontSize: 32
+        fontWeight: 300
+        color: timerColor
+        align: center
+        maxLines: 1
+      }
+    }
+
+    // The price of tokens this minute, and whether it pays to write now.
+    // Costly (peak hours) is red, so it's seen at once.
+    Column {
+      gap: 2
+      padding: [8, 6, 8, 6]
+      radius: 8 * corners
+      background: alpha(peakNow ? "#ff6b6b" : green, peakNow ? 0.12 : 0.1)
+      border: peakNow ? 1 : 0
+      borderColor: alpha("#ff6b6b", 0.55)
+      Row {
+        gap: 6
+        align: center
+        Text { text: str.priceHead; style: small; color: muted; weight: 1 }
+        Text {
+          text: peakNow ? str.peakTag : str.offTag
+          style: small
+          bold: true
+          color: peakNow ? "#ff6b6b" : green
+          onTap: url("https://api-docs.deepseek.com/quick_start/pricing")
+        }
+      }
+      Row {
+        gap: 8
+        Text { text: "flash"; style: small; color: muted; width: 38 }
+        Text {
+          text: str.inOut(fIn, fOut)
+          style: small
+          bold: peakNow
+          color: peakNow ? "#ff6b6b" : foreground
+        }
+      }
+      Row {
+        gap: 8
+        Text { text: "v4-pro"; style: small; color: muted; width: 38 }
+        Text {
+          text: str.inOut(pIn, pOut)
+          style: small
+          bold: peakNow
+          color: peakNow ? "#ff6b6b" : foreground
+        }
+      }
+      Text {
+        text: peakNow ? str.costlyUntil(nextWhen)
+          : soonPeak ? str.soonCostly(nextWhen)
+          : str.cheapUntil(nextWhen)
+        style: small
+        color: peakNow || soonPeak ? "#ff6b6b" : green
+        maxLines: 1
+      }
+      // The clock here is the phone's; the price and the peak hours are DeepSeek's,
+      // by UTC. This line translates them, so "cheap" never seems to lie in the peak.
+      Text {
+        text: str.peakLine(peakLocal)
+        fontSize: 8
+        color: alpha(muted, 0.8)
+        maxLines: 1
+      }
+    }
+
+    Row {
+      gap: 5
+      align: center
+      Box { width: 7; height: 7; radius: 2; background: green }
+      Text { text: str.cheap; fontSize: 8; color: muted }
+      Box { width: 7; height: 7; radius: 2; background: "#ff6b6b" }
+      Text { text: str.costly; fontSize: 8; color: muted }
+      if hasUnknown {
+        Box { width: 7; height: 7; radius: 2; background: alpha(muted, 0.5) }
+        Text { text: str.unsplit; fontSize: 8; color: muted }
+      }
+      Text {
+        text: str.splitNote
+        fontSize: 8
+        color: alpha(muted, 0.65)
+        weight: 1
+        align: end
+        maxLines: 1
+      }
+    }
+
+    // The spend day by day: a bar's height is its weight against the biggest day.
+    Row {
+      gap: 4
+      weight: 1
+      for v, i in vals key i {
+        Column {
+          weight: 1
+          gap: 2
+          justify: end
+          Spacer { weight: peak - v }
+          if v > 0 {
+            Text {
+              text: fmtNum(v, 2)
+              fontSize: 9
+              color: muted
+              align: center
+              maxLines: 1
+            }
+            Box {
+              fill: width
+              weight: v
+              radius: 3 * corners
+              clip: true
+              Column {
+                fill: height
+                gap: 0
+                if peakParts[i] > 0 {
+                  Box {
+                    fill: width
+                    weight: peakParts[i]
+                    background: i == 6 ? "#ff6b6b" : alpha("#ff6b6b", 0.65)
+                  }
+                }
+                if offParts[i] > 0 {
+                  Box {
+                    fill: width
+                    weight: offParts[i]
+                    background: i == 6 ? green : alpha(green, 0.65)
+                  }
+                }
+                if unknownParts[i] > 0 {
+                  Box {
+                    fill: width
+                    weight: unknownParts[i]
+                    background: alpha(muted, 0.45)
+                  }
+                }
+              }
+            }
+          } else {
+            Box { fill: width; height: 2; radius: 1; background: alpha(muted, 0.4) }
+          }
+          Text {
+            text: labels[i]
+            fontSize: 9
+            bold: i == 6
+            color: i == 6 ? foreground : muted
+            align: center
+            maxLines: 1
+          }
+        }
+      }
+    }
+
+    Row {
+      gap: 8
+      align: center
+      Text {
+        text: known == 0 ? str.collecting : str.week("${sym}${fmtNum(weekSpend, 2)}") + (peakSum > 0.000001 ? str.weekCostly("${sym}${fmtNum(peakSum, 2)}") : "")
+        style: small
+        color: muted
+        weight: 1
+        maxLines: 1
+      }
+      Text {
+        text: str.refresh
+        style: small
+        color: accent
+        padding: [8, 3, 8, 3]
+        radius: 6 * corners
+        background: alpha(accent, 0.16)
+        onTap: { refresh(); fetchedAt = now }
+      }
+      Text { text: str.account; style: small; color: accent; onTap: url("https://platform.deepseek.com/usage") }
+    }
+
+    if needKey {
+      Input {
+        placeholder: str.keyHint
+        password: true
+        onSubmit: key = value
+      }
+    }
+  }
+
+  onTap: if !needKey { url("https://platform.deepseek.com/usage") }
+}

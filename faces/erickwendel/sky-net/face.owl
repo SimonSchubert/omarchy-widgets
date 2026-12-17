@@ -1,0 +1,2326 @@
+face "sky.net" {
+  meta { description: "Live aircraft on a 3D globe: zoom from the planet to your street, tap a plane for its route. Works offline from saved planes and maps; light on battery, it animates only while on screen."; version: "1.4.1"; license: "MIT"; category: "world"; owl: 29 }
+
+  requires { pacman: ["curl", "jq"] }
+
+  edge: true
+  // Frames only matter while a flick glides; otherwise one a second. Dragging redraws on each move by itself.
+  fps: glide != null ? 30 : flying || loading ? 15 : 1
+  // 🔒 holds the home screen still (no page turns, swipe up or long press), so every swipe and pinch is the globe's.
+  state locked = false
+  lock: locked
+  padding: 0
+  background: radial(0.5, 0.45, 0.9, [mix(background, accent, 0.06), background])
+
+  // ── where we are ─────────────────────────────────────────────────────────────
+  // A typed city, else the phone's location, else wttr.in's guess from the IP.
+  state city = "" persist
+  source here = android.location
+  let byPhone = city == "" && here != null && here.available && here.lat != null
+  // The last real fix from the phone, kept: when the phone briefly has none, the globe stays there instead of
+  // trusting wttr.in's guess from the IP address (which put home in Sete Lagoas, Brazil).
+  state phoneAt = null persist
+  on here { if value != null && value.available && value.lat != null && (phoneAt == null || abs(value.lat - phoneAt[0]) + abs(value.lon - phoneAt[1]) > 0.02) { phoneAt = [value.lat, value.lon] } }
+  let bySaved = city == "" && !byPhone && phoneAt != null
+  source wx = http(
+    byPhone || bySaved ? null
+    : city != "" ? "https://wttr.in/${enc(city)}?format=j1"
+    : here == null ? null
+    : "https://wttr.in/?format=j1"
+  ) every 1h timeout 10s json
+  let area = wx.nearest_area[0]
+  let latL = byPhone ? here.lat : bySaved ? phoneAt[0] : num(area.latitude)
+  let lonL = byPhone ? here.lon : bySaved ? phoneAt[1] : num(area.longitude)
+  // The last place found, kept: offline (no wttr.in) or before the phone's fix, the globe opens there at once.
+  state homeAt = null persist
+  on latL first { if value != null && lonL != null { homeAt = [value, lonL] } }
+  let lat = latL ?? (homeAt == null ? null : homeAt[0])
+  let lon = latL != null ? lonL : homeAt == null ? null : homeAt[1]
+  let place = city != "" ? lower(city) : byPhone || bySaved ? "your location" : lower(area.areaName[0].value ?? "…")
+
+  // ── the world: Earth-centred, in km. x, y, z = (R+h)·(cos φ sin λ, sin φ, cos φ cos λ); y is the north pole ──
+  let RE = 6371
+  let RE2 = RE * RE
+
+  // The sun, for day and night (as weather net works it out).
+  source clk = clock every 3s
+  // The sun moves slowly: worked out once a minute. Planes move every 3 s up close, less often further out.
+  let clkM = floor(clk / 60) * 60
+  let doy = (num(fmtTime(clkM, "M", "UTC")) - 1) * 30.4 + num(fmtTime(clkM, "d", "UTC"))
+  let decl = 23.44 * sin(rad((doy - 81) * 360 / 365))
+  let subLon = (12 - (clkM % 86400) / 3600) * 15
+  let SUN = [cos(rad(decl)) * sin(rad(subLon)), sin(rad(decl)), cos(rad(decl)) * cos(rad(subLon))]
+
+  // ── camera: looks at a point on the ground from `dist` km away; straight down from far off, tilting toward
+  // the horizon as it comes close ──
+  state lookLat = null     // null = home
+  state lookLon = null
+  state dist = 600         // km from the point looked at: opens over home, close enough that the planes themselves show (bubbles start at 1500)
+  state tilt = 32          // degrees above the horizon, once close
+  state yaw = 0            // 0 looks north
+  state headUp = false persist   // following: the view turns so the plane flies up the screen
+  state focusOn = false persist  // following: only the followed plane is drawn (no other planes, trails, bubbles or rings)
+  // The flight the user is on ({id, call, at}): ◎ location goes to it and follows it, at its estimated position, so it
+  // works offline in the air, where the phone gets no location fix. Ends when it lands, or after 20 hours.
+  state onboard = null persist
+  // An arrival time typed on the card ({id, at}): while the plane has no live position (5 min since a sighting, or
+  // flown from "taking off now"), where it is and when it lands follow it. ✎ next to "lands" on the card.
+  state etaFix = null persist
+  state etaEdit = false
+  // Following, the map moved by hand: the view stays where it was put (the plane stays followed and its card open)
+  // until "⌖ plane" brings it back. anchor: the followed plane's spot, where planes are loaded while following,
+  // so moving far along its route loads nothing new.
+  state pan = false
+  state anchor = null
+  // Following: the card put away by the side button "details", the plane still followed.
+  state cardOff = false
+  // The leg the followed plane was last seen flying ({id, orig, dest}): on the ground at its destination it has
+  // landed, and the card shows that leg done (not the next one it will fly).
+  state lastLeg = null persist
+  state sel = null
+  state follow = false
+  state fingers = []
+  state moved = false
+  // A drag or pinch moves the camera itself: the map, grid, rings, trails and planes are 3D models that the
+  // launcher draws natively from any camera (as the globe itself always was), so a move recomputes nothing but
+  // the camera, a few labels and the edge. Only what is fetched and read waits for the finger to lift (hold).
+  state inG = false
+  // This gesture had two fingers: the one left after a pinch neither drags nor flicks (that stopped following on a zoom).
+  state two = false
+  state vel = [0, 0]
+  state glide = null
+  // Two fingers do one thing per gesture, whichever shows first: zoom (spread), turn (twist) or tilt (both up or
+  // down). Before, every pinch also turned and tilted the view by the small twist and drift fingers always have.
+  state g2 = ""
+  state gZ = 1
+  state gT = 0
+  state gY = 0
+  // Seconds since the planes were last placed (tick): each frame flies them on from there.
+  state flyT = 0
+  state flyAt = 0
+  // Seconds of animation so far, and when each plane first came (its id → [{t}]): a new plane grows in from
+  // nothing over a third of a second, the nearest first, so a load spreads over the screen instead of popping.
+  state anim = 0
+  state born = {}
+  state commitN = 0
+  state lastT = 0
+  state tapAt = null
+  state settingsOpen = false
+  state layersOpen = false
+  // Units: "metric" (km, m, km/h) or "imperial" (mi, ft, mph); speeds also show knots, as pilots use them.
+  state units = "metric" persist
+  let imp = units == "imperial"
+  state forceAt = 0      // when ↻ was last tapped
+  state forceAt3 = [0, 0, 8]   // and where: lat, lon, half the box in degrees (only that region is fetched again)
+  state routes = {} persist   // routes and aircraft already looked up, so a tap asks the server once
+  state crafts = {} persist
+  state layers = {coast: true, roads: true, grid: true, labels: true, trails: true} persist
+
+  // ── live aircraft, fetched by a script that caches them on disk ──────────────
+  // Up close: everything within 120 nm of where you look from adsb.lol, at most once a minute. Further out:
+  // every plane in a box around it from OpenSky, at most every 15 minutes (OpenSky allows about 100 such a day),
+  // or adsb.lol's 3×3 grid if OpenSky refuses. Offline, the last planes it has. Each callsign's route
+  // (from adsbdb) is looked up once and kept, 25 each time, so planes can be flown on to their destination.
+  // The script says what it is doing in status.txt, shown under the title.
+  // Each plane with where it is going, for the scripts below: its route from adsbdb if it is heading toward
+  // it, else the likeliest airport ahead (a guess: g = 1), so every plane flies on and lands, offline too; and
+  // the numbers the widget would otherwise work out per plane (where it is and where it lands, on the unit
+  // sphere, and the angle between).
+  // GATE goes in front of every script. Android's phantom process killer kills Linux processes once an app has
+  // about 32, and proot then takes ALL of Linux with it: the launcher restarts Linux, and every terminal and Claude
+  // session is gone (sky-blackbox saw 144 at 16:50 on 2026-12-15, then kills at 37). A script starts once Linux
+  // has fewer than 26 processes. The launcher runs widget commands in only 3 shells, so one waiting there holds up
+  // the rest (a found plane's area fetch queued behind waiting ones): those wait at most ~5 s, then go ahead.
+  // The area fetch (setsid) waits ~2 s, then shows the saved planes: it is what the user waits on. The world fetch
+  // and tile prep set _gmax=60 _gskip=1: up to ~45 s, then skip the
+  // run (they are asked again). room N, for loops inside scripts, waits for fewer than N. Builtins only: no forks.
+  let GATE = """
+    _gd=~/.cache/sky3d/guard; [ -d $_gd ] || mkdir -p $_gd
+    room() { local n w=0 p; while [ $w -lt 60 ]; do n=0; for p in /proc/[0-9]*; do n=$((n + 1)); done; [ $n -lt ${1:-26} ] && return 0; w=$((w + 1)); if [ -p ~/.cache/sky3d/guard/.tick ]; then read -t 0.4 <> ~/.cache/sky3d/guard/.tick; else sleep 0.4; fi; done; }; export -f room
+    _gw=0
+    while :; do
+      _gn=0; for _gp in /proc/[0-9]*; do _gn=$((_gn + 1)); done
+      [ $_gn -lt 26 ] && break
+      [ $_gw -eq 3 ] && printf '%(%T)T gate waits (%d procs): %s %s %s\n' -1 $_gn "$1" "$2" "$3" >> $_gd/box.log
+      if [ $_gw -ge ${_gmax:-6} ]; then
+        _gx='went ahead'; [ -n "$_gskip" ] && _gx=skipped
+        printf '%(%T)T gate %s at %d procs: %s %s %s\n' -1 "$_gx" $_gn "$1" "$2" "$3" >> $_gd/box.log
+        tail -200 $_gd/box.log > $_gd/box.log.t 2>/dev/null && mv $_gd/box.log.t $_gd/box.log
+        [ -n "$_gskip" ] && exit 0; break
+      fi
+      _gw=$((_gw + 1))
+      if [ -p $_gd/.tick ]; then read -t 0.$((3 + RANDOM % 5)) <> $_gd/.tick; else sleep 0.5; fi
+    done;
+  """
+  // A flight's route, for the scripts below (put in front of them): its airports in order, lat|lon|code each, from
+  // adsb.lol's route data, which keeps up and knows flight numbers flown in several legs (AAL826 is DFW-YYZ-DFW);
+  // else from adsbdb, whose AAL826 was an old PHL-STI, so a plane leaving Toronto for Dallas got the wrong route.
+  // Empty when unknown. Kept in routes2.tsv as call|lat|lon|code|lat|lon|code[|…] (the old routes.tsv held only adsbdb's).
+  let RLOOK = """
+    rlook() {
+      local r j; j=$(curl -sf -m 8 "https://vrs-standing-data.adsb.lol/routes/${1:0:2}/$1.json")
+      # The airports' cities and names, for the plane card (offline too): code|city|name, each code once.
+      printf '%s' "$j" | jq -r '._airports[]? | [(if (.iata // "") != "" then .iata else .icao end), (.location // ""), (.name // "")] | join("|")' 2>/dev/null | while IFS= read -r a; do grep -q "^${a%%|*}|" "$HOME/.cache/sky3d/apnames.tsv" 2>/dev/null || printf '%s\n' "$a" >> "$HOME/.cache/sky3d/apnames.tsv"; done
+      r=$(printf '%s' "$j" | jq -r '[._airports[]? | (.lat | tostring), (.lon | tostring), (if (.iata // "") != "" then .iata else .icao end)] | select(length >= 6) | join("|")' 2>/dev/null)
+      [ -n "$r" ] || r=$(curl -sf -m 8 "https://api.adsbdb.com/v0/callsign/$1" | jq -r '.response.flightroute | select(. != null) | [.origin.latitude, .origin.longitude, (.origin.iata_code // .origin.icao_code), .destination.latitude, .destination.longitude, (.destination.iata_code // .destination.icao_code)] | map(tostring) | join("|")' 2>/dev/null)
+      printf '%s\n' "$r"
+    }
+    # Ends with ";": a triple-quoted string has no last newline, so RLOOK + FIND puts FIND's first line right after it.
+    export -f rlook;
+  """
+  let JOIN = """
+    BEGIN { FS = "|"; P = 3.14159265 / 180 }
+    FILENAME == ARGV[1] { if ($2 != "-" && $2 != "") R[$1] = $0; next }
+    FILENAME == ARGV[2] { split($0, q, " "); na++; AL[na] = q[1]; AO[na] = q[2]; AC[na] = q[3]; AM[na] = q[4]; next }
+    function brg(a1, o1, a2, o2) { return atan2(sin(o2 - o1) * cos(a2), cos(a1) * sin(a2) - sin(a1) * cos(a2) * cos(o2 - o1)) / P }
+    function adf(b, t) { b = (b - t + 540) % 360 - 180; return b < 0 ? -b : b }
+    function gd(a1, o1, a2, o2,  c) { c = sin(a1) * sin(a2) + cos(a1) * cos(a2) * cos(o2 - o1); if (c > 1) c = 1; if (c < -1) c = -1; return atan2(sqrt(1 - c * c), c) }
+    { if (NF < 13) next
+      la1 = $5 * P; lo1 = $6 * P; dl = ""; dn = ""; dc = ""; oc = ""; ola = ""; olo = ""; g = 0
+      # The leg it is on: one it is heading toward the end of, the least out of the way between its two airports.
+      if ($2 in R) { nq = split(R[$2], q, "|"); lb = 1e9
+        for (k = 2; k + 5 <= nq; k += 3) { ta = q[k + 3] * P; tn = q[k + 4] * P
+          if (adf(brg(la1, lo1, ta, tn), $9) >= 75) continue
+          s = gd(q[k] * P, q[k + 1] * P, la1, lo1) + gd(la1, lo1, ta, tn) - gd(q[k] * P, q[k + 1] * P, ta, tn)
+          if (s < lb) { lb = s; dl = q[k + 3]; dn = q[k + 4]; dc = q[k + 5]; oc = q[k + 2]; ola = q[k]; olo = q[k + 1] } } }
+      if (dl == "") {
+        # No known route: the likeliest airport ahead (a guess, so the plane still flies somewhere and lands).
+        alt = $7 + 0; vs = $10 + 0; low = alt < 15000 && vs < -200; minD = alt * 0.004; if (minD < 15) minD = 15; if (vs > 500 && minD < 250) minD = 250; if (alt > 25000 && vs > -500 && minD < 400) minD = 400
+        best = 1e18; bi = 0
+        for (i = 1; i <= na; i++) { y = AL[i] - $5; if (y > 36 || y < -36) continue
+          a2 = AL[i] * P; o2 = AO[i] * P
+          c = sin(la1) * sin(a2) + cos(la1) * cos(a2) * cos(o2 - lo1); if (c > 1) c = 1; if (c < -1) c = -1
+          d = atan2(sqrt(1 - c * c), c) * 6371
+          if (low) { if (d < 5 || d > 400) continue; df = adf(brg(la1, lo1, a2, o2), $9); if (df > 45) continue; s = d + df * 3 }
+          else { if (d < minD || d > 4000) continue; df = adf(brg(la1, lo1, a2, o2), $9); if (df > 20) continue; s = d * (AM[i] ? 1 : 1.6) + df * 25 }
+          if (s < best) { best = s; bi = i } }
+        if (bi) { dl = AL[bi]; dn = AO[bi]; dc = AC[bi]; g = 1 } }
+      ax = cos(la1) * sin(lo1); ay = sin(la1); az = cos(la1) * cos(lo1); bx = ""; by = ""; bz = ""; om = 0
+      if (dl != "") { a2 = dl * P; o2 = dn * P; bx = cos(a2) * sin(o2); by = sin(a2); bz = cos(a2) * cos(o2)
+        c = ax * bx + ay * by + az * bz; if (c > 1) c = 1; if (c < -1) c = -1; om = atan2(sqrt(1 - c * c), c) }
+      printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%d|%.6f|%.6f|%.6f|%s|%s|%s|%.7f|%s|%s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, dl, dn, dc, oc, $13, g, ax, ay, az, (bx == "" ? "" : sprintf("%.6f", bx)), (by == "" ? "" : sprintf("%.6f", by)), (bz == "" ? "" : sprintf("%.6f", bz)), om, ola, olo }
+  """
+  let ACS = """
+    cla=$1; clo=$2; hs=$3; force=$4; [ -n "$force" ] || force=0; rad=$5; [ -n "$rad" ] || rad=120; JOIN=$6
+    d=$HOME/.cache/sky3d; mkdir -p "$d"
+    st() { echo "$(date +%s)|$1|$2" > "$d/status.txt"; }
+    key="$cla $clo $hs"; echo "$key" > "$d/live-want"
+    # Still the area the widget wants? A move starts a new fetch, and the old one stops at its next step.
+    wanted() { local w; read -r w 2>/dev/null < "$d/live-want"; [ "$w" = "$key" ]; }
+    out=$d/ac-$cla-$clo-$hs-$rad.txt; rt=$d/routes2.tsv; ap=$d/airports.txt; touch "$rt"
+    # Airports to guess where a plane without a known route lands, made once from Natural Earth.
+    [ -s "$ap" ] || { [ -s "$d/ne/ne_10m_airports.geojson" ] && jq -r '.features[] | select((.properties.iata_code // "") != "" and ((.properties.type // "") | test("major|mid"))) | "\(.geometry.coordinates[1] * 1000 | round / 1000) \(.geometry.coordinates[0] * 1000 | round / 1000) \(.properties.iata_code) \(if (.properties.type | test("major")) then 1 else 0 end)"' "$d/ne/ne_10m_airports.geojson" > "$ap.tmp" && mv "$ap.tmp" "$ap"; }
+    touch "$ap"
+    # What the widget reads (live.txt), only while this is still the area it wants: saved planes at once, newer
+    # ones when they come.
+    emit() { { echo "@|area|$cla|$clo|$hs"; cat "$1"; } > "$d/live.$$" && [ "$(cat "$d/live-want")" = "$key" ] && mv "$d/live.$$" "$d/live.txt"; rm -f "$d/live.$$"; }
+    # Planes saved by an older version (without the precomputed fields): joined again, in place, before use.
+    fix() { [ -s "$1" ] && [ "$(head -1 "$1" | awk -F'|' '{ print NF }')" -lt 27 ] && { cut -d'|' -f1-12,17 "$1" > "$1.raw"; awk "$JOIN" "$rt" "$ap" "$1.raw" > "$1.new" && touch -r "$1" "$1.new" && mv "$1.new" "$1"; rm -f "$1.raw"; }; return 0; }
+    ttl=60; [ "$hs" != 0 ] && ttl=900
+    now=$(date +%s); t1=$now
+    # One pool of every plane fetched in the last 30 minutes, whatever area it was fetched for. A move first
+    # shows the pool's planes around the new view, at once and offline (the widget flies each on from when it
+    # was seen); the download only adds to it, and is skipped when this spot was fetched within the last minute.
+    pool=$d/pool.txt; flog=$d/pool-fetch.txt; touch "$pool" "$flog"
+    R=$(awk -v h="$hs" -v r="$rad" 'BEGIN{ print h != 0 ? h * 1.2 : r / 60 * 1.6 }')
+    # The saved planes that should be over this area NOW, cache first and offline too: each one is put where it has
+    # flown to since it was seen (its route at its speed, else straight on), the way the widget flies it on, so a
+    # plane seen hours ago far away shows here if it should be here; one that landed over 20 minutes ago is left
+    # out. From the pool (fetched planes, 30 min) and the worldwide download (up to 6 hours old, joined with the
+    # routes once per download in world/joined.txt); the pool's own copies win.
+    EST='
+      # Each saved plane where it should be by now: along its route (A to B, the om angle between) at its speed,
+      # else straight on along its track; one that landed over 20 minutes ago is left out. Prints k|row for those
+      # within r of (a, o), k the distance used to sort.
+      BEGIN { P = 3.14159265 / 180; RE = 6371 }
+      NF > 24 {
+        dt = now - $12; if (dt < 0) dt = 0; if (dt > maxage) next
+        kms = $8 * 0.000514444; f = kms * dt / RE
+        ax = $19; ay = $20; az = $21
+        if ($22 != "" && $25 > 0.000001) {
+          om = $25; if (f > om) { if ((f - om) * RE / (kms > 0.01 ? kms : 0.01) > 1200) next; f = om }
+          s = sin(om); x = (sin(om - f) * ax + sin(f) * $22) / s; y = (sin(om - f) * ay + sin(f) * $23) / s; z = (sin(om - f) * az + sin(f) * $24) / s
+        } else {
+          if (dt > 3600 && kms > 0.03) next
+          la = $5 * P; lo = $6 * P; h = $9 * P
+          nx = -sin(la) * sin(lo); ny = cos(la); nz = -sin(la) * cos(lo); ex = cos(lo); ez = -sin(lo)
+          hx = nx * cos(h) + ex * sin(h); hy = ny * cos(h); hz = nz * cos(h) + ez * sin(h)
+          x = ax * cos(f) + hx * sin(f); y = ay * cos(f) + hy * sin(f); z = az * cos(f) + hz * sin(f)
+        }
+        if (y > 1) y = 1; if (y < -1) y = -1
+        el = atan2(y, sqrt(x * x + z * z)) / P; eo = atan2(x, z) / P
+        dx = (eo - o + 540) % 360 - 180; if (dx < 0) dx = -dx; dy = el - a; if (dy < 0) dy = -dy; k = dy + dx * 0.7
+        if (k < r) print k "|" $0
+      }
+    '
+    near() {
+      now2=$(date +%s)
+      awk -F'|' -v a="$cla" -v o="$clo" -v r="$R" -v now="$now2" -v maxage=1800 "$EST" "$pool" > "$d/near.$$"
+      wt=$(awk 'NR == 1 { print $2 }' "$d/world/sum.txt" 2>/dev/null); jw=$d/world/joined.txt
+      if [ -n "$wt" ] && [ $(( now2 - wt )) -lt 21600 ] && ls "$d"/world/c/*.txt > /dev/null 2>&1; then
+        if [ ! -s "$jw" ] || [ "$d/world/sum.txt" -nt "$jw" ]; then
+          cat "$d"/world/c/*.txt | awk -F'|' 'NF >= 12' | awk "$JOIN" "$rt" "$ap" - > "$jw.$$" && mv "$jw.$$" "$jw"; rm -f "$jw.$$"
+          # Learned cruise speeds (speeds.tsv, call|orig|dest|kt|n): each download's cruising planes with a known route
+          # (above 25,000 ft, over 300 kt) averaged in, the last 30 sightings weighing most. "Taking off now" flies a
+          # flight at its own route's speed (winds included) instead of a guess.
+          sp=$d/speeds.tsv; touch "$sp"
+          awk -F'|' 'FILENAME == ARGV[1] { k[$1 "|" $2 "|" $3] = $4; n[$1 "|" $2 "|" $3] = $5; next }
+            $7 > 25000 && $8 > 300 && $8 < 700 && $15 != "" && $16 != "" && $18 == "0" && $2 != "" { x = $2 "|" $16 "|" $15; m = n[x] + 0; if (m > 30) m = 30; k[x] = (k[x] * m + $8) / (m + 1); n[x] = m + 1
+              x = "*|" $16 "|" $15; m = n[x] + 0; if (m > 30) m = 30; k[x] = (k[x] * m + $8) / (m + 1); n[x] = m + 1 }
+            END { for (x in k) printf "%s|%.0f|%d\n", x, k[x], n[x] }' "$sp" "$jw" | tail -30000 > "$sp.$$" && mv "$sp.$$" "$sp"; rm -f "$sp.$$"
+        fi
+        awk -F'|' -v a="$cla" -v o="$clo" -v r="$R" -v now="$now2" -v maxage=21600 "$EST" "$jw" \
+          | awk -F'|' 'FILENAME == ARGV[1] { s[$2] = 1; next } !($2 in s)' "$d/near.$$" - > "$d/near3.$$"; cat "$d/near3.$$" >> "$d/near.$$"; rm -f "$d/near3.$$"
+      fi
+      sort -t'|' -k1,1g "$d/near.$$" | head -300 | cut -d'|' -f2- > "$d/near2.$$"; rm -f "$d/near.$$"
+      if [ -s "$d/near2.$$" ]; then emit "$d/near2.$$"; rm -f "$d/near2.$$"; return 0; fi; rm -f "$d/near2.$$"; return 1; }
+    near || { fix "$out"; [ -s "$out" ] && emit "$out"; }
+    recent=$(awk -v a="$cla" -v o="$clo" -v now="$now" -v ttl="$ttl" -v f="$force" -v hs="$hs" -v rad="$rad" '$1 > now - ttl && $1 >= f && $4 == hs && $5 >= rad { x = ($3 - o + 540) % 360 - 180; if (x < 0) x = -x; y = $2 - a; if (y < 0) y = -y; c = cos(a * 3.14159 / 180); if (y <= 0.6 && x * c <= 0.6) { print 1; exit } }' "$flog")
+    [ -n "$recent" ] && exit 0
+    # One fetch on the network at a time (several piled up while following and zooming, 44 processes, and Android
+    # killed Linux at 17:43): a newer one waits for the older, which gives up as soon as its area isn't wanted.
+    exec 9>"$d/acs.lock"; flock -w 25 9 || exit 0; wanted || exit 0
+    # The fresh planes replace their older selves in the pool (by hex); the rest stay for 30 minutes.
+    merge() { ( flock 8; awk -F'|' -v now="$(date +%s)" 'FNR == NR { s[$1] = 1; print; next } !($1 in s) && NF > 24 && $12 > now - 1800' "$out" "$pool" | head -6000 > "$pool.t" && mv "$pool.t" "$pool" ) 8>"$pool.lock"; }
+    tmp=$(mktemp -d)
+    if [ "$hs" != 0 ]; then
+      # Zoomed out: every plane in a box around the view from OpenSky, in one request.
+      read -r w e s n < <(awk -v a="$cla" -v o="$clo" -v h="$hs" 'BEGIN{c=cos(a*3.14159/180); if(c<0.25)c=0.25; s=a-h; n=a+h; if(s<-85)s=-85; if(n>85)n=85; printf "%.1f %.1f %.1f %.1f", o-h/c, o+h/c, s, n}')
+      st run "fetching planes from OpenSky ($s..$n°, $w..$e°)"
+      # Not while OpenSky's daily limit is used up (the time it named, saved by either script): adsb.lol instead.
+      ow=$d/opensky-wait; u=$(cat "$ow" 2>/dev/null); code=0
+      if [ -z "$u" ] || [ "$now" -ge "$u" ]; then
+        code=$(curl -s -m 40 -D "$tmp/os.h" -o "$tmp/os.json" -w '%{http_code}' "https://opensky-network.org/api/states/all?lamin=$s&lomin=$w&lamax=$n&lomax=$e")
+        if [ "$code" = 429 ]; then a=$(tr -d '\r' < "$tmp/os.h" | awk -F': ' 'tolower($1) == "x-rate-limit-retry-after-seconds" { print $2 }'); echo $(( now + ${a:-3600} )) > "$ow"; fi
+      fi
+      if [ "$code" = 200 ]; then
+        jq -r --argjson la "$cla" --argjson lo "$clo" '
+          [.states[]? | select(.[5] != null and .[6] != null and .[8] == false)]
+          | map(. + [(((.[6] - $la) | fabs) + ((.[5] - $lo) | fabs) * 0.7)]) | sort_by(.[-1])
+          | (if length > 400 then .[:150] + ([.[150:] | to_entries[] | select(.key % (((length - 150) / 250 | ceil) + 1) == 0) | .value] | .[:250]) else . end)[]
+          | [.[0], ((.[1] // "") | gsub(" "; "")), "", "", .[6], .[5], ((.[7] // .[13] // 0) * 3.28084 | round), ((.[9] // 0) * 1.94384 | . * 10 | round / 10), (.[10] // 0), ((.[11] // 0) * 196.85 | round), 0, (.[3] // .[4]), (.[14] // "")] | map(tostring) | join("|")' "$tmp/os.json" > "$tmp/ac.txt" 2>/dev/null
+        src="OpenSky"
+      fi
+    fi
+    if [ ! -s "$tmp/ac.txt" ]; then
+      # Up close (or OpenSky refused): adsb.lol, one circle around the view, or a 3×3 grid of them.
+      if [ "$hs" != 0 ]; then
+        k=$(awk -v a="$cla" 'BEGIN{c=cos(a*3.14159/180); if(c<0.3)c=0.3; printf "%.2f", 8/c}')
+        i=0
+        for dy in -8 0 8; do for dx in -1 0 1; do
+          wanted || break 2
+          st run "OpenSky refused · fetching area $((i+1))/9 from adsb.lol"
+          la=$(awk -v a="$cla" -v b="$dy" 'BEGIN{x=a+b; if(x>85)x=85; if(x<-85)x=-85; printf "%.2f", x}')
+          lo=$(awk -v a="$clo" -v b="$dx" -v k="$k" 'BEGIN{x=a+b*k; if(x>180)x-=360; if(x<-180)x+=360; printf "%.2f", x}')
+          # One at a time: adsb.lol turns away several at once.
+          curl -sf -m 15 -o "$tmp/$i.json" "https://api.adsb.lol/v2/point/$la/$lo/250" || { sleep 2; curl -sf -m 15 -o "$tmp/$i.json" "https://api.adsb.lol/v2/point/$la/$lo/250"; } || [ $i -gt 0 ] || break; i=$((i+1)); sleep 1
+        done; done
+      else
+        st run "fetching planes from adsb.lol ($rad nm around $cla, $clo)"
+        curl -sf -m 20 -o "$tmp/0.json" "https://api.adsb.lol/v2/point/$cla/$clo/$rad"
+      fi
+      if ls "$tmp"/[0-9]*.json >/dev/null 2>&1; then
+        jq -rs --argjson la "$cla" --argjson lo "$clo" '
+          (map(.now // 0) | max / 1000 | floor) as $now
+          | [.[].ac[]?] | unique_by(.hex)
+          | map(select(.lat != null and .lon != null and .alt_baro != "ground" and (.seen_pos // 0) < 60))
+          | map(. + {t0: ($now - (.seen_pos // 0) | floor), k: (((.lat - $la) | fabs) + ((.lon - $lo) | fabs) * 0.7)})
+          | sort_by(.k) | .[:300][]
+          | [.hex, ((.flight // "") | gsub(" "; "")), (.t // ""), (.r // ""), .lat, .lon, ((.alt_baro | numbers) // .alt_geom // 0), (.gs // 0), (.track // .true_heading // 0), (.baro_rate // .geom_rate // 0), (.track_rate // 0), .t0, (.squawk // "")] | map(tostring) | join("|")' "$tmp"/[0-9]*.json > "$tmp/ac.txt" 2>/dev/null
+        src="adsb.lol"
+      fi
+    fi
+    if [ ! -s "$tmp/ac.txt" ]; then
+      # Offline: the saved planes stay (already shown); with none for this area, the newest saved anywhere.
+      st err "offline · no answer from the servers · showing the saved planes, flown on to where they were going"
+      if [ ! -s "$out" ]; then f=$(ls -t "$d"/ac-*.txt 2>/dev/null | head -1); [ -n "$f" ] && fix "$f" && emit "$f"; fi
+      rm -rf "$tmp"; exit 0
+    fi
+    cut -d'|' -f1-13 "$tmp/ac.txt" > "$tmp/raw.txt"
+    awk "$JOIN" "$rt" "$ap" "$tmp/raw.txt" > "$out.tmp" && mv "$out.tmp" "$out"; merge; echo "$now $cla $clo $hs $rad" >> "$flog"; tail -200 "$flog" > "$flog.t" && mv "$flog.t" "$flog"; near || emit "$out"
+    # Routes, looked up once per callsign and kept: the nearest unknown ones, 25 each time; then joined again.
+    cut -d'|' -f2 "$tmp/raw.txt" | grep -v '^$' | awk 'FILENAME==ARGV[1]{split($0, f, "|"); k[f[1]]=1; next} !k[$1]' "$rt" - | head -25 > "$tmp/new"
+    nr=$(wc -l < "$tmp/new")
+    if [ "$nr" -gt 0 ]; then
+      st run "$(wc -l < "$out") planes from $src · looking up $nr routes"
+      # 2 at a time, and only while Linux has room: one job per call sign (bash, curl, jq each) made ~100 processes at once, and Android's
+      # phantom process killer then takes all of Linux down (sky-blackbox saw 144 at 16:50 on 2026-12-15).
+      nj=0
+      while read -r cs; do
+        room 24; wanted || break; ( r=$(rlook "$cs")
+          [ -n "$r" ] || r=-; echo "$cs|$r" > "$tmp/r-$cs" ) &
+        nj=$((nj + 1)); [ $nj -ge 2 ] && { wait -n; nj=$((nj - 1)); }
+      done < "$tmp/new"; wait
+      cat "$tmp"/r-* >> "$rt" 2>/dev/null
+      awk "$JOIN" "$rt" "$ap" "$tmp/raw.txt" > "$out.tmp" && mv "$out.tmp" "$out"; merge; near || emit "$out"
+    fi
+    st ok "$(wc -l < "$out") planes from $src in $(( $(date +%s) - t1 )) s · $(awk -F'|' '$13!="" && $18=="0"' "$out" | wc -l) with a known route, the rest flown to a likely airport"
+    rm -rf "$tmp"
+  """
+  // ── or, the fast way (always on): every plane in the world in one download from OpenSky every 15 minutes,
+  // sorted into 5° regions. Zoomed out, each region shows as a bubble with how many planes it holds (10°
+  // regions from very far); closer, the planes of the regions around the view, at most 300 per region and the
+  // nearest 800 in all; under 400 km, live from adsb.lol every minute as above. Panning reads files, not servers.
+  // Always on: the by-area way is only the fallback when OpenSky refuses the worldwide download (useStd).
+  let fast = true
+  let WORLD = """
+    force=$1; [ -n "$force" ] || force=0; fla=$2; flo=$3; fh=$4
+    d=$HOME/.cache/sky3d; w=$d/world; mkdir -p "$w"
+    st() { echo "$(date +%s)|$1|$2" > "$d/status.txt"; }
+    sum=$w/sum.txt; reg=$w/reg.txt; tried=$w/tried.txt; now=$(date +%s)
+    # What the widget reads: the saved download (always, whatever happens with the servers), or X if there is none.
+    out() { if [ -s "$sum" ]; then cat "$sum"; cat "$reg" 2>/dev/null; else echo "X none"; fi; }
+    # OpenSky gives anonymous clients a daily amount; once it says no (429) it isn't asked again until the time it
+    # names, and the saved planes are shown meanwhile.
+    ow=$d/opensky-wait
+    osget() { u=$(cat "$ow" 2>/dev/null); [ -n "$u" ] && [ "$(date +%s)" -lt "$u" ] && return 2
+      code=$(curl -s --compressed -m "$3" -D "$2.h" -o "$2" -w '%{http_code}' "$1")
+      [ "$code" = 200 ] && return 0
+      if [ "$code" = 429 ]; then
+        a=$(tr -d '\r' < "$2.h" | awk -F': ' 'tolower($1) == "x-rate-limit-retry-after-seconds" { print $2 }')
+        echo $(( $(date +%s) + ${a:-3600} )) > "$ow"; return 2
+      fi
+      return 1; }
+    waitmsg() { u=$(cat "$ow" 2>/dev/null); s=$(( ${u:-0} - $(date +%s) )); [ $s -lt 0 ] && s=0
+      echo "OpenSky's daily limit is used up · showing saved planes · it can be asked again in $((s / 3600)) h $((s % 3600 / 60)) min"; }
+    # hex|call|type|reg|lat|lon|alt ft|kt|track|ft/min|°/s|seen at|squawk, as the area script writes them.
+    JQ='.states[]? | select(.[5] != null and .[6] != null and .[8] == false)
+      | [.[0], ((.[1] // "") | gsub(" "; "")), "", "", .[6], .[5], ((.[7] // .[13] // 0) * 3.28084 | round), ((.[9] // 0) * 1.94384 | . * 10 | round / 10), (.[10] // 0), ((.[11] // 0) * 196.85 | round), 0, (.[3] // .[4]), (.[14] // "")] | map(tostring) | join("|")'
+    # Into 5° regions, at most 300 planes each (spread evenly over the region's list); and how many each region
+    # and each 10° region holds, with where they are on average (the bubble goes there).
+    sortin() { mkdir -p "$tmp/c"
+      awk -F'|' -v D="$tmp/c" -v CAP=300 -v NOW="$now" 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+        { k = fl($5 / 5) * 5 "_" fl($6 / 5) * 5; n[k]++; L[k, n[k]] = $0; sa[k] += $5; so[k] += $6
+          K = fl($5 / 10) * 10 "_" fl($6 / 10) * 10; N[K]++; SA[K] += $5; SO[K] += $6; tot++ }
+        END { print "T", NOW, tot + 0
+          for (k in n) { split(k, q, "_"); printf "5 %s %s %d %.2f %.2f\n", q[1], q[2], n[k], sa[k] / n[k], so[k] / n[k]
+            f = D "/" k ".txt"; for (i = 1; i <= n[k]; i++) if (n[k] <= CAP || int(i * CAP / n[k]) != int((i - 1) * CAP / n[k])) print L[k, i] > f; close(f) }
+          for (K in N) { split(K, q, "_"); printf "A %s %s %d %.2f %.2f\n", q[1], q[2], N[K], SA[K] / N[K], SO[K] / N[K] } }' "$tmp/ac.txt" > "$tmp/sum.txt"; }
+    m=0; [ -s "$sum" ] && m=$(stat -c %Y "$sum")
+    r=0; [ -s "$reg" ] && r=$(awk '{ print $2 }' "$reg")
+    t=0; [ -s "$tried" ] && t=$(cat "$tried")
+    last=$m; [ "$r" -gt "$last" ] && last=$r; [ "$t" -gt "$last" ] && last=$t
+    if [ -s "$sum" ] && [ "$force" -gt "$last" ] && [ -n "$fh" ]; then
+      # ↻: only the region being looked at, snapped out to whole 10° regions, from OpenSky; its regions are
+      # replaced in place and the rest of the world keeps its last download (and its 15-minute schedule).
+      exec 9>"$d/world.lock"; flock -n 9 || { out; exit 0; }
+      echo "$force" > "$tried"
+      read -r s n lw le < <(awk -v a="$fla" -v o="$flo" -v h="$fh" 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+        BEGIN{ c = cos(a * 3.14159 / 180); if (c < 0.2) c = 0.2; hw = h / c; if (hw > 180) hw = 180
+          s = fl((a - h) / 10) * 10; n = -fl(-(a + h) / 10) * 10; if (s < -90) s = -90; if (n > 90) n = 90
+          w = fl((o - hw) / 10) * 10; e = -fl(-(o + hw) / 10) * 10; if (e - w >= 360) { w = -180; e = 180 }
+          print s, n, w, e }')
+      inb='function inb(y, x) { if (y < S || y >= N) return 0; for (j = 1; j < nr; j += 2) if (x >= r[j] && x < r[j + 1]) return 1; return 0 }'
+      # Longitude ranges, split where the box crosses the date line.
+      if [ "$lw" -lt -180 ]; then R="$((lw + 360)) 180 -180 $le"; elif [ "$le" -gt 180 ]; then R="$lw 180 -180 $((le - 360))"; else R="$lw $le"; fi
+      tmp=$(mktemp -d); set -- $R; i=0; ok=0
+      while [ $# -ge 2 ]; do
+        st run "fetching this region's planes from OpenSky ($s..$n°, $1..$2°)"
+        osget "https://opensky-network.org/api/states/all?lamin=$s&lomin=$1&lamax=$n&lomax=$2" "$tmp/os$i.json" 40; ok=$?
+        [ $ok = 0 ] || break
+        jq -r "$JQ" "$tmp/os$i.json" >> "$tmp/ac.txt" || { ok=1; break; }
+        i=$((i + 1)); shift 2
+      done
+      if [ $ok != 0 ]; then
+        rm -rf "$tmp"; [ $ok = 2 ] && st err "$(waitmsg)" || st err "no answer from OpenSky · showing saved planes"; out; exit 0
+      fi
+      # Only planes inside the box (its regions are replaced whole).
+      touch "$tmp/ac.txt"; awk -F'|' -v S="$s" -v N="$n" -v RS_="$R" "$inb"' BEGIN { nr = split(RS_, r, " ") } inb($5 + 0, $6 + 0)' "$tmp/ac.txt" > "$tmp/in.txt"; mv "$tmp/in.txt" "$tmp/ac.txt"; sortin
+      # Drop the box's old regions from the summary and the region files, then put the new ones in.
+      awk -v S="$s" -v N="$n" -v RS_="$R" "$inb"'
+        BEGIN { nr = split(RS_, r, " ") }
+        FILENAME == ARGV[1] { if ($1 == "T") add = $3; else print; next }
+        $1 == "T" { T = $2; tot = $3; next }
+        inb($2 + 0, $3 + 0) { if ($1 == "5") tot -= $4; next }
+        { keep[++k] = $0 }
+        END { print "T", T, tot + add > "/dev/stderr"; for (i = 1; i <= k; i++) print keep[i] }' "$tmp/sum.txt" "$sum" > "$tmp/new.txt" 2> "$tmp/head.txt"
+      ls "$w/c" | sed 's/\.txt$//; s/_/ /' | awk -v S="$s" -v N="$n" -v RS_="$R" "$inb"'
+        BEGIN { nr = split(RS_, r, " ") } inb($1 + 0, $2 + 0) { print $1 "_" $2 ".txt" }' | (cd "$w/c" && xargs -r rm -f)
+      cp "$tmp"/c/*.txt "$w/c/" 2>/dev/null
+      cat "$tmp/head.txt" "$tmp/new.txt" > "$tmp/sum2.txt"; touch -r "$sum" "$tmp/sum2.txt"; mv "$tmp/sum2.txt" "$sum"
+      echo "R $(date +%s) $s $n $lw $le" > "$reg"
+      st ok "$(wc -l < "$tmp/ac.txt") planes in this region from OpenSky in $(( $(date +%s) - now )) s"
+      rm -rf "$tmp"; out; exit 0
+    fi
+    # Every 15 minutes, the whole world; saved planes whenever OpenSky can't or won't answer.
+    if [ -s "$sum" ] && [ $((now - m)) -lt 900 ]; then out; exit 0; fi
+    if [ -s "$sum" ] && [ $((now - t)) -lt 300 ]; then out; exit 0; fi
+    u=$(cat "$ow" 2>/dev/null); if [ -n "$u" ] && [ "$now" -lt "$u" ]; then out; exit 0; fi
+    exec 9>"$d/world.lock"; flock -n 9 || { out; exit 0; }
+    echo "$now" > "$tried"
+    tmp=$(mktemp -d)
+    st run "fetching every plane in the world from OpenSky"
+    osget "https://opensky-network.org/api/states/all" "$tmp/os.json" 60; ok=$?
+    if [ $ok != 0 ]; then
+      rm -rf "$tmp"; [ $ok = 2 ] && st err "$(waitmsg)" || st err "no answer from OpenSky · showing saved planes"; out; exit 0
+    fi
+    st run "sorting $(jq '.states | length' "$tmp/os.json") planes into regions"
+    jq -r "$JQ" "$tmp/os.json" > "$tmp/ac.txt"
+    if [ ! -s "$tmp/ac.txt" ]; then rm -rf "$tmp"; st err "OpenSky sent no planes · showing saved planes"; out; exit 0; fi
+    sortin
+    rm -rf "$w/c.old"; [ -d "$w/c" ] && mv "$w/c" "$w/c.old"; mv "$tmp/c" "$w/c"; mv "$tmp/sum.txt" "$sum"; rm -rf "$w/c.old" "$tmp" "$reg"
+    st ok "$(awk 'NR==1{print $3}' "$sum") planes worldwide from OpenSky in $(( $(date +%s) - now )) s · in $(grep -c '^5 ' "$sum") regions"
+    out
+  """
+  let CELLS = """
+    la=$1; lo=$2; JOIN=$5
+    d=$HOME/.cache/sky3d; c=$d/world/c; rt=$d/routes2.tsv; ap=$d/airports.txt; touch "$rt"
+    [ -s "$ap" ] || { [ -s "$d/ne/ne_10m_airports.geojson" ] && jq -r '.features[] | select((.properties.iata_code // "") != "" and ((.properties.type // "") | test("major|mid"))) | "\(.geometry.coordinates[1] * 1000 | round / 1000) \(.geometry.coordinates[0] * 1000 | round / 1000) \(.properties.iata_code) \(if (.properties.type | test("major")) then 1 else 0 end)"' "$d/ne/ne_10m_airports.geojson" > "$ap.tmp" && mv "$ap.tmp" "$ap"; }
+    touch "$ap"
+    cd "$c" 2>/dev/null || exit 0
+    fs=$(awk -v a="$la" -v o="$lo" 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+      BEGIN{ h = 8; cs = cos(a * 3.14159 / 180); if (cs < 0.2) cs = 0.2; w = h / cs; if (w > 180) w = 180
+        for (y = fl((a - h) / 5) * 5; y < a + h; y += 5) for (x = fl((o - w) / 5) * 5; x < o + w; x += 5) {
+          xx = x; while (xx < -180) xx += 360; while (xx >= 180) xx -= 360; f = y "_" xx ".txt"; if (!(f in S)) { S[f] = 1; printf "%s ", f } } }')
+    echo "@|cells|$la|$lo"
+    [ -n "$fs" ] || exit 0
+    # The nearest 300 of those regions' planes, each with where it is going: its known route (if the plane is
+    # heading toward it), else the likeliest airport ahead, so every plane flies on and lands even offline.
+    t=$(mktemp)
+    cat -- $fs 2>/dev/null | awk -F'|' -v a="$la" -v o="$lo" '{ x = ($6 - o + 540) % 360 - 180; print (($5 - a) < 0 ? a - $5 : $5 - a) + (x < 0 ? -x : x) * 0.7 "|" $0 }' \
+      | sort -t'|' -k1,1g | head -300 | cut -d'|' -f2- > "$t"
+    awk "$JOIN" "$rt" "$ap" "$t"
+    # The routes of the nearest 25 not yet looked up, in the background: they show from the next load on.
+    cut -d'|' -f2 "$t" | grep -v '^$' | awk 'FILENAME==ARGV[1]{split($0, f, "|"); k[f[1]]=1; next} !k[$1]' "$rt" - | head -25 > "$d/cells-new.txt"
+    rm -f "$t"
+    if [ -s "$d/cells-new.txt" ]; then
+      setsid bash -c 'd=$1; exec 9>"$d/routes.lock"; flock -n 9 || exit 0; t=$(mktemp -d)
+        nj=0; while read -r cs; do room 24; ( r=$(rlook "$cs"); [ -n "$r" ] || r=-; echo "$cs|$r" > "$t/r-$cs" ) & nj=$((nj + 1)); [ $nj -ge 2 ] && { wait -n; nj=$((nj - 1)); }; done < "$d/cells-new.txt"; wait
+        cat "$t"/r-* >> "$d/routes2.tsv" 2>/dev/null; rm -rf "$t"' _ "$d" < /dev/null > /dev/null 2>&1 &
+    fi
+    exit 0
+  """
+  // The download runs apart from the widget (it may take a minute); the widget only reads the saved files, which
+  // are there at once on opening, offline too, and read again whenever the download replaces them.
+  source wKick = cmd(fast && lat != null ? "setsid bash -c ${sh("_gmax=60;_gskip=1;" + GATE + WORLD)} sky3d ${sh(int(forceAt))} ${sh(forceAt3[0])} ${sh(forceAt3[1])} ${sh(forceAt3[2])} < /dev/null > /dev/null 2>&1 &" : "true") every 60s timeout 10s
+  source wSumF = file("~/.cache/sky3d/world/sum.txt")
+  source wRegF = file("~/.cache/sky3d/world/reg.txt")
+  let wsum = wSumF == null ? null : wSumF + "\n" + (wRegF ?? "")
+  let wl = lines(wsum ?? "")
+  let wHead = words(first(wl) ?? "")
+  let wT = wHead[0] == "T" ? num(wHead[1], 0) : 0
+  let wTotal = wHead[0] == "T" ? num(wHead[2], 0) : 0
+  // What a 5° bubble opens: a tap flies to about 1100 km over it, where the nearest 300 planes of every 5° region
+  // within 8° of it are shown (as CELLS reads them). So its number is that, not only its own region's count.
+  let BUBN = """
+    cat ~/.cache/sky3d/world/sum.txt ~/.cache/sky3d/world/reg.txt 2>/dev/null | awk 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+      function rd(x){ return x < 0 ? -int(-x + 0.5) : int(x + 0.5) }
+      $1 == "5" { k = $2 "_" $3; N[k] = $4; A[k] = $5; O[k] = $6 }
+      END { for (k in N) { a = rd(A[k]); o = rd(O[k]); h = 8; cs = cos(a * 3.14159 / 180); if (cs < 0.2) cs = 0.2; w = h / cs; if (w > 180) w = 180; s = 0; delete S
+        for (y = fl((a - h) / 5) * 5; y < a + h; y += 5) for (x = fl((o - w) / 5) * 5; x < o + w; x += 5) { xx = x; while (xx < -180) xx += 360; while (xx >= 180) xx -= 360; f = y "_" xx; if (!(f in S)) { S[f] = 1; s += N[f] } }
+        print k, (s > 300 ? 300 : s) } }'
+  """
+  source bubN = cmd(fast ? "bash -c ${sh(GATE + BUBN)} sky3d ${sh(wT)} ${sh(len(wRegF ?? ''))}" : "true") every 24h timeout 20s
+  let bubM = groupBy(lines(bubN ?? ""), l => words(l)[0])
+  // When ↻ last fetched the region looked at again (the rest of the world keeps its 15-minute download).
+  let wRl = wl.filter(l => startsWith(l, "R "))
+  let wR = len(wRl) > 0 ? num(words(wRl[0])[1], 0) : 0
+  // The fast way is used once there is a worldwide download; if OpenSky refuses the first one, the areas way.
+  let optOn = fast && wT > 0
+  // (X: OpenSky refused and nothing is saved. An empty answer only means the script hasn't run yet: waiting for it
+  // costs nothing, falling back would download every area panned to.)
+  let useStd = !fast || (wSumF != null && wT == 0)
+  // Where the view was when the finger came down: what is fetched and read (planes, map pieces, borders) follows
+  // this, not every move, so a drag doesn't start new loads at each degree it crosses; the finger lifting catches up.
+  state hold = null
+  // In focus only the followed plane is drawn: its close-up area is all that is loaded, however far out the view.
+  let qD0 = hold != null ? hold.d : dist
+  let qD = follow && focusOn && sel != null ? min(qD0, 300) : qD0
+  let qLat = follow && sel != null && anchor != null && anchor.id == sel ? anchor.la : hold != null ? hold.la : lookLat
+  let qLon = follow && sel != null && anchor != null && anchor.id == sel ? anchor.lo : hold != null ? hold.lo : lookLon
+  let farF = qD >= 1500
+  // Half the box's height in degrees, zoomed out; 0 up close.
+  let hs = !farF ? 0 : qD < 3000 ? 12 : qD < 7000 ? 20 : 30
+  let fLat = farF ? round((qLat ?? lat ?? 0) / 5) * 5 : round((qLat ?? lat ?? 0) * 2) / 2
+  let fLon = farF ? round((qLon ?? lon ?? 0) / 5) * 5 : round((qLon ?? lon ?? 0) * 2) / 2
+  // The worldwide download older than 20 minutes (OpenSky's daily limit used up): planes without a known route
+  // would stand still where 20 minutes of flying left them, so under 1500 km they come live from adsb.lol instead.
+  let stale = optOn && clk - max(wT, wR) > 1200
+  // Also apart from the widget: it puts the area's saved planes in live.txt at once, then the fresh ones.
+  source acsKick = cmd(lat == null || !(useStd || qD < 400 || (stale && qD < 1500)) ? "true" : "setsid bash -c ${sh("_gmax=3;" + GATE + RLOOK + ACS)} sky3d ${sh(fixed(fLat, 1))} ${sh(fixed(fLon, 1))} ${sh(hs)} ${sh(int(forceAt))} ${sh(qD < 400 ? 120 : 250)} ${sh(JOIN)} < /dev/null > /dev/null 2>&1 &") every 60s timeout 10s
+  source acs = file("~/.cache/sky3d/live.txt")
+  let acsHead = split(first(lines(acs ?? "")) ?? "", "|")
+  // The live planes count for anywhere within about 150 km of the area they were fetched for (they cover
+  // 220 km and more around it): a small move keeps them on screen while the new area is fetched.
+  let acsHit = acsHead[1] == "area" && abs(num(acsHead[2], 999) - fLat) <= 1.5 && abs(((num(acsHead[3], 999) - fLon + 540) % 360) - 180) * max(cos(rad(fLat)), 0.2) <= 1.5
+  let cLat = round(qLat ?? lat ?? 0)
+  let cLon = round(qLon ?? lon ?? 0)
+  // std: the areas way · bub: bubbles · cells: the regions' planes · live: adsb.lol up close (or while stale)
+  // Following a plane, never bubbles: the saved planes around it keep coming (cells), so it stays drawn zoomed out.
+  let pMode = !optOn ? "std" : qD >= 1500 && !(follow && sel != null) ? "bub" : (qD < 400 || stale) && acsHit ? "live" : stale ? "wait" : "cells"
+  source cells = cmd(pMode == "cells" ? "bash -c ${sh(GATE + RLOOK + CELLS)} sky3d ${sh(cLat)} ${sh(cLon)} ${sh(wT)} ${sh(wR)} ${sh(JOIN)}" : "true") every 120s timeout 30s
+  source acStatus = file("~/.cache/sky3d/status.txt")
+  let stF = split(acStatus ?? "", "|")
+  let stT = num(stF[0], 0)
+  let stK = stF[1] ?? ""
+  let stMsg = join(drop(stF, 2), "|")
+  // hex|call|type|reg|lat|lon|alt ft|kt|track|ft/min|°/s|seen at|dest lat|dest lon|dest|origin|squawk|guessed|
+  // where it is and where it lands on the unit sphere (x y z, x y z)|the angle between: the scripts work these out
+  // (JOIN), so the launcher's main thread only reads them.
+  let rawNow = lines(pMode == "bub" || pMode == "wait" ? "" : pMode == "cells" ? cells ?? "" : acs ?? "").map(l => split(l, "|")).filter(f => len(f) > 24).map(f => {
+    hex: f[0], call: f[1] == "" ? upper(f[0]) : f[1], type: f[2], reg: f[3],
+    la0: num(f[4]), lo0: num(f[5]), alt0: num(f[6], 0), gs: num(f[7], 0), trk0: num(f[8], 0), vs: num(f[9], 0), tr: num(f[10], 0), t0: num(f[11], 0),
+    dest: f[14], orig: f[15], squawk: f[16], guess: f[17] == "1",
+    A: [num(f[18], 0), num(f[19], 0), num(f[20], 0)],
+    B: f[21] == "" ? null : [num(f[21], 0), num(f[22], 0), num(f[23], 0)],
+    om: num(f[24], 0),
+    // Where it took off (fields 26-27, known with its route): the dashed line behind it starts there.
+    O: len(f) > 26 && f[25] != "" ? [cos(rad(num(f[25], 0))) * sin(rad(num(f[26], 0))), sin(rad(num(f[25], 0))), cos(rad(num(f[25], 0))) * cos(rad(num(f[26], 0)))] : null
+  })
+  // While another area's planes load (a move, a zoom), the ones on screen stay instead of vanishing.
+  // Bubbles no longer empty it: coming back down from them (a tap on a bubble, zooming in), the last planes stay
+  // until the new area's arrive. With the worldwide data stale, a new area waits for adsb.lol (wait) instead of
+  // reading hours-old regions, whose planes had mostly landed: that showed an empty map.
+  state keepRaw = []
+  on rawNow { if !inG && len(value) > 0 { keepRaw = value } }
+  // During a drag, pinch or glide the planes on screen stay the same: a new area swapped in mid-gesture
+  // rebuilt every plane, trail and label on the main thread while the globe was moving (the 21:34 restart).
+  on inG { if !value && len(rawNow) > 0 { keepRaw = rawNow } }
+  let raw = inG && len(keepRaw) > 0 ? keepRaw : len(rawNow) > 0 ? rawNow : keepRaw
+  let flights = raw.map(a => merge(a, {
+    kms: a.gs * 0.000514444,
+    klo: 111.32 * max(cos(rad(a.la0)), 0.1),
+    D: a.om * RE,
+    so: a.B == null ? 1 : max(sin(a.om), 0.000001)
+  }))
+  let newest = max(raw.map(a => a.t0) + [0])
+  // How often planes are fetched (the script waits this long between fetches; it checks once a minute).
+  let wide = optOn && pMode != "live"
+  let newestA = wide ? wT : newest
+  let ttlS = wide || farF ? 900 : 60
+  let busy = stK == "run" && clk - stT < 120
+  let newestU = wide ? max(wT, wR) : newest
+  let refreshing = busy || (forceAt > newestU && clk - forceAt < 90)
+  // What the status line says is loading; with a search running, it turns the spinners (and keeps frames coming for them).
+  let stLoad = lat == null || (fast && wsum == null) || pMode == "wait" || (pMode == "cells" && len(raw) == 0) || (pMode == "std" && acs == null)
+  // Between fetches, and offline, each plane flies on by itself. One with a destination (its route, or the likeliest
+  // airport ahead when the route is unknown) follows the great
+  // circle to it at its speed, comes down on a 3° slope near the end and is gone once it lands; one without
+  // goes on along its heading, turning and climbing as it was, for 20 minutes.
+  // Planes are moved on every 3 s under 1500 km, 10 s under 7000 and 30 s beyond, during a drag too.
+  let tstep = dist < 1500 ? 3 : dist < 7000 ? 10 : 30
+  let tick = floor(clk / tstep) * tstep
+  let planes = flights
+    // Saved planes stay on the map however old they are (local first): one without a destination is flown on
+    // for 20 minutes at most and then kept where that leaves it, until the next download.
+    .map(a => merge(a, {dt: clamp(tick - a.t0, -60, a.B == null ? 1200 : 43200)}))
+    // An arrival time the user typed (etaFix, from the screen in the plane): the plane is put where it lands then,
+    // at cruise speed (480 kt), so offline in the air it is where the crew says it is.
+    .map(a => merge(a, {d: etaFix != null && etaFix.id == a.hex && a.B != null && a.dt > 300 ? clamp(a.D - (a.kms > 0.17 && a.kms < 0.3 ? a.kms : 0.247) * (etaFix.at - tick), 0, a.D) : a.kms * a.dt}))
+    .filter(a => a.B == null || a.D - a.d > 8 || (etaFix != null && etaFix.id == a.hex && a.dt > 300))
+    .map(a => merge(a, {
+      P: a.B == null ? null : range(3).map(i => (sin((1 - a.d / a.D) * a.om) * a.A[i] + sin(a.d / a.D * a.om) * a.B[i]) / a.so),
+      h: a.trk0 + clamp(a.tr * a.dt, -180, 180)
+    }))
+    .map(a => {
+      id: a.hex, call: a.call, reg: a.reg, type: a.type, kt: a.gs, vs: a.vs, squawk: a.squawk, dest: a.dest, orig: a.orig, guess: a.guess, ago: a.dt,
+      // Its way, for the route lines: where it lands (B) and where it took off (O), unit vectors.
+      B: a.B, O: get(a, "O", null),
+      toGo: a.B == null ? 0 : a.D - a.d,
+      la: a.P == null ? a.la0 + cos(rad((a.trk0 + a.h) / 2)) * a.d / 111.2 : deg(asin(clamp(a.P[1], -1, 1))),
+      lo: a.P == null ? a.lo0 + sin(rad((a.trk0 + a.h) / 2)) * a.d / a.klo : deg(atan2(a.P[0], a.P[2])),
+      altFt: min(clamp(a.alt0 + a.vs * min(a.dt, 300) / 60, 0, 45000), a.B == null ? 99999 : (a.D - a.d) * 170),
+      // Heading: as reported for the first minute, then toward the destination (the great circle bends).
+      track: a.P == null || a.dt < 60 ? a.h : deg(atan2(a.B[0] * a.P[2] - a.B[2] * a.P[0], a.B[1] - a.P[1] * dot(a.B, a.P))),
+      // The way it really moves between ticks (along the great circle when it has a destination), for the per-frame glide.
+      mvh: a.P == null ? a.h : deg(atan2(a.B[0] * a.P[2] - a.B[2] * a.P[0], a.B[1] - a.P[1] * dot(a.B, a.P)))
+    })
+  // Where each plane really was at each fetch: its trail. One flat list of fixes [x, y, z, km up, lat, lon, hex],
+  // oldest first, for the planes still in view (the newest 6000), grouped by plane once per fetch: building a map
+  // one plane at a time copies it each time, and 600 planes went over the launcher's work limit.
+  state fixes = []
+  on raw first {
+    let cur = groupBy(value, a => a.hex)
+    fixes = (fixes.filter(q => len(q) == 7 && get(cur, q[6]) != null && (q[4] != cur[q[6]][0].la0 || q[5] != cur[q[6]][0].lo0))
+      + value.map(a => [a.A[0], a.A[1], a.A[2], a.alt0 * 0.0003048, a.la0, a.lo0, a.hex])).reverse().take(1000).reverse()
+  }
+  let trails = groupBy(fixes, q => q[6])
+
+
+  // ── 🔍 find a flight by its number (AC123 or ACA123), call sign or registration ───────────────
+  // The saved planes first (pool and the worldwide download); an airline flight number is turned into its call sign
+  // (adsbdb, else the table of common airlines); then, online, adsb.lol and adsb.fi are asked where it is now, and a
+  // plane found there is saved with the others so it shows on the map and can be followed.
+  // Prints hex|lat|lon|call|tag|how|reg|type|from|to, how = saved, net, ground, off (offline) or empty (not found).
+  let FIND = """
+    q=$(printf %s "$1" | tr a-z A-Z | tr -cd 'A-Z0-9-'); tag=$2; mode=${3:-find}; JOIN=$4; AL=$5; d=~/.cache/sky3d
+    # Each search and its answer go in find.log (the last 200), to see what a search on the phone did.
+    log() { { echo "$(date +%T) $mode $1 -> $2"; } >> "$d/find.log"; tail -200 "$d/find.log" > "$d/find.log.t" 2>/dev/null && mv "$d/find.log.t" "$d/find.log"; }
+    t0=$(date +%s)
+    # Only a plane seen in the last 20 minutes (5 when it was low, near landing), the newest copy: an older one has often landed since, and would
+    # never show up on the map to be followed (it used to find ACA174 an hour after it landed). A registration matches with or without its dash.
+    look() { awk -F'|' -v q="$1" -v now="$(date +%s)" '{ r = toupper($4); gsub("-", "", r) } (toupper($2) == q || toupper($4) == q || r == q || toupper($1) == q) && ($12 > now - 1200 && ($7 + 0 > 10000 || $12 > now - 300)) && $12 > bt { bt = $12; b = $1 "|" $5 "|" $6 "|" $2 "|" $4 "|" $3 "|" $16 "|" $15 } END { if (b != "") print b }' "$d/pool.txt" "$d"/world/c/*.txt 2>/dev/null; }
+    # Offline (no server answered): the saved sightings of the last 6 hours, the newest one, answered where the
+    # plane should be by now (its route at its speed, else straight on), unless it landed over 20 minutes ago.
+    old() { awk -F'|' -v q="$1" -v now="$(date +%s)" 'BEGIN { P = 3.14159265 / 180; RE = 6371 }
+      NF > 24 { r = toupper($4); gsub("-", "", r) }
+      NF > 24 && (toupper($2) == q || toupper($4) == q || r == q || toupper($1) == q) && $12 > now - 21600 && $12 > bt {
+        dt = now - $12; kms = $8 * 0.000514444; f = kms * dt / RE; ax = $19; ay = $20; az = $21
+        if ($22 != "" && $25 > 0.000001) { om = $25; if (f > om) { if ((f - om) * RE / (kms > 0.01 ? kms : 0.01) > 1200) next; f = om }
+          s = sin(om); x = (sin(om - f) * ax + sin(f) * $22) / s; y = (sin(om - f) * ay + sin(f) * $23) / s; z = (sin(om - f) * az + sin(f) * $24) / s
+        } else { if (dt > 3600 && kms > 0.03) next
+          la = $5 * P; lo = $6 * P; h = $9 * P; hx = -sin(la) * sin(lo) * cos(h) + cos(lo) * sin(h); hy = cos(la) * cos(h); hz = -sin(la) * cos(lo) * cos(h) - sin(lo) * sin(h)
+          x = ax * cos(f) + hx * sin(f); y = ay * cos(f) + hy * sin(f); z = az * cos(f) + hz * sin(f) }
+        if (y > 1) y = 1; if (y < -1) y = -1
+        bt = $12; b = $1 "|" sprintf("%.5f", atan2(y, sqrt(x * x + z * z)) / P) "|" sprintf("%.5f", atan2(x, z) / P) "|" $2 "|" $4 "|" $3 "|" $16 "|" $15 }
+      END { if (b != "") print b }' "$d/pool.txt" "$d/world/joined.txt" 2>/dev/null; }
+    say() { log "$q" "$1 ($(( $(date +%s) - t0 )) s)"; echo "$1"; exit 0; }
+    # Seen parked by an earlier search in the last 12 hours (ground.txt), newest copy.
+    gnd() { awk -F'|' -v now="$(date +%s)" -v a="$q" -v b="$qq" -v c="$icao" '{ r = toupper($4); gsub("-", "", r) } (toupper($2) == a || toupper($2) == b || (c != "" && toupper($2) == c) || toupper($4) == a || r == b || toupper($1) == b) && $9 >= now - 43200 { l = $0 } END { if (l != "") print l }' "$d/ground.txt" 2>/dev/null; }
+    # Nothing to look for: answered at once (an empty q used to match any saved plane with no registration).
+    qq=$(printf %s "$q" | tr -d -); [ -n "$qq" ] || say "none|$q|||$tag|"
+    # Where call sign $1 flies next from airport $2, by its kept route (routes2.tsv): the leg that leaves there.
+    leg() { awk -F'|' -v c="$1" -v at="$2" '$1 == c { for (k = 4; k + 3 <= NF; k += 3) if ($k == at) { print $(k + 3); exit } }' "$d/routes2.tsv" 2>/dev/null; }
+    out() { IFS='|' read -r h la lo cs rg ty og ds <<< "$1"; say "$h|$la|$lo|$cs|$tag|$2|$rg|$ty|$og|$ds"; }
+    r=""; [ "$mode" = find ] && { r=$(look "$q"); [ -z "$r" ] && [ "$qq" != "$q" ] && r=$(look "$qq"); [ -n "$r" ] && out "$r" saved; }
+    # An airline flight number (AC123) is turned into its call sign (ACA123), cache first: the table of common
+    # airlines, then the answers adsbdb gave before (icao.tsv), and only then adsbdb itself (its answer is kept).
+    icao=$(awk -v q="$q" -v m="$AL" 'BEGIN { n = split(m, a, " "); for (i = 1; i < n; i += 2) t[a[i]] = a[i + 1]; p = substr(q, 1, 2); if (q ~ /^[A-Z0-9][A-Z0-9][0-9]+[A-Z]?$/ && (p in t)) print t[p] substr(q, 3) }')
+    [ -n "$icao" ] || icao=$(awk -F'|' -v q="$q" '$1 == q { print $2; exit }' "$d/icao.tsv" 2>/dev/null)
+    [ "$icao" = "$q" ] && icao=""
+    if [ "$mode" = find ] && [ -n "$icao" ]; then r=$(look "$icao"); [ -n "$r" ] && out "$r" saved; fi
+    if [ -z "$icao" ] && ! grep -q "^$q|" "$d/icao.tsv" 2>/dev/null; then
+      icao=$(curl -s -m 6 "https://api.adsbdb.com/v0/callsign/$q" | jq -r '.response.flightroute.callsign_icao // empty' 2>/dev/null | tr -cd 'A-Z0-9')
+      [ "$icao" = "$q" ] && icao=""
+      { grep -v "^$q|" "$d/icao.tsv" 2>/dev/null; echo "$q|$icao"; } | tail -500 > "$d/icao.tsv.t" && mv "$d/icao.tsv.t" "$d/icao.tsv"
+      if [ "$mode" = find ] && [ -n "$icao" ]; then r=$(look "$icao"); [ -n "$r" ] && out "$r" saved; fi
+    fi
+    # Not on the phone: asked online, of adsb.lol and adsb.fi (two networks of receivers, each sees planes the other
+    # misses), by call sign, registration and hex. adsb.fi takes one request a second, so its are spaced out.
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; i=0
+    ask() { curl -s -m 8 -o "$tmp/$1.json" -w '%{http_code}' "$2" > "$tmp/$1.code"; }
+    # Call signs: as typed and as the airline's ICAO code. Registrations: as typed, and with the dash put back (CGYLQ is C-GYLQ, DAIMA D-AIMA).
+    cnames=$(printf '%s\n' $icao "$qq" | awk '!s[$0]++'); rnames="$q"
+    case "$q" in *-*) ;; *) printf %s "$q" | grep -qE '^[A-Z]{1,2}[A-Z0-9]{3,4}$' && ! printf %s "$q" | grep -qE '^N[0-9]' && rnames="$q ${q:0:1}-${q:1} ${q:0:2}-${q:2}";; esac
+    # A flight number (AA826, ACA162) is no registration: those are asked by call sign only (fewer requests, faster).
+    printf %s "$q" | grep -qE '^[A-Z0-9]{2,3}[0-9]{1,4}[A-Z]?$' && ! printf %s "$q" | grep -qE '^N[0-9]' && rnames=""
+    for c in $cnames; do ask "a$i-c" "https://api.adsb.lol/v2/callsign/$c" & i=$((i + 1)); done
+    for c in $rnames; do ask "a$i-r" "https://api.adsb.lol/v2/reg/$c" & i=$((i + 1)); done
+    printf %s "$qq" | grep -qE '^[0-9A-F]{6}$' && { ask "a$i-h" "https://api.adsb.lol/v2/hex/$(printf %s "$qq" | tr A-F a-f)" & }
+    ( j=0; for k in $(for c in $cnames; do echo "callsign/$c"; done; for c in $rnames; do echo "registration/$c"; done); do [ $j -gt 0 ] && sleep 1.1; ask "b$j" "https://opendata.adsb.fi/api/v2/$k"; j=$((j + 1)); done ) &
+    wait
+    # Offline and not seen flying: waited for at the gate like online, from what the phone kept: a plane a search
+    # saw parked (ground.txt), else the flight's saved route (routes2.tsv), so AA963 is found in airplane mode too.
+    offwait() {
+      local gl rr c la lo at h t rg trk
+      gl=$(gnd)
+      if [ -n "$gl" ]; then IFS='|' read -r h c t rg la lo trk at _ <<< "$gl"; say "none|$q|$la|$lo|$tag|ground|$rg|$at|$t|$h|$trk|$c|$(leg "$c" "$at")"; fi
+      for c in $cnames; do rr=$(awk -F'|' -v c="$c" '$1 == c && $2 != "-" && NF >= 7 { sub(/^[^|]*[|]/, ""); print; exit }' "$d/routes2.tsv" 2>/dev/null); [ -n "$rr" ] && break; done
+      [ -n "$rr" ] || return 0
+      IFS='|' read -r la lo at _ <<< "$rr"
+      say "none|$q|$la|$lo|$tag|ground||$at|||0|$c|$(leg "$c" "$at")"
+    }
+    # Offline: no server answered at all.
+    grep -qv '^000$' "$tmp"/*.code 2>/dev/null || { r=$(old "$q"); [ -z "$r" ] && [ -n "$icao" ] && r=$(old "$icao"); [ -z "$r" ] && [ "$qq" != "$q" ] && r=$(old "$qq"); [ -n "$r" ] && out "$r" saved; offwait; say "none|$q|||$tag|off"; }
+    # The freshest position among the answers, as the line the area download makes; then its route, and into the
+    # saved planes (pool.txt), so the area around it shows it and it can be followed even if adsb.lol has not got it.
+    for f in "$tmp"/*.json; do jq -c '.ac[]?' "$f" 2>/dev/null; done | jq -rs --argjson now "$(date +%s)" '[.[] | select(.lat != null and .lon != null)] | sort_by(.seen_pos // 99) | .[0] | select(. != null)
+      | [.hex, ((.flight // "") | gsub(" "; "")), (.t // ""), (.r // ""), .lat, .lon, ((.alt_baro | numbers) // .alt_geom // 0), (.gs // 0), (.track // .true_heading // 0), (.baro_rate // .geom_rate // 0), (.track_rate // 0), ($now - (.seen_pos // 0) | floor), (.squawk // ""), (if .alt_baro == "ground" then "g" else "" end)] | map(tostring) | join("|")' > "$tmp/one" 2>/dev/null
+    # Not sending now, but a search found it on the ground in the last 12 hours (ground.txt): parked planes often go
+    # quiet, so it is waited for where it was last seen.
+    if [ ! -s "$tmp/one" ]; then
+      gl=$(gnd)
+      # Not seen at all (before departure, or out of the receivers' reach): its route says where it leaves from,
+      # and it is waited for there like a parked plane (no hex: nothing drawn, re-checked every minute).
+      if [ -z "$gl" ]; then
+        rr=""; for c in $cnames; do rr=$(rlook "$c"); [ -n "$rr" ] && break; done
+        [ -n "$rr" ] || say "none|$q|||$tag|"
+        IFS='|' read -r la lo at _ <<< "$rr"
+        rt=$d/routes2.tsv; touch "$rt"; { grep -v "^$c|" "$rt"; echo "$c|$rr"; } > "$rt.t" && mv "$rt.t" "$rt"
+        say "none|$q|$la|$lo|$tag|ground||$at|||0|$c|$(leg "$c" "$at")"
+      fi
+      IFS='|' read -r h c t rg la lo trk at _ <<< "$gl"
+      say "none|$q|$la|$lo|$tag|ground|$rg|$at|$t|$h|$trk|$c|$(leg "$c" "$at")"
+    fi
+    # On the ground (before take-off or after landing): not drawn, so not followed; says at which airport it is.
+    if grep -q '|g$' "$tmp/one"; then
+      IFS='|' read -r h c t rg la lo _ _ trk _ <<< "$(cat "$tmp/one")"
+      at=$(awk -v a="$la" -v o="$lo" '{ y = $1 - a; x = ($2 - o) * cos(a * 0.01745); k = x * x + y * y; if (b == "" || k < bk) { bk = k; b = $3 } } END { if (bk < 0.05) print b }' "$d/airports.txt" 2>/dev/null)
+      # Its route is asked again (a kept one may be out of date) and kept for after take-off.
+      rt=$d/routes2.tsv; touch "$rt"
+      [ -n "$c" ] && { rr=$(rlook "$c"); { grep -v "^$c|" "$rt"; echo "$c|${rr:--}"; } > "$rt.t" && mv "$rt.t" "$rt"; }
+      # Kept in ground.txt (the last 12 hours, one line a plane and a call sign: a flight number flown by another plane earlier is replaced), so the suggestions list it too: hex|call|type|reg|lat|lon|track|airport|seen.
+      g=$d/ground.txt; gn=$(date +%s)
+      { awk -F'|' -v h="$h" -v c="${c:-$q}" -v old=$((gn - 43200)) '$1 != h && toupper($2) != toupper(c) && $9 > old' "$g" 2>/dev/null; echo "$h|${c:-$q}|$t|$rg|$la|$lo|$trk|$at|$gn"; } | tail -300 > "$g.t" && mv "$g.t" "$g"
+      say "none|$q|$la|$lo|$tag|ground|$rg|$at|$t|$h|$trk|$c|$(leg "$c" "$at")"
+    fi
+    cut -d'|' -f1-13 "$tmp/one" > "$tmp/raw"
+    cs=$(cut -d'|' -f2 "$tmp/raw"); rt=$d/routes2.tsv; ap=$d/airports.txt; touch "$rt" "$ap"
+    # The searched plane's route is always asked again (a kept one may be out of date).
+    if [ -n "$cs" ]; then rr=$(rlook "$cs"); { grep -v "^$cs|" "$rt"; echo "$cs|${rr:--}"; } > "$rt.t" && mv "$rt.t" "$rt"; fi
+    awk "$JOIN" "$rt" "$ap" "$tmp/raw" > "$tmp/line"
+    [ -s "$tmp/line" ] && ( flock 8; awk -F'|' -v now="$(date +%s)" 'FNR == NR { s[$1] = 1; print; next } !($1 in s) && NF > 24 && $12 > now - 1800' "$tmp/line" "$d/pool.txt" | head -6000 > "$d/pool.t" && mv "$d/pool.t" "$d/pool.txt" ) 8>"$d/pool.lock"
+    l=$(cat "$tmp/line"); [ -n "$l" ] || l=$(cat "$tmp/raw")
+    out "$(awk -F'|' '{ print $1 "|" $5 "|" $6 "|" $2 "|" $4 "|" $3 "|" $16 "|" $15 }' <<< "$l")" net
+  """
+  let AIRL = "AC ACA WS WJA PD POE F8 FLE TS TSC WG SWG AA AAL DL DAL UA UAL WN SWA B6 JBU AS ASA NK NKS F9 FFT G4 AAY BA BAW VS VIR LH DLH AF AFR KL KLM IB IBE EI EIN LX SWR OS AUA SN BEL AZ ITY TP TAP SK SAS AY FIN LO LOT U2 EZY FR RYR W6 WZZ TK THY EK UAE QR QTR EY ETD ET ETH MS MSR SA SAA AI AIC QF QFA NZ ANZ VA VOZ NH ANA JL JAL KE KAL CX CPA SQ SIA CA CCA MU CES CZ CSN LA LAN JJ TAM G3 GLO AD AZU AM AMX AV AVA CM CMP Y4 VOI"
+  state searchOpen = false
+  state findQ = ""
+  state findN = 0
+  state findGo = false
+  // The findN of the last re-check of a plane waiting on the ground (not a search the user made).
+  state reN = -1
+  // A plane found on the ground (waitQ, at airport waitAp, since waitAt): searched again every minute, and
+  // followed as soon as it is flying. Given up after 3 hours.
+  state waitQ = "" persist
+  state waitAp = "" persist
+  state waitAt = 0 persist
+  // Where that plane stands, to draw it there (in magenta) and show its card on a tap: {id, call, reg, type, la, lo, trk}.
+  state waitG = null persist
+  // The waiting flight's call sign and where it goes (from the search's answer), and "taking off now" ({call, at}):
+  // from that tap the plane is flown along its route by the clock, offline: no sensor here tells a take-off.
+  state waitCall = "" persist
+  state waitDst = "" persist
+  state tko = null persist
+  // The flight being followed (call sign, else hex), kept over a restart: a cold start searches it again, so it
+  // is followed from where it is now, not from where it was. "" when not following (a drag, ✕, home… end it).
+  state followQ = "" persist
+  // The last searches that found a plane, newest first, up to 6: listed under the empty search field, a tap follows again.
+  state recent = [] persist
+  state resumed = false
+  on clk first {
+    if followQ != "" && findQ == "" { findN = findN + 1; findQ = followQ }
+    resumed = true
+  }
+  source findR = cmd(findQ == "" ? "true" : "bash -c ${sh(GATE + RLOOK + FIND)} sky3d ${sh(findQ)} ${sh(findN)} find ${sh(JOIN)} ${sh(AIRL)}") timeout 40s
+  let findF = split(trim(findR ?? ""), "|")
+  // The search asked last is still running: its answer ends with the findN it was asked with.
+  let findBusy = findQ != "" && (len(findF) < 5 || num(findF[4], -1) != findN)
+  // Suggestions while typing, from the planes already on the phone (no network): call signs and registrations
+  // that start with what is typed, up to 6. Routes come from the ones already looked up (routes2.tsv). Prints call|reg|type|origin|dest|hex|airport (on the ground)|flight number typed (AA826 for AAL826).
+  let SUG = """
+    q=$(printf %s "$1" | tr a-z A-Z | tr -cd "A-Z0-9-"); d=~/.cache/sky3d
+    [ ${#q} -ge 2 ] || exit 0
+    # An airline flight number (AC123) also matches its call sign (ACA123).
+    # Nearest to the user first (km from where the phone is, else the city set): what flies around you is likelier the one meant.
+    awk -F"|" -v q="$q" -v now="$(date +%s)" -v ula="${2:-0}" -v ulo="${3:-0}" '
+      function km(a, o,   x, y) { y = a - ula; x = (o - ulo + 540) % 360 - 180; x = x * cos((a + ula) * 0.00872665); return int(sqrt(x * x + y * y) * 111.2) }
+      BEGIN { n = split("AC ACA WS WJA PD POE F8 FLE TS TSC WG SWG AA AAL DL DAL UA UAL WN SWA B6 JBU AS ASA NK NKS F9 FFT G4 AAY BA BAW VS VIR LH DLH AF AFR KL KLM IB IBE EI EIN LX SWR OS AUA SN BEL AZ ITY TP TAP SK SAS AY FIN LO LOT U2 EZY FR RYR W6 WZZ TK THY EK UAE QR QTR EY ETD ET ETH MS MSR SA SAA AI AIC QF QFA NZ ANZ VA VOZ NH ANA JL JAL KE KAL CX CPA SQ SIA CA CCA MU CES CZ CSN LA LAN JJ TAM G3 GLO AD AZU AM AMX AV AVA CM CMP Y4 VOI", m, " "); for (i = 1; i < n; i += 2) icao[m[i]] = m[i + 1]
+        q2 = ""; if (match(q, /^[A-Z0-9][A-Z0-9][0-9]/) && (substr(q, 1, 2) in icao)) q2 = icao[substr(q, 1, 2)] substr(q, 3) }
+      FILENAME == ARGV[1] { org[$1] = $4; dst[$1] = $7; next }
+      { c = toupper($2); r = toupper($4); rr = r; gsub("-", "", rr); qq = q; gsub("-", "", qq); ia = (q2 != "" && index(c, q2) == 1) ? substr(q, 1, 2) substr(c, 4) : "" }
+      # Planes a search found on the ground (ground.txt, the last 12 hours), unless seen flying since: marked with their airport.
+      index(FILENAME, "ground.txt") {
+        if (!($1 in seen) && $9 >= now - 43200 && ((c != "" && (index(c, q) == 1 || (q2 != "" && index(c, q2) == 1))) || (r != "" && (index(r, q) == 1 || index(rr, qq) == 1)))) { seen[$1] = 1; print km($5, $6) "\t" 0 "\t" $2 "|" $4 "|" $3 "|||" $1 "|" ($8 == "" ? "?" : $8) "|" ia }
+        next
+      }
+      $1 in seen || $12 < now - 2700 { next }
+      (c != "" && (index(c, q) == 1 || (q2 != "" && index(c, q2) == 1))) || (r != "" && (index(r, q) == 1 || index(rr, qq) == 1)) {
+        seen[$1] = 1; o = $16; t = $15; if (t == "" && c in dst) { o = org[c]; t = dst[c] }
+        print km($5, $6) "\t" (t == "" ? 1 : 0) "\t" $2 "|" $4 "|" $3 "|" o "|" t "|" $1 "||" ia
+      }' "$d/routes2.tsv" "$d/pool.txt" "$d"/world/c/*.txt "$d/ground.txt" 2>/dev/null | sort -n -s -k1,1 -k2,2 | cut -f3 | head -6
+    echo end
+  """
+  state findT = ""
+  state sugOn = false
+  source sugR = cmd(!searchOpen || !sugOn || len(trim(findT)) < 2 ? "true" : "bash -c ${sh(GATE + SUG)} sky3d ${sh(findT)} ${sh(fixed(lat ?? 0, 2))} ${sh(fixed(lon ?? 0, 2))}") timeout 5s
+  let sugL = sugOn && len(trim(findT)) >= 2 ? lines(sugR ?? "").filter(l => len(l) > 3).map(l => split(l, "|")) : []
+  // Nothing saved matches what is typed: after a short pause it is looked up online, with the same lookup as a
+  // search (which also saves the plane, so a tap on the row then finds it at once). Ends with what was typed.
+  let peekOn = searchOpen && sugOn && sugR != null && len(sugL) == 0 && len(trim(findT)) >= 3
+  source peekR = cmd(!peekOn ? "true" : "sleep 1; bash -c ${sh(GATE + RLOOK + FIND)} sky3d ${sh(trim(findT))} ${sh(trim(findT))} peek ${sh(JOIN)} ${sh(AIRL)}") timeout 30s
+  let peekF = split(trim(peekR ?? ""), "|")
+  let peekDone = peekOn && len(peekF) >= 6 && peekF[4] == trim(findT)
+  // Found: fly over it, select it and follow it at once. Follow only moves the camera once the plane is in the
+  // loaded planes (fG), so it is set now rather than when selP first shows: that never fired when the same plane
+  // was already selected. The cache is the source of truth: the area shows the saved planes around it at once
+  // (FIND saves a plane it found online into pool.txt first), and the usual minute's fetch updates that cache.
+  // No forceAt here: it downloaded the area and an 8° region of the world again on every tap of a search.
+  on findR {
+    if findQ != "" && !findBusy && len(findF) >= 3 && findF[0] != "none" && findF[0] != "" {
+      sel = lower(findF[0])
+      cardOff = false
+      follow = true
+      lookLat = clamp(num(findF[1], 0), -85, 85)
+      lookLon = num(findF[2], 0)
+      dist = 300
+      findGo = true
+      searchOpen = false
+      waitQ = ""
+      tko = null
+      followQ = upper(findQ)
+      recent = ([upper(findQ)] + recent.filter(r => r != upper(findQ))).take(6)
+    }
+    if findQ != "" && !findBusy && findF[0] == "none" {
+      if (findF[5] ?? "") == "ground" {
+        // Searched by the user (not the minute's re-check, reN): the plane is selected and followed where it
+        // stands, so its card opens. 300 km like a plane found flying: 120 km over a busy airport loaded its dense
+        // area in the same update as the search's answer (the 15:59:21 restart).
+        if waitQ != findQ { waitAt = clk }
+        if findN != reN {
+          // Not seen yet (no hex): a stand-in at its gate, "w-" and its call sign, so it has a card and is followed.
+          sel = (findF[9] ?? "") != "" ? lower(findF[9]) : "w-" + lower((findF[11] ?? "") != "" ? findF[11] : findQ)
+          follow = sel != null
+          lookLat = clamp(num(findF[2], 0), -85, 85)
+          lookLon = num(findF[3], 0)
+          // At the gate, close in: focus hides the other planes, so the busy airport around it costs nothing to draw.
+          dist = 60
+          // Waiting at the gate: in focus, only it (or its airport) on the map, no other planes.
+          focusOn = true
+          cardOff = false
+        }
+        waitQ = findQ
+        if findN != reN { recent = ([upper(findQ)] + recent.filter(r => r != upper(findQ))).take(6) }
+        waitAp = findF[7] ?? ""
+        waitCall = (findF[11] ?? "") != "" ? upper(findF[11]) : upper(findQ)
+        waitDst = findF[12] ?? ""
+        waitG = {id: (findF[9] ?? "") != "" ? lower(findF[9]) : "w-" + lower((findF[11] ?? "") != "" ? findF[11] : findQ), call: (findF[11] ?? "") != "" ? findF[11] : findQ, reg: findF[6] ?? "", type: findF[8] ?? "", la: num(findF[2], 0), lo: num(findF[3], 0), trk: num(findF[10], 0), dest: findF[12] ?? ""}
+        searchOpen = false
+      } else if waitQ != findQ {
+        waitQ = ""
+      }
+    }
+  }
+  every 60s {
+    if waitQ != "" && !findBusy && !searchOpen {
+      if clk - waitAt > 10800 { waitQ = "" } else { let n = findN + 1; findQ = waitQ; findN = n; reN = n }
+    }
+  }
+  on selP { if findGo && value != null { follow = true; if dist > 300 { dist = 300 }; findGo = false } }
+  on sel { if findGo && value != lower(findF[0] ?? "") { findGo = false } }
+
+  // The searched plane waiting on the ground, as a plane that stands still (gnd), until it is found flying.
+  // "Taking off now": the waiting plane's route from the saved routes (its airport's spot and the next one's,
+  // olat olon dlat dlon dcode), then where it should be by the clock: climbing at about 280 kt for 20 minutes,
+  // then 480 kt at 35,000 ft (DFW-GRU, 8,240 km, lands about 9h 25m after take-off), down over the last 200 km. A real
+  // sighting (the minute's re-check) replaces it.
+  let WRT = """
+    awk -F'|' -v c="$1" -v at="$2" '$1 == c { for (k = 2; k + 5 <= NF; k += 3) if (at == "" || $(k + 2) == at) { print $k, $(k + 1), $(k + 3), $(k + 4), $(k + 5); exit } }' ~/.cache/sky3d/routes2.tsv
+  """
+  source waitRt = cmd(waitQ == "" || waitCall == "" ? "true" : "bash -c ${sh(WRT)} sky3d ${sh(waitCall)} ${sh(waitAp)}") every 60s timeout 5s
+  let wR = words(trim(waitRt ?? ""))
+  // The leg's length from departure to destination, known before take-off (the card's line for a plane at the gate).
+  let wLen = len(wR) != 5 ? 0 : acos(clamp(sin(rad(num(wR[0], 0))) * sin(rad(num(wR[2], 0))) + cos(rad(num(wR[0], 0))) * cos(rad(num(wR[2], 0))) * cos(rad(num(wR[3], 0) - num(wR[1], 0))), -1, 1)) * 6371
+  let tkoOn = tko != null && waitQ != "" && tko.call == waitCall && len(wR) == 5
+  // Its own route's cruise speed, learned from earlier downloads (speeds.tsv: this flight number on this leg, else
+  // any flight on it), so a flight flown by the clock keeps the time the route really takes, winds included.
+  let WKT = """
+    awk -F'|' -v c="$1" -v o="$2" -v t="$3" '$2 == o && $3 == t { if ($1 == c) { m = $4; mn = $5 } else if ($1 == "*") { a = $4; an = $5 } }
+      END { if (m != "") print m, mn, "flight"; else if (a != "") print a, an, "route" }' ~/.cache/sky3d/speeds.tsv 2>/dev/null
+  """
+  source waitKt = cmd(!tkoOn && !(waitQ != "" && len(wR) == 5) ? "true" : "bash -c ${sh(WKT)} sky3d ${sh(waitCall)} ${sh(waitAp)} ${sh(wR[4])}") every 300s timeout 5s
+  let wK = words(trim(waitKt ?? ""))
+  let cKt = len(wK) == 3 ? clamp(num(wK[0], 480), 380, 560) : 480
+  let cKm = cKt * 0.000514444
+  let tO = !tkoOn ? null : [cos(rad(num(wR[0], 0))) * sin(rad(num(wR[1], 0))), sin(rad(num(wR[0], 0))), cos(rad(num(wR[0], 0))) * cos(rad(num(wR[1], 0)))]
+  let tB = !tkoOn ? null : [cos(rad(num(wR[2], 0))) * sin(rad(num(wR[3], 0))), sin(rad(num(wR[2], 0))), cos(rad(num(wR[2], 0))) * cos(rad(num(wR[3], 0)))]
+  let tOm = !tkoOn ? 0 : acos(clamp(dot(tO, tB), -1, 1))
+  let tD = tOm * 6371
+  let tT = !tkoOn ? 0 : max(clk - tko.at, 0)
+  let tDd = etaFix != null && tkoOn && etaFix.id == (waitG != null ? waitG.id : "tko-" + lower(waitCall)) ? clamp(tD - cKm * (etaFix.at - clk), 0, tD) : min(tT < 1200 ? 0.144 * tT : 172.8 + cKm * (tT - 1200), tD)
+  let tF = tD > 1 ? tDd / tD : 0
+  let tPu = !tkoOn ? null : tOm < 0.0001 ? tO : range(3).map(i => (sin((1 - tF) * tOm) * tO[i] + sin(tF * tOm) * tB[i]) / sin(tOm))
+  let tTrk = !tkoOn || tF >= 1 ? 0 : deg(atan2(tB[0] * tPu[2] - tB[2] * tPu[0], tB[1] - tPu[1] * dot(tB, tPu)))
+  let tAlt = !tkoOn ? 0 : min(tT < 1200 ? 35000 * tT / 1200 : 35000, max(tD - tDd, 0) / 200 * 35000)
+  let gP = waitQ == "" || (waitG == null && !tkoOn) ? null : tkoOn ? {id: waitG != null ? waitG.id : "tko-" + lower(waitCall), call: waitCall, reg: waitG != null ? waitG.reg : "", type: waitG != null ? waitG.type : "", kt: tDd >= tD ? 0 : tT < 1200 ? 280 : cKt, vs: 0, squawk: "", dest: wR[4], orig: waitAp, guess: false, ago: 0, toGo: max(tD - tDd, 0), la: deg(asin(clamp(tPu[1], -1, 1))), lo: deg(atan2(tPu[0], tPu[2])), altFt: tAlt, track: tTrk, mvh: tTrk, B: tB, O: tO, tko: true} : {id: waitG.id, call: waitG.call, reg: waitG.reg, type: waitG.type, kt: 0, vs: 0, squawk: "", dest: get(waitG, "dest", ""), orig: waitAp, guess: false, ago: 0, toGo: 0, la: waitG.la, lo: waitG.lo, altFt: 0, track: waitG.trk, mvh: waitG.trk, gnd: true}
+  let selP = sel == null ? null : planes.find(p => p.id == sel) ?? (gP != null && gP.id == sel ? gP : null)
+  let followKey = follow && selP != null ? upper((selP.call ?? "") != "" ? selP.call : selP.id) : ""
+  on followKey { if value != "" { followQ = value } }
+  // Another plane chosen: its card opens, even if the last one was put away (✕ or details while following).
+  on sel { cardOff = false; if value == null && waitQ == "" { focusOn = false } }
+  on follow {
+    pan = false
+    cardOff = false
+    if !value { anchor = null }
+    if !value && resumed && !findGo && !findBusy { followQ = "" }
+  }
+  let loading = stLoad || (findGo && sel != null && selP == null) || (searchOpen && findBusy) || (sugOn && len(trim(findT)) >= 2 && sugR == null)
+  let tLat = follow && selP != null && !pan ? selP.la : lookLat ?? lat ?? 20
+  let tLon = follow && selP != null && !pan ? selP.lo : lookLon ?? lon ?? 0
+  // Following, the camera flies on with the plane between ticks, by the same glide the plane is drawn with, so it
+  // stays in the middle instead of drifting off and jumping back at each tick. Labels and call signs are still
+  // chosen with the camera of the tick (fcam), so a frame only moves the camera.
+  let fe = flyAt == tick ? clamp(flyT, 0, tstep + 2) : clamp(clk - tick, 0, tstep + 2)
+  let fG = follow && selP != null
+  let landed = selP != null && get(selP, "gnd", false) && lastLeg != null && lastLeg.id == selP.id && (waitAp == "" || waitAp == lastLeg.dest)
+  // With its card open, the followed plane is shown above the card rather than in the middle behind it: the
+  // camera aims a fifth of its distance short of the plane (toward the viewer), so the plane sits higher up.
+  let cUp = fG && !cardOff && dist < 3000 ? 0.2 * dist : 0
+  let fSpd = !fG ? 0 : selP.toGo > 0 || selP.ago < 1200 ? selP.kt * 0.000514444 : 0
+  let vLat = (fG ? tLat + cos(rad(selP.mvh)) * fSpd * fe / 111.2 : tLat) - cos(rad(yaw)) * cUp / 111.2
+  let vLon = (fG ? tLon + sin(rad(selP.mvh)) * fSpd * fe / (111.32 * max(cos(rad(tLat)), 0.1)) : tLon) - sin(rad(yaw)) * cUp / (111.32 * max(cos(rad(tLat)), 0.1))
+  state fcam = null
+  let elev = dist > 7000 ? 89.9 : dist < 600 ? tilt : tilt + (89.9 - tilt) * (dist - 600) / 6400
+  let cU = [cos(rad(vLat)) * sin(rad(vLon)), sin(rad(vLat)), cos(rad(vLat)) * cos(rad(vLon))]
+  let cE = [cos(rad(vLon)), 0, -sin(rad(vLon))]
+  let cN = [-sin(rad(vLat)) * sin(rad(vLon)), cos(rad(vLat)), -sin(rad(vLat)) * cos(rad(vLon))]
+  let cH = range(3).map(i => cN[i] * cos(rad(yaw)) + cE[i] * sin(rad(yaw)))
+  let eye = range(3).map(i => cU[i] * (RE + dist * sin(rad(elev))) - cH[i] * dist * cos(rad(elev)))
+  let cam = {
+    eye: eye,
+    look: cU.map(c => c * RE),
+    up: range(3).map(i => cU[i] * cos(rad(elev)) + cH[i] * sin(rad(elev))),
+    fov: 50,
+    near: max(dist * 0.002, 0.02),
+    far: dist + 2 * RE
+  }
+  let W = tileWidth ?? 400
+  let H = tileHeight ?? 800
+
+  // The edge of the Earth as seen from here: a circle of points where the line of sight grazes the surface.
+  let eyeL = sqrt(dot(eye, eye))
+  let eU = eye.map(c => c / eyeL)
+  let la1 = norm(abs(eU[1]) > 0.95 ? cross(eU, [1, 0, 0]) : cross(eU, [0, 1, 0]))
+  let la2 = cross(eU, la1)
+  let limbC = eU.map(c => c * RE2 / eyeL)
+  let limbR = RE * sqrt(max(1 - RE2 / (eyeL * eyeL), 0))
+  // Split where it passes behind the camera: each point is labelled by how many gaps came before it.
+  let limbSp = range(97).map(k => project(range(3).map(i => limbC[i] + limbR * (la1[i] * cos(rad(k * 3.75)) + la2[i] * sin(rad(k * 3.75)))), cam, W, H))
+  let limbIds = scan(limbSp, (k, s) => s == null ? k + 1 : k, 0)
+  let limb = values(groupBy(range(len(limbSp)).filter(i => limbSp[i] != null), i => limbIds[i])).filter(r => len(r) > 1).map(r => r.map(i => [limbSp[i].x, limbSp[i].y]))
+
+  // ── world coastlines (from weather net): round((lon+180)*100)*18001 + round((lat+90)*100), in chunks ──
+  let coastCoarse = "32024889;310639619;575356443;530246646;153601028;153547291;149425154;165067680;123377654;124169762;184665086;180237175;223856338;172483046;189764365;154482933;145104333;123251386;108472686;103792095;24334373;48113435;86059122;97759404;16720290;136806470;383865853;369681065;408701827;565797789;238064320;210468653;194286670;143487761;105631508;96847020;622265457;597983848;595427538;614400214;610530134;603275930;639904675;631155711;588313500;563599730;565903097;469871873;556905616;554421914;542847007;539785983;542522289;536617949;519913203;508159164;545566312;548770271;521319856;542165510;569834273;582057700;340249931;340070112;345579757;318362188;288769550;581428315;537195802;543568757;549076677;225992694;203469652;188224954;197006568;408765770;426946081;367345421;366139118;352170457;119088885;64008979;167496634;204595479;170463111;180109917;194655707;349700189;393785280;563677649;355028291;354794858;345255689;382104694;466116008;597163257;605136283;534569499;474786952;406527534;355797499;293732850;2229981;550262681;99438850;256677894;473644493;617759630;8134052;1474202;647296073;647197311;215925820;448769024;183675676;210013350;415980324;209509600;174102931;187424160;149172233;124673081;181538387;578046443;591025356;575922571;145014649;508761142;495656552;155959643;174086611;276241762;219628602;133403764|29324769 37425129 29324769;312871767 311809547 306067184 306589419 310405756 313843889 312871767;577840840 589811157 588982980 595283011 590278778 584572711 580774330 571737920 573646135 572314254 563403887 561621917 564700149 558975958 565222321 567868209 571432574 577840840;529598873 534153365 538563459 535197054 538238990 536096859 533108214 522433729 520399863 521426167 524144302 529598873;155527137 149748811 155527137;155113368 150433139 155113368;149875202 152017286 148867054 146491024 149875202;165355624 149208963 180332509 165355624;123755689 126293815 119669420 123755689;124295784 126635894 121451587 124295784;184395092 186861169 183008989 184395092;175935092 190497610 184053210 185259332 182325288 176781084 171074693 175935092;223946572 221786301 227762577 228500359 226394351 224306148 217339833 220778336 223946572;173041123 179845363 167028632 169440986 173041123;182240358 200205174 203481222 200168991 212697501 208971108 201590824 207620872 200222497 204920576 200042345 189331985 182617601 190898149 193256463 192068476 181898121 164401173 161647203 169531797 169639676 175850143 178676131 182240358;153924963 161107335 152286665 151188742 153924963;143232227 141252182 148740638 147534494 150252602 146976291 139560000 143232227;129947803 133763978 122027220 119057085 122801337 112144751 116303108 129947803;102892327 114863145 113224942 102892327;105250291 116104797 102459781 97347594 100929974 99165937 105250291;24370391 25972433 22588275 24370391;48203474 50165545 45881247 48203474;85141133 87895100 85141133;98263453 101701500 92827210 98263453;14902205 20374461 14902205;134142381 144618824 134700320 136446447 134142381;383343834 386278025 382515719 383343834;371355159 366350879 371355159;413202707 414714467 408809216 405766981 402059057 403157655 413202707;565617731 566139905 565617731;236426329 244958760 246020664 226525521 236426329;204690345 216787039 215724884 204690345;190956481 194286674 197563087 201019026 196068642 189102298 190956481;139815578 150850128 139815578;103291372 110311780 103291372;94902926 100753210 94902926;622445470 624857496 619295392 622445470;598793898 599135806 595229792 598793898;596381546 591017257 597893799 596381546;615066208 613086226 615066208;611394162 608820079 611394162;602609942 604625906 602609942;642442682 638410337 639454477 636916431 638500732 634792811 640768840 645377082 642442682;629445611 635080231 637690290 631155471 624063046 629445611;589879688 590275470 586927250 584569404 589879688;551106393 536471296 531089083 532475359 528047722 529649793 528768126 541585118 550280146 557354465 562287123 569721463 567939050 576435251 580576185 587541743 595353833 600465546 594038257 587413728 585091713 582535480 577189262 572815383;572815383 570331157 572095491 568819110 565723165 560430983 551106393;471257931 468665632 468305997 471257931;556905657 559533697 554259451 556905657;554314010 554619720 554314010;545313381 549471666 540110952 541730953 546051272 542756961 545726782 542720692 541784834 539678413 537824597 539732998 541641220 545313381;540578004 538183941 540578004;542450280 545258481 539894111 542450280;536905990 538472042 534169771 536905990;519319207 532315734 513702852 514927015 519319207;511903329 515035305 514512997 508680836 495559077 499501273 511903329;544702257 547384531 545440202 544702257;551524479 549760098 546538144 543495911 549778517 551524479;521103768 519573800 523462087 521103768;543245617 541391272 540239367 542741680 543245617;579429106 576494539 568465925 567187968 559825488 561643515 558403162 556981271 575018765 576603151 578511275 579429106;584343857 586017880 575973153 579591752 584343857;339709961 341690031 339889772 339709961;339782138 340646061 339782138;346299848 345795689 343905640 346299848;316454434 318614563 316706348 320504572 318416285 327056442 326642274 313627438 317893802 314545672 318722104 312962064 316454434;297914195 299534152 290443484 283063120 284827262 280903093 284017315 280237128 297914195;581284661 584416363 581752248 582363965 579807806 579070498 581284661;537339782 534945554 539158088 537339782;544253056 543154606 547150773 547384662 541174449 539896533 541336923 544253056;549940766 548680493 547726683 549940766;184790132 194871069 194960737 198129222 201279236 212637884 211719756 221151882 231682282 233319953 243184354 243778273 252058715 259942925 261508793 254415827 250328712 238249746 236017244 227160179 218843766 221885685 220067407 211804883;211804883 212146717 206800382 209788398 202893716 205863712 199563013 201344950 195440471 189104279;183835934 185185672 178344801 180432757 177768261 187199934 195390118 197730008 195424614 191553925 190221245 193119490 187862771 190580893 187916572 189104279;189626250 196016482 200480873 206925025 199400527 189626250;404769544 416776222 404769544;420357726 434146742 447971539 429304279 423795779 427611826 416919307 422013806 420357726;373375747 355302769 373375747;368533257 361350841 368533257;351288481 362809050 352674268 342828009 351288481;183835934 181603988 179263685 173701494 166537581 137718479 134136446 133164674 117414702 127044376 122094256 116910266 118530441 112878575 106902399 100098591 99577349 103357451 102907616 94627339 82675404 59220377 50921744 52902066;52902066 38842756 27393961 40120985 41345188 32470670 31480747 26386516 25702634 34631300 34613401 27088949 21418756 32993444 23849160 42174478 78320240 93369234 128038850 129317048 132953265 141413620 148218091 150990116;150990116 154410484 150378362 152646671 156840844 161034792 165589060 166794985 170089436 175309704 177721788 177523572 169639079 160764291 154391666 153599427 157883479 175938288 176190115 180186130 182544396 180330484 186252999 182689028;182689028 184813251 183427421 198764147 199303967 202256056 207782576 212786454 220832730 223802647 215972021 204505383 196044572 206917417 207979177 213289436 215089649 216385612 206376819 204936831 208051086 203172800 196854244 198078167;198078167 188069397 187331128 186593280 187708982 177610010 179337483 173343623 168501400 162759057 163082975 155090586 148754001 147853457 151399293 159481747 161516072 167330449 163945696 173882186 173071751 175429702;175429702 184790132;194943800 201046029 195501620 189993388 193827634 192279673 194943800;350600290 351212172 346406004 350600290;391607220 395963339;562309583 566629858 563461571 562309583;294759284 293481492 298036181 306821037 307289326 313355983 320124300 341149686 344011800 342643413 358393936 362804438 376070978 384819474 389122281 373785430 371139563 384352553 398825309 398645410 390059192 394451638 386963123 389429144;389429144 385018824 382444778 383974938 379384733 373840025 375891986 364767289 367305170 364514890 358970966 359205126 347684888 346694668 357296865 354398731 353012409 351770546 340034326 329611618 320160452 314346057 308009797 307128364;307128364 321547264 321889482 315769409 321115702 320557785 326444147 332510780 338649165 339405565 343077831 341403512 343725495 359422409 362320646 362878899 367451115 366047253 376451915 362411204 362807473 369756051 367055991 356165060;356165060 354850846 357856887 352618198 347325830 342681983 334239426 333015696 358559900 374742936 397945852 393121438 383760981 390655086 390961232 395299411 399799857 403148002 402248202 407288450 407468302 420735258 431931822 433984002;433984002 433030040 447358660 448564780 444514638 444082772 449933298 455081502 453371326 456647208 452344760 454396859 459131281 455621455 458429749 461489751 460661777 463685985 470742325 468960416 511875205 529479998 520965358 552611055;552611055 560369208 562097409 575814136 574518157 576894332 610249987 613742038 629294827 631526983 630861055 648051896;648051498 643389202 646665153 636674533 630644021 618421341 615685026 617791081 615864698 606269780 604686268 620095702 612265066 610789107 606144815 601644398 603120418 580007124 567279986 575866409 578530362 572841453 553597729 557071624;557071624 556405417 551725088 552391375 548521282 549619487 541932995 542995259 536514724 538080636 544290981 538512406 543480360 543065991 532642867 523462219 522832078 519376024 514623563 520851277 520599087 513326376 513182500 504218351;504218351 502633846 509365848 511651552 506539415 504199655 501049613 501806020 498926409 493580023 493814253 488594419 480601848 468612622 467784022 463607551 456389952 454770399 450882135 443502180 427355314 425717363 422531120 416770939;416770939 414251027 410380795 417256581 421252813 425483276 426365109 431693212 423520250 402296612 400802942 386367269 386889442 385089157 382389227 390398887 391496609 402008571 400928446 404330505 416031313 415923169 409964196 394590452;394590452 396893971 396191399 386650501 387856134 382653684 382455416 378134892 370430184 357109424 356821656 351403812 349694215 345248372 348669296 345465687 339867769 340948313 339328327 334648016 331822060 320499275 307826583 294128556;294128556 292292710 294759284;4426065 15896;550748752 553250894 546266322 550748752;529 18091617 39476656 66406185 47541272 48855510 41691206 60448324 44409561 38937474 51610127 61024742 60844842 63166989 118916235 130400726 143793501 137385370 186815981 199920805 203179082 200641174 202963587 219956892;219956892 212378318 212198169 205807638 212755747 214519547 196932277 184979605 191423843 183575280 219216856 272626111 270574105 259863490 259611588 292481735 295757980 294371966 296208140 311653220 323605813 337952785 343496999 348177345;348177345 372784663 384989537 393593887 422179871 434600348 448029096 449433044 446084750 448352839 446336610 449792761 456975399 482411178 496433839 503526247 509124727 515154925 528511772 539726256 566601855 567159976 571462051 585916857;585916857 591947045 632214951 618461733 620567656 624635825 615221261 611656884 628955557 648036529;15896 10204200 18196608 13462291 12688129 2373742 15498;16152 4372369 16083;648052083 645765983 648052152;648043344 645523196 648043393;213855695 220066070 213855695;448121032 451037131 447778898 448121032;183279702 184467623 183279702;208807303 212407443 208807303;408060129 412416550 419508989 419508830 414594492 419094395 420732584 422568569 418878272 420930080 412595678 411983768 414738065 408060129;207889535 212767730 207889535;172842846 176641102 172842846;188630222 184994035 188630222;150216312 151854346 144383960 150216312;132287656 142061849 120064523 112810262 121666795 109102216 116680812 126167304 129281346 128903469 132287656;180422302 178532286 186776658 180422302;575796323 582528681 575796323;590845357 595363581 587065129 590845357;573942497 585211065 570594223 573942497;146580801 147336684 139524306 146580801;509157212 513711408 503036736 509157212;492848480 504386997 500012652 488168152 492848480;151189458 157687885 169568353 156841546 154915480 156355623 149947345 151189458;159164030 181269382 212699078 185589241 188325314 179018562 162943698 166039941 165157964 171062256 165698041 170864426 167552332 176696861 159164030;239862587 275252642 286503188 266612030 302055908 287943013 292119240 288572905 290786852 285008495 288338627 286826449 289166493 281605974 283891988 279409754 284881891 278059589 276583387 283801778 252371565 246952986 245944672 237160260;237160260 231094200 226882322 232462906 225604493 226180646 231526918 223534582 225532787 218566693 200727756 195507561 203860062 192087474 205750368 201592210 211258912 243894714 239862587;132143700 135923892 132143700"
+  let coastSplit = split(coastCoarse, "|")
+  let coastCent = split(coastSplit[0] ?? "", ";").map(t => [floor(num(t, 0) / 18001) / 100 - 180, (num(t, 0) % 18001) / 100 - 90])
+  let coastChunks = split(coastSplit[1] ?? "", ";")
+  let coastG = range(len(coastChunks)).map(i => {
+    cla: coastCent[i][1],
+    clo: coastCent[i][0],
+    pts: split(coastChunks[i], " ").map(t => [(num(t, 0) % 18001) / 100 - 90, floor(num(t, 0) / 18001) / 100 - 180]).map(q => [RE * cos(rad(q[0])) * sin(rad(q[1])), RE * sin(rad(q[0])), RE * cos(rad(q[0])) * cos(rad(q[1]))])
+  })
+
+  // ── your region in detail: Natural Earth 1:10m shores, lakes, highways, cities and airports ─────
+  // Downloaded once (about 70 MB) to ~/.cache/sky3d/ne, then cut to ±2.4° around home and cached.
+  let MAP = """
+    la=$1; lo=$2; w=$3; e=$4; s=$5; n=$6
+    if [ -s "$HOME/.cache/sky3d/tiles/done-3" ] && cd "$HOME/.cache/sky3d/tiles/3" 2>/dev/null; then
+      # From the tiles prepared once: shores and lakes, highways, the 40 biggest towns, airports, in that order.
+      fs=$(awk -v w="$w" -v e="$e" -v s="$s" -v n="$n" 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+        BEGIN{ for (y = fl(s / 2) * 2; y < n; y += 2) for (x = fl(w / 2) * 2; x < e; x += 2) { xx = x; while (xx < -180) xx += 360; while (xx >= 180) xx -= 360; printf "%s_%s.txt ", y, xx } }')
+      [ -n "$fs" ] || exit 0
+      cat -- $fs 2>/dev/null | awk -v w="$w" -v e="$e" -v s="$s" -v n="$n" '
+        $1 == "c" || $1 == "R" || $1 == "r" { if ($2 >= s - 0.3 && $2 <= n + 0.3 && $3 >= w - 0.3 && $3 <= e + 0.3) L[$1, ++N[$1]] = $0; next }
+        $1 == "p" { split($3, q, ","); if (q[2] >= s && q[2] <= n && q[1] >= w && q[1] <= e) { P[++np] = $2; Q[np] = $0 } next }
+        $1 == "a" { split($2, q, ","); if (q[2] >= s && q[2] <= n && q[1] >= w && q[1] <= e) A[++na] = $0 }
+        END { split("c R r", K, " "); for (j = 1; j <= 3; j++) for (i = 1; i <= N[K[j]]; i++) print L[K[j], i]
+          for (k = 1; k <= 40 && k <= np; k++) { b = 0; for (i = 1; i <= np; i++) if (!(i in U) && (b == 0 || P[i] + 0 > P[b] + 0)) b = i; U[b] = 1; t = Q[b]; sub(/^p [^ ]+ /, "p ", t); print t }
+          for (i = 1; i <= na; i++) print A[i] }'
+      exit 0
+    fi
+    # Before the tiles are ready: cut the area from the files themselves.
+    d=$HOME/.cache/sky3d; ne=$d/ne; mkdir -p "$ne"
+    out=$d/map3-$la-$lo.txt
+    if [ ! -s "$out" ]; then
+      echo "$(date +%s)|run|drawing the map around $la, $lo (first time here)" > "$d/status.txt"
+      for f in ne_10m_coastline ne_10m_lakes ne_10m_roads ne_10m_populated_places_simple ne_10m_airports; do
+        [ -s "$ne/$f.geojson" ] || { curl -sf -m 280 -o "$ne/$f.part" "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/$f.geojson" && mv "$ne/$f.part" "$ne/$f.geojson"; } &
+      done
+      wait
+      # Only with every file here: a download that failed is tried again later.
+      for f in ne_10m_coastline ne_10m_lakes ne_10m_roads ne_10m_populated_places_simple ne_10m_airports; do [ -s "$ne/$f.geojson" ] || { echo "$(date +%s)|err|the maps could not be downloaded · trying again later" > "$d/status.txt"; exit 0; }; done
+      A="--argjson w $w --argjson e $e --argjson s $s --argjson n $n --argjson d 0.008"
+      CLIP='def rings: if .type=="LineString" then [.coordinates] elif .type=="MultiLineString" then .coordinates elif .type=="Polygon" then .coordinates elif .type=="MultiPolygon" then [.coordinates[][]] else [] end;
+        def inb: .[0] >= $w and .[0] <= $e and .[1] >= $s and .[1] <= $n;
+        def runs: reduce .[] as $p ({out:[],cur:[]}; if ($p|inb) then .cur += [$p] else (if (.cur|length)>1 then .out += [.cur] else . end) | .cur = [] end) | (if (.cur|length)>1 then .out + [.cur] else .out end);
+        def thin: reduce .[] as $p ([]; if length==0 or (((.[-1][0]-$p[0])|fabs) + ((.[-1][1]-$p[1])|fabs) > $d) then . + [$p] else . end);
+        def xyz: (.[1] * 0.0174533) as $a | (.[0] * 0.0174533) as $b | [6371 * ($a|cos) * ($b|sin), 6371 * ($a|sin), 6371 * ($a|cos) * ($b|cos)] | map(. * 10 | round / 10 | tostring) | join(",");
+        def fmt: ((map(.[1]) | add / length * 100 | round / 100 | tostring) + " " + (map(.[0]) | add / length * 100 | round / 100 | tostring) + " " + (map(xyz) | join(" ")));
+        .features[] | select(.geometry != null) | .geometry | rings[] | runs[] | thin | select(length > 1) | [range(0; length; 300) as $i | .[$i:$i+301]][] | $tag + " " + fmt'
+      PT='def inb: .[0] >= $w and .[0] <= $e and .[1] >= $s and .[1] <= $n; def ll: map(.*1000|round/1000|tostring) | join(",");'
+      {
+        jq -r $A --arg tag c "$CLIP" "$ne/ne_10m_coastline.geojson"
+        jq -r $A --arg tag c "$CLIP" "$ne/ne_10m_lakes.geojson"
+        jq -c '{features: [.features[] | select(.properties.type == "Major Highway")]}' "$ne/ne_10m_roads.geojson" | jq -r $A --arg tag R "$CLIP"
+        jq -c '{features: [.features[] | select(.properties.type == "Secondary Highway")]}' "$ne/ne_10m_roads.geojson" | jq -r $A --arg tag r "$CLIP"
+        jq -r $A "$PT"' .features[] | select(.geometry.coordinates | inb) | "\(.properties.pop_max // 0) p \(.geometry.coordinates | ll) \(.properties.name)"' "$ne/ne_10m_populated_places_simple.geojson" | sort -rn | head -40 | cut -d" " -f2-
+        jq -r $A "$PT"' .features[] | select(.geometry.coordinates | inb) | select((.properties.iata_code // "") != "" and ((.properties.type // "") | test("major|mid"))) | "a \(.geometry.coordinates | ll) \(.properties.iata_code) \(.properties.name)"' "$ne/ne_10m_airports.geojson"
+      } > "$out.tmp" && mv "$out.tmp" "$out"
+      echo "$(date +%s)|ok|map around $la, $lo drawn" > "$d/status.txt"
+    fi
+    cat "$out"
+  """
+  let rLat = dist < 2500 && lookLat != null ? round(tLat) : round((lat ?? 0) * 2) / 2
+  let rLon = dist < 2500 && lookLon != null ? round(tLon) : round((lon ?? 0) * 2) / 2
+  let bLon = 2.4 / max(cos(rad(rLat)), 0.2)
+  // The detailed maps are about 70 MB, so they are only downloaded once asked for.
+  state mapsOk = false persist
+  source regionDone = file("~/.cache/sky3d/tiles/done-3")
+  source geo = cmd(lat == null || !(mapsOk || trim(regionDone ?? "") != "") ? "true" : "bash -c ${sh(GATE + MAP)} sky3d ${sh(fixed(rLat, 1))} ${sh(fixed(rLon, 1))} ${sh(fixed(rLon - bLon, 2))} ${sh(fixed(rLon + bLon, 2))} ${sh(fixed(rLat - 2.4, 2))} ${sh(fixed(rLat + 2.4, 2))} ${sh(trim(regionDone ?? '') == '' ? 0 : 1)}") every 24h timeout 300s
+  let mapL = lines(geo ?? "")
+  let hasRegion = len(mapL) > 0
+  // The region in detail only below 600 km: at 1100 km its ±2.4° box is a small patch of the view.
+  let detailOn = dist < 600
+  let minorOn = dist < 300
+  let cities = mapL.filter(l => startsWith(l, "p ")).map(l => words(l)).map(w => {
+    name: lower(join(drop(w, 2), " ")),
+    la: num(split(w[1], ",")[1]),
+    lo: num(split(w[1], ",")[0])
+  })
+  let airports = mapL.filter(l => startsWith(l, "a ")).map(l => words(l)).map(w => {
+    code: w[2],
+    la: num(split(w[1], ",")[1]),
+    lo: num(split(w[1], ",")[0])
+  })
+
+  // ── borders and names, as on Google Earth: countries from far off, states and provinces and big cities
+  // closer, finer borders up close (Natural Earth 1:110m, 1:50m and 1:10m). The whole world is cut into tiles
+  // once, in about a minute (10° tiles for the middle level, 5° up close, one file for far off), with every
+  // point already on the globe and each tile's names in order of importance; after that, showing an area only
+  // reads its tiles (about 0.2 s), and far off the world file is read without a shell at all.
+  let PREP = """
+    d=$HOME/.cache/sky3d; ne=$d/ne; T=$d/tiles; mkdir -p "$ne" "$T"
+    # Borders and names: 10° tiles for the middle level, 5° up close, one file for far off.
+    [ -s "$T/done-2" ] || (
+      exec 9>"$d/prep.lock"; flock -n 9 || exit 0
+      st() { echo "$(date +%s)|$1|$2" > "$d/status.txt"; }
+      t0=$(date +%s)
+      st run "preparing the world map once: downloading"
+      for f in ne_110m_admin_0_boundary_lines_land ne_110m_admin_0_countries ne_50m_admin_0_boundary_lines_land ne_50m_admin_1_states_provinces_lines ne_50m_coastline ne_50m_populated_places_simple ne_10m_admin_0_boundary_lines_land ne_10m_admin_1_states_provinces_lines ne_10m_admin_1_label_points; do
+        [ -s "$ne/$f.geojson" ] || { curl -sf -m 280 -o "$ne/$f.part" "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/$f.geojson" && mv "$ne/$f.part" "$ne/$f.geojson"; } &
+      done
+      wait
+      # Only with every file here: a download that failed is tried again later.
+      for f in ne_110m_admin_0_boundary_lines_land ne_110m_admin_0_countries ne_50m_admin_0_boundary_lines_land ne_50m_admin_1_states_provinces_lines ne_50m_coastline ne_50m_populated_places_simple ne_10m_admin_0_boundary_lines_land ne_10m_admin_1_states_provinces_lines ne_10m_admin_1_label_points; do [ -s "$ne/$f.geojson" ] || { st err "the maps could not be downloaded · trying again later"; exit 0; }; done
+      rm -rf "$T.new"; mkdir -p "$T.new/1" "$T.new/2"
+      # Each line is cut where it crosses into another tile (keeping the point it crosses to, so pieces join up),
+      # then into pieces of at most 40 points; a piece goes to the tile it lies in. Output: tile<TAB>piece.
+      CUT='def rings: if .type=="LineString" then [.coordinates] elif .type=="MultiLineString" then .coordinates elif .type=="Polygon" then .coordinates elif .type=="MultiPolygon" then [.coordinates[][]] else [] end;
+        def tk: "\((.[1] / $T | floor) * $T)_\((.[0] / $T | floor) * $T)";
+        def thin: reduce .[] as $p ([]; if length==0 or (((.[-1][0]-$p[0])|fabs) + ((.[-1][1]-$p[1])|fabs) > $d) then . + [$p] else . end);
+        def bytile: reduce .[] as $p ({out:[], cur:[], k:null}; ($p|tk) as $k | if .k == null or $k == .k then .cur += [$p] | .k = $k else .out += [[.k, .cur + [$p]]] | .cur = [$p] | .k = $k end) | .out + [[.k, .cur]];
+        def xyz: (.[1] * 0.0174533) as $a | (.[0] * 0.0174533) as $b | [6371 * ($a|cos) * ($b|sin), 6371 * ($a|sin), 6371 * ($a|cos) * ($b|cos)] | map(. * 10 | round / 10 | tostring) | join(",");
+        def fmt: ((map(.[1]) | add / length * 100 | round / 100 | tostring) + " " + (map(.[0]) | add / length * 100 | round / 100 | tostring) + " " + (map(xyz) | join(" ")));
+        .features[] | select(.geometry != null) | .geometry | rings[] | thin | select(length > 1) | bytile[] | .[0] as $k | .[1] | [range(0; length; 39) as $i | .[$i:$i+40]][] | select(length > 1) | "\($k)\t\($tag) " + fmt'
+      # Names: kind, rank (smaller first), x,y,z on the globe, lon,lat, name.
+      NM='def tk: "\((.[1] / $T | floor) * $T)_\((.[0] / $T | floor) * $T)";
+        def xyz: (.[1] * 0.0174533) as $a | (.[0] * 0.0174533) as $b | [6371 * ($a|cos) * ($b|sin), 6371 * ($a|sin), 6371 * ($a|cos) * ($b|cos)] | map(. * 10 | round / 10 | tostring) | join(",");
+        def ll: map(. * 100 | round / 100 | tostring) | join(",");'
+      {
+        st run "preparing the world map once: mid borders"
+        jq -r --argjson T 10 --argjson d 0.35 --arg tag b "$CUT" "$ne/ne_50m_admin_0_boundary_lines_land.geojson"
+        jq -r --argjson T 10 --argjson d 0.35 --arg tag s "$CUT" "$ne/ne_50m_admin_1_states_provinces_lines.geojson"
+        jq -r --argjson T 10 --argjson d 0.35 --arg tag c "$CUT" "$ne/ne_50m_coastline.geojson"
+        jq -r --argjson T 10 "$NM"' .features[] | select((.properties.scalerank // 9) <= 4) | .geometry.coordinates as $c | "\($c | tk)\tt \(.properties.scalerank * 2 + 1) \($c | xyz) \($c | ll) \(.properties.name)"' "$ne/ne_10m_admin_1_label_points.geojson"
+        jq -r --argjson T 10 "$NM"' .features[] | .geometry.coordinates as $c | "\($c | tk)\tp \((.properties.scalerank // 9) * 2) \($c | xyz) \($c | ll) \(.properties.name)"' "$ne/ne_50m_populated_places_simple.geojson"
+      } | awk -F'\t' -v D="$T.new/1" '{print $2 > (D "/" $1 ".txt")}'
+      {
+        st run "preparing the world map once: close-up borders (a minute or two)"
+        jq -r --argjson T 5 --argjson d 0.01 --arg tag b "$CUT" "$ne/ne_10m_admin_0_boundary_lines_land.geojson"
+        jq -r --argjson T 5 --argjson d 0.01 --arg tag s "$CUT" "$ne/ne_10m_admin_1_states_provinces_lines.geojson"
+        jq -r --argjson T 5 "$NM"' .features[] | .geometry.coordinates as $c | "\($c | tk)\tt \(.properties.scalerank // 9) \($c | xyz) \($c | ll) \(.properties.name)"' "$ne/ne_10m_admin_1_label_points.geojson"
+      } | awk -F'\t' -v D="$T.new/2" '{print $2 > (D "/" $1 ".txt")}'
+      # The whole world from far off: country borders and names.
+      {
+        jq -r --argjson T 360 --argjson d 0.3 --arg tag b "$CUT" "$ne/ne_110m_admin_0_boundary_lines_land.geojson" | cut -f2
+        jq -r --argjson T 360 "$NM"' [.features[] | .properties | select(.LABEL_X != null)] | sort_by(.LABELRANK)[] | [.LABEL_X, .LABEL_Y] as $c | "n \(.LABELRANK) \($c | xyz) \($c | ll) \(.NAME)"' "$ne/ne_110m_admin_0_countries.geojson"
+      } > "$T.new/world.txt"
+      rm -rf "$T"; mv "$T.new" "$T"; echo 2 > "$T/done-2"; rm -f "$d"/atlas-*.txt
+      st ok "world map prepared in $(( $(date +%s) - t0 )) s: $(ls "$T/1" | wc -l) mid and $(ls "$T/2" | wc -l) close-up tiles"
+    )
+    # Close-up maps: shores, lakes, highways, towns and airports in 2° tiles.
+    [ -s "$T/done-3" ] || (
+      exec 8>"$d/prep3.lock"; flock -n 8 || exit 0
+      st() { echo "$(date +%s)|$1|$2" > "$d/status.txt"; }
+      t0=$(date +%s)
+      st run "preparing close-up maps once: downloading (about 70 MB)"
+      for f in ne_10m_coastline ne_10m_lakes ne_10m_roads ne_10m_populated_places_simple ne_10m_airports; do
+        [ -s "$ne/$f.geojson" ] || { curl -sf -m 280 -o "$ne/$f.part" "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/$f.geojson" && mv "$ne/$f.part" "$ne/$f.geojson"; } &
+      done
+      wait
+      # Only with every file here: a download that failed is tried again later.
+      for f in ne_10m_coastline ne_10m_lakes ne_10m_roads ne_10m_populated_places_simple ne_10m_airports; do [ -s "$ne/$f.geojson" ] || { st err "the maps could not be downloaded · trying again later"; exit 0; }; done
+      rm -rf "$T/3.new"; mkdir -p "$T/3.new"
+      CUT='def rings: if .type=="LineString" then [.coordinates] elif .type=="MultiLineString" then .coordinates elif .type=="Polygon" then .coordinates elif .type=="MultiPolygon" then [.coordinates[][]] else [] end;
+        def tk: "\((.[1] / $T | floor) * $T)_\((.[0] / $T | floor) * $T)";
+        def thin: reduce .[] as $p ([]; if length==0 or (((.[-1][0]-$p[0])|fabs) + ((.[-1][1]-$p[1])|fabs) > $d) then . + [$p] else . end);
+        def bytile: reduce .[] as $p ({out:[], cur:[], k:null}; ($p|tk) as $k | if .k == null or $k == .k then .cur += [$p] | .k = $k else .out += [[.k, .cur + [$p]]] | .cur = [$p] | .k = $k end) | .out + [[.k, .cur]];
+        def xyz: (.[1] * 0.0174533) as $a | (.[0] * 0.0174533) as $b | [6371 * ($a|cos) * ($b|sin), 6371 * ($a|sin), 6371 * ($a|cos) * ($b|cos)] | map(. * 10 | round / 10 | tostring) | join(",");
+        def fmt: ((map(.[1]) | add / length * 100 | round / 100 | tostring) + " " + (map(.[0]) | add / length * 100 | round / 100 | tostring) + " " + (map(xyz) | join(" ")));
+        .features[] | select(.geometry != null) | .geometry | rings[] | thin | select(length > 1) | bytile[] | .[0] as $k | .[1] | [range(0; length; 299) as $i | .[$i:$i+300]][] | select(length > 1) | "\($k)\t\($tag) " + fmt'
+      PT='def tk: "\((.[1] / $T | floor) * $T)_\((.[0] / $T | floor) * $T)"; def ll: map(. * 1000 | round / 1000 | tostring) | join(",");'
+      {
+        st run "preparing close-up maps once: shores and lakes"
+        jq -r --argjson T 2 --argjson d 0.008 --arg tag c "$CUT" "$ne/ne_10m_coastline.geojson"
+        jq -r --argjson T 2 --argjson d 0.008 --arg tag c "$CUT" "$ne/ne_10m_lakes.geojson"
+        st run "preparing close-up maps once: highways (a few minutes)"
+        jq -c '{features: [.features[] | select(.properties.type == "Major Highway" or .properties.type == "Secondary Highway") | {geometry, properties: {type: .properties.type}}]}' "$ne/ne_10m_roads.geojson" > "$T/3.new/roads.json"
+        jq -c '{features: [.features[] | select(.properties.type == "Major Highway")]}' "$T/3.new/roads.json" | jq -r --argjson T 2 --argjson d 0.008 --arg tag R "$CUT"
+        jq -c '{features: [.features[] | select(.properties.type == "Secondary Highway")]}' "$T/3.new/roads.json" | jq -r --argjson T 2 --argjson d 0.008 --arg tag r "$CUT"
+        rm -f "$T/3.new/roads.json"
+        jq -r --argjson T 2 "$PT"' .features[] | .geometry.coordinates as $c | "\($c | tk)\tp \(.properties.pop_max // 0) \($c | ll) \(.properties.name)"' "$ne/ne_10m_populated_places_simple.geojson"
+        jq -r --argjson T 2 "$PT"' .features[] | select((.properties.iata_code // "") != "" and ((.properties.type // "") | test("major|mid"))) | .geometry.coordinates as $c | "\($c | tk)\ta \($c | ll) \(.properties.iata_code) \(.properties.name)"' "$ne/ne_10m_airports.geojson"
+      } | awk -F'\t' -v D="$T/3.new" '{ f = D "/" $1 ".txt"; print $2 >> f; if (++n % 2000 == 0) for (k in O) close(k); O[f] = 1 }'
+      rm -rf "$T/3"; mv "$T/3.new" "$T/3"; echo 3 > "$T/done-3"; rm -f "$d"/map3-*.txt
+      st ok "close-up maps prepared in $(( $(date +%s) - t0 )) s: $(ls "$T/3" | wc -l) tiles"
+    )
+  """
+  let ATLAS = """
+    lv=$1; la=$2; lo=$3; hs=$4
+    T=$HOME/.cache/sky3d/tiles
+    [ -s "$T/done-2" ] || exit 0
+    z=10; [ "$lv" = 2 ] && z=5
+    cd "$T/$lv" 2>/dev/null || exit 0
+    fs=$(awk -v a="$la" -v o="$lo" -v h="$hs" -v z="$z" 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+      BEGIN{ c = cos(a * 3.14159 / 180); if (c < 0.2) c = 0.2; w = h / c; if (w > 180) w = 180
+        for (y = fl((a - h) / z) * z; y < a + h; y += z) if (y >= -90 && y < 90)
+          for (x = fl((o - w) / z) * z; x < o + w; x += z) { xx = x; while (xx < -180) xx += 360; while (xx >= 180) xx -= 360; f = y "_" xx ".txt"; if (!(f in S)) { S[f] = 1; printf "%s ", f } } }')
+    [ -n "$fs" ] || exit 0
+    cat -- $fs 2>/dev/null | awk '$1 == "b" || $1 == "s" || $1 == "c"'
+    # Names, most important first, each once.
+    cat -- $fs 2>/dev/null | awk '$1 == "t" || $1 == "p"' | sort -s -n -k2,2 | awk '{ k = $1; for (i = 5; i <= NF; i++) k = k " " $i } !(k in S) { S[k] = 1; print }' | head -150
+  """
+  // Run apart from the widget, so no time limit cuts it short; it does nothing once both steps are done.
+  source prep = cmd(mapsOk ? "[ -s ~/.cache/sky3d/tiles/done-3 ] || setsid bash -c ${sh("_gmax=60;_gskip=1;" + GATE + PREP)} sky3d-prep < /dev/null > /dev/null 2>&1 &" : "true") every 1h timeout 10s
+  source tilesDone = file("~/.cache/sky3d/tiles/done-2")
+  source atWorld = file("~/.cache/sky3d/tiles/world.txt")
+  let lv = dist >= 6000 ? 0 : dist >= 600 ? 1 : 2
+  let aHs = lv == 1 ? 25 : 4
+  let aLat = lv == 0 ? 0 : lv == 1 ? round(tLat / 10) * 10 : round(tLat / 2) * 2
+  let aLon = lv == 0 ? 0 : lv == 1 ? round(tLon / 10) * 10 : round(tLon / 2) * 2
+  source atTiles = cmd(lv == 0 || trim(tilesDone ?? "") == "" ? "true" : "bash -c ${sh(GATE + ATLAS)} sky3d ${sh(lv)} ${sh(aLat)} ${sh(aLon)} ${sh(aHs)}") every 24h timeout 30s
+  let atL = lines(lv == 0 ? atWorld ?? "" : atTiles ?? "")
+  // n: a country's name, t: a state's or province's, p: a city; each: kind, rank, x,y,z on the globe, lon,lat,
+  // name; most important first.
+  let names = atL.filter(l => startsWith(l, "n ") || startsWith(l, "t ") || startsWith(l, "p ")).map(l => words(l)).map(w => {
+    k: w[0],
+    name: w[0] == "n" ? upper(join(drop(w, 4), " ")) : lower(join(drop(w, 4), " ")),
+    v: split(w[2], ",").map(t => num(t, 0)),
+    la: num(split(w[3], ",")[1], 0)
+  })
+
+  // ── on the screen ────────────────────────────────────────────────────────────
+  // Everything on the globe is a 3D model in Earth-centred km, as the globe itself is: shores, borders, roads,
+  // the grid, the range rings, trails and planes. Each is built once per change of what it shows (new tiles,
+  // a new download, a planes tick, a zoom step, a layer), never per camera move. The launcher then draws it
+  // natively from wherever the camera is, at the screen's rate, and leaves out faces turned away, so what is on
+  // the far side of the Earth hides by itself. A drag or a pinch only moves the camera: nothing freezes, and
+  // whatever comes into view is already there.
+  // The zoom step, √2 apart: line widths and dot sizes are worked out for it, so they stay about one size on
+  // screen without a rebuild at every move of a pinch.
+  let zB = first([2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 90, 128, 181, 256, 362, 512, 724, 1024, 1448, 2048, 2896, 4096, 5793, 8192, 11585, 16384, 23170, 32768, 46341].filter(v => v >= dist / 1.19)) ?? 46341
+  // km across one dp of the screen at the point looked at (the camera sees 50° from top to bottom).
+  // Heights grow with the view so planes stand off the ground at any zoom (by zoom step, so trails stay joined).
+  let EXAG = clamp(zB / 160, 3, 25)
+  let near = dist < 1500
+  // While a finger is down, labels are chosen as seen from where it came down; they still move with the map.
+  let eyeH = hold != null ? hold.eye : fG && fcam != null ? fcam.eye : eye
+  let eUH = eyeH.map(c => c / sqrt(dot(eyeH, eyeH)))
+  let lLat = hold != null ? hold.ta : tLat
+  let lLon = hold != null ? hold.to : tLon
+  let lD = hold != null ? hold.d : dist
+  let span = clamp(lD / 60, 1.5, 180)
+  let nearL = lD < 1500
+  // What the status line calls the place looked at: home, the nearest city within about 1°, the state or province,
+  // the country, or else (open sea) where it is. Read from the view as the finger came down, so a drag costs nothing.
+  let vU = [cos(rad(lLat)) * sin(rad(lLon)), sin(rad(lLat)), cos(rad(lLat)) * cos(rad(lLon))]
+  let cityN = first(cities.map(c => {n: c.name, d: abs(c.la - lLat) + abs(((c.lo - lLon + 540) % 360) - 180) * cos(rad(lLat))}).filter(c => c.d < 0.8).sortBy(c => c.d))
+  let nameN = first(names.map(c => {n: c.name, k: c.k, d: dot(c.v, vU) / max(sqrt(dot(c.v, c.v)), 0.001)}).filter(c => c.k == "p" ? c.d > 0.99985 : c.k == "t" ? c.d > 0.996 : c.d > 0.985).sortBy(c => (c.k == "p" ? 0 : c.k == "t" ? 1 : 2) - c.d))
+  let viewing = !follow && lookLat == null ? place
+    : follow && selP != null ? "following ${selP.call}"
+    : cityN != null ? "near ${cityN.n}"
+    : nameN != null ? (nameN.k == "p" ? "near " : "over ") + lower(nameN.n)
+    : "${fixed(abs(lLat), 1)}°${lLat >= 0 ? "n" : "s"} ${fixed(abs(lLon), 1)}°${lLon >= 0 ? "e" : "w"}"
+
+  // The ground's lines as 3D ribbons, built apart from the widget (so the launcher's main thread only reads
+  // them): the level's borders and shores, the detailed region's shores and roads, the world's coarse shores
+  // and the range rings around home. Each line is a strip lying on the globe, a zoom step's width (kpd: km per
+  // dp), its points thinned to about one every 2.5 dp. Written as Wavefront OBJ, in pieces of about 400
+  // triangles split by "#--" lines, one mesh each.
+  let GROUND = """
+    lv=$1; la=$2; lo=$3; hs=$4; k=$5; kinds=$6; det=$7; rla=$8; rlo=$9; blo=${10}; coast=${11}; hla=${12}; hlo=${13}; rings=${14}; abox=${15}; cs=${16}
+    T=$HOME/.cache/sky3d/tiles
+    tiles() { awk -v s="$1" -v n="$2" -v w="$3" -v e="$4" -v z="$5" 'function fl(x){ return (x == int(x) || x > 0) ? int(x) : int(x) - 1 }
+      BEGIN{ for (y = fl(s / z) * z; y < n; y += z) if (y >= -90 && y < 90) for (x = fl(w / z) * z; x < e; x += z) { xx = x; while (xx < -180) xx += 360; while (xx >= 180) xx -= 360; f = y "_" xx ".txt"; if (!(f in S)) { S[f] = 1; printf "%s ", f } } }'; }
+    {
+      # The level's lines: the world file far off, else its tiles around the point looked at.
+      if [ -s "$T/done-2" ]; then
+        if [ "$lv" = 0 ]; then cat "$T/world.txt"
+        else
+          z=10; [ "$lv" = 2 ] && z=5
+          w=$(awk -v a="$la" -v h="$hs" 'BEGIN{ c = cos(a * 3.14159 / 180); if (c < 0.2) c = 0.2; w = h / c; if (w > 180) w = 180; print w }')
+          ( cd "$T/$lv" 2>/dev/null && cat -- $(tiles $((la - hs)) $((la + hs)) "$(awk -v o="$lo" -v w="$w" 'BEGIN{print o - w}')" "$(awk -v o="$lo" -v w="$w" 'BEGIN{print o + w}')" $z) 2>/dev/null )
+        fi | awk -v det="$det" '($1 == "b" || $1 == "s" || ($1 == "c" && det != 1)) && NF > 4'
+      fi
+      # The region in detail: shores, lakes and highways from the close-up tiles.
+      if [ "$det" = 1 ] && [ -s "$T/done-3" ]; then
+        s=$(awk -v a="$rla" 'BEGIN{print a - 2.4}'); n=$(awk -v a="$rla" 'BEGIN{print a + 2.4}')
+        w=$(awk -v o="$rlo" -v b="$blo" 'BEGIN{print o - b}'); e=$(awk -v o="$rlo" -v b="$blo" 'BEGIN{print o + b}')
+        ( cd "$T/3" 2>/dev/null && cat -- $(tiles "$s" "$n" "$w" "$e" 2) 2>/dev/null ) | awk -v s="$s" -v n="$n" -v w="$w" -v e="$e" '($1 == "c" || $1 == "R" || $1 == "r") && NF > 4 && $2 >= s - 0.3 && $2 <= n + 0.3 && $3 >= w - 0.3 && $3 <= e + 0.3'
+      fi
+    } | awk -v K="$k" -v kinds="$kinds" -v coast="$coast" -v cs="$cs" -v det="$det" -v rla="$rla" -v rlo="$rlo" -v blo="$blo" -v abox="$abox" -v la="$la" -v lo="$lo" -v hs="$hs" -v hla="$hla" -v hlo="$hlo" -v rings="$rings" '
+      function flush() { if (nv > 0) print "#--"; nv = 0; nt = 0; cur = "" }
+      function keep(x, y, z) { if (n > 0 && (x - X[n]) ^ 2 + (y - Y[n]) ^ 2 + (z - Z[n]) ^ 2 < D2) { LX = x; LY = y; LZ = z; pend = 1; return } X[++n] = x; Y[n] = y; Z[n] = z; pend = 0 }
+      function done() { if (pend) { X[++n] = LX; Y[n] = LY; Z[n] = LZ; pend = 0 } }
+      function rib(m,   i, a, b, cx, cy, cz, l, base, w) {
+        done()
+        if (n < 2) { n = 0; return }
+        # At most 40000 triangles in all: past 60000 the launcher drops the whole scene (the map went blank).
+        if (tot + 2 * (n - 1) > 40000) { n = 0; return }
+        tot += 2 * (n - 1)
+        if (nt > 0 && nt + 2 * (n - 1) > 400) flush()
+        if (m != cur) { print "usemtl " m; cur = m }
+        base = nv; w = HW[m] * K / 2
+        for (i = 1; i <= n; i++) {
+          a = i > 1 ? i - 1 : 1; b = i < n ? i + 1 : n
+          cx = Y[b] * Z[a] - Z[b] * Y[a]; cy = Z[b] * X[a] - X[b] * Z[a]; cz = X[b] * Y[a] - Y[b] * X[a]
+          l = sqrt(cx * cx + cy * cy + cz * cz); if (l == 0) l = 1
+          cx = cx / l * w; cy = cy / l * w; cz = cz / l * w
+          printf "v %.2f %.2f %.2f\nv %.2f %.2f %.2f\n", X[i] + cx, Y[i] + cy, Z[i] + cz, X[i] - cx, Y[i] - cy, Z[i] - cz
+        }
+        for (i = 0; i < n - 1; i++) printf "f %d %d %d %d\n", base + 2 * i + 1, base + 2 * i + 3, base + 2 * i + 4, base + 2 * i + 2
+        nv += 2 * n; nt += 2 * (n - 1); n = 0
+      }
+      function ll(a, o, h) { keep(6371 * cos(a * P) * sin(o * P), 6371 * sin(a * P), 6371 * cos(a * P) * cos(o * P)) }
+      function dlo(a, b) { return ((a - b + 540) % 360) - 180 }
+      BEGIN { P = 3.14159265 / 180; D2 = (2.5 * K) ^ 2
+        HW["c"] = 2; HW["b"] = 1.9; HW["s"] = 1.5; HW["R"] = 1.6; HW["r"] = 1.4; HW["g"] = 1.7; HW["ring"] = 1.5 }
+      index(kinds, $1) > 0 { n = 0; for (i = 4; i <= NF; i++) { split($i, q, ","); keep(q[1] + 0, q[2] + 0, q[3] + 0) } rib($1) }
+      END {
+        # The world shores (from weather net), except where the region or the level already draws finer ones.
+        if (coast == 1) {
+          split(cs, part, "|"); nc = split(part[1], cent, ";"); split(part[2], chunk, ";")
+          for (c = 1; c <= nc; c++) {
+            t = cent[c] + 0; cla = (t % 18001) / 100 - 90; clo = int(t / 18001) / 100 - 180
+            if (det == 1 && (cla - rla) ^ 2 < 5.76 && dlo(clo, rlo) ^ 2 < blo * blo) continue
+            if (abox == 1) { ca = cos(la * P); if (ca < 0.2) ca = 0.2; d = dlo(clo, lo); if (d < 0) d = -d; e = cla - la; if (e < 0) e = -e; if (e < hs && d * ca < hs) continue }
+            n = 0; np = split(chunk[c], tk, " ")
+            for (i = 1; i <= np; i++) { t = tk[i] + 0; ll((t % 18001) / 100 - 90, int(t / 18001) / 100 - 180) }
+            rib("g")
+          }
+        }
+        # The range rings around home.
+        if (hla != "") {
+          nr = split(rings, R, ",")
+          for (j = 1; j <= nr; j++) {
+            n = 0
+            for (i = 0; i <= 48; i++) ll(hla + R[j] * cos(i * 7.5 * P) / 111.2, hlo + R[j] * sin(i * 7.5 * P) / (111.32 * cos(hla * P)))
+            rib("ring")
+          }
+        }
+        flush()
+      }'
+  """
+  let kpd = zB * 0.9326 / H
+  // The range rings, in round numbers of the units shown, passed to the scripts in km.
+  let ringsU = imp ? (dist < 150 ? [5, 15, 30] : dist < 900 ? [30, 60, 120] : [120]) : (dist < 150 ? [10, 25, 50] : dist < 900 ? [50, 100, 185] : [185])
+  // None while following a plane: they are around home, and the view is on the plane.
+  let rings = fG ? [] : ringsU.map(r => round(r * (imp ? 1.609344 : 1) * 10) / 10)
+  let gKinds = (layers.coast ? "c" : "") + ((layers.borders ?? true) ? "bs" : "") + (layers.roads ? (minorOn ? "Rr" : "R") : "")
+  source groundObj = cmd(lat == null ? "true" : "bash -c ${sh("_gskip=1;" + GATE + GROUND)} sky3d ${sh(lv)} ${sh(aLat)} ${sh(aLon)} ${sh(aHs)} ${sh(fixed(kpd, 3))} ${sh(gKinds == '' ? '-' : gKinds)} ${sh(detailOn && trim(regionDone ?? '') != '' ? 1 : 0)} ${sh(fixed(rLat, 1))} ${sh(fixed(rLon, 1))} ${sh(fixed(bLon, 2))} ${sh(layers.coast ? 1 : 0)} ${sh(fixed(lat, 2))} ${sh(fixed(lon, 2))} ${sh(join(rings, ','))} ${sh(lv == 1 && trim(atTiles ?? '') != '' ? 1 : 0)} ${sh(coastCoarse)}") every 24h timeout 30s
+  let GMAT = {c: alpha(accent, 0.85), b: alpha(foreground, 0.6), s: alpha(foreground, 0.28), R: alpha(foreground, 0.42), r: alpha(foreground, 0.2), g: alpha(cyan, 0.6), ring: alpha(accent, 0.3)}
+  // As games do: the map drawn last stays up while the next one is made (never a blank map while moving), and
+  // only its pieces on the side of the Earth facing the camera are drawn, at most 100 of them (each up to 400
+  // triangles: the launcher drops a whole scene past 60000).
+  state groundKeep = ""
+  on groundObj { if value != null { groundKeep = value } }
+  let gChunks = split(groundObj ?? groundKeep, "#--").filter(t => len(t) > 20).map(t => {
+    m: parseObj(t, GMAT),
+    w: words(first(lines(t).filter(l => startsWith(l, "v "))) ?? "v 0 0 1")
+  }).map(g => {m: g.m, c: [num(g.w[1], 0), num(g.w[2], 0), num(g.w[3], 1)]}).map(g => {m: g.m, c: g.c.map(x => x / max(sqrt(dot(g.c, g.c)), 1))})
+  let mGround = gChunks.filter(g => dot(g.c, eU) > RE / eyeL - 0.08).take(100).map(g => g.m)
+
+  // The grid's dots, likewise: a small square per dot, tinted by day and night.
+  let GRID = """
+    awk -v a0="$1" -v o0="$2" -v st="$3" -v nl="$4" -v s="$5" -v sx="$6" -v sy="$7" -v sz="$8" 'BEGIN { P = 3.14159265 / 180
+      for (i = -12; i <= 12; i++) { la = a0 + i * st; if (la > 85 || la < -85) continue
+        for (j = -nl; j <= nl; j++) { lo = o0 + j * st
+          ux = cos(la * P) * sin(lo * P); uy = sin(la * P); uz = cos(la * P) * cos(lo * P)
+          ex = cos(lo * P) * s; ez = -sin(lo * P) * s
+          nx = -sin(la * P) * sin(lo * P) * s; ny = cos(la * P) * s; nz = -sin(la * P) * cos(lo * P) * s
+          d = ux * sx + uy * sy + uz * sz; m = d > 0 ? "d" int(d * 4.99) : "nt"
+          if (m != cur) { print "usemtl " m; cur = m }
+          printf "v %.2f %.2f %.2f\nv %.2f %.2f %.2f\nv %.2f %.2f %.2f\nv %.2f %.2f %.2f\n", 6371 * ux - ex - nx, 6371 * uy - ny, 6371 * uz - ez - nz, 6371 * ux + ex - nx, 6371 * uy - ny, 6371 * uz + ez - nz, 6371 * ux + ex + nx, 6371 * uy + ny, 6371 * uz + ez + nz, 6371 * ux - ex + nx, 6371 * uy + ny, 6371 * uz - ez + nz
+          v += 4; printf "f %d %d %d %d\n", v - 3, v - 2, v - 1, v } } }'
+  """
+  let gstep = dist > 9000 ? 15 : dist > 3500 ? 10 : dist > 1200 ? 5 : dist > 400 ? 2 : dist > 120 ? 1 : dist > 40 ? 0.5 : 0.25
+  let gla0 = round(tLat / gstep) * gstep
+  let glo0 = round(tLon / gstep) * gstep
+  source gridObj = cmd(!layers.grid ? "true" : "bash -c ${sh(GATE + GRID)} sky3d ${sh(gla0)} ${sh(glo0)} ${sh(gstep)} ${sh(min(12, ceil(180 / gstep)))} ${sh(fixed(1.3 * kpd, 3))} ${sh(fixed(SUN[0], 3))} ${sh(fixed(SUN[1], 3))} ${sh(fixed(SUN[2], 3))}") every 24h timeout 10s
+  let GRMAT = {d0: alpha(cyan, 0.3), d1: alpha(cyan, 0.4), d2: alpha(cyan, 0.5), d3: alpha(cyan, 0.6), d4: alpha(cyan, 0.7), nt: alpha(blue, 0.3)}
+  let mGrid = !layers.grid || gridObj == null || len(gridObj) < 20 ? null : parseObj(gridObj, GRMAT)
+
+  let homeV = lat == null ? null : [RE * cos(rad(lat)) * sin(rad(lon)), RE * sin(rad(lat)), RE * cos(rad(lat)) * cos(rad(lon))]
+
+  // Planes: a flat jet laid in the air at each one's height and heading, with a thin post down to its spot on
+  // the ground. Low planes are warm, cruising ones cool. The jet's face points up, so one on the far side of the
+  // Earth isn't drawn.
+  let SHAPE = [[0, 0.5], [0.06, 0.12], [0.5, -0.08], [0.5, -0.16], [0.06, -0.06], [0.05, -0.36], [0.2, -0.48], [0.2, -0.54], [0, -0.48], [-0.2, -0.54], [-0.2, -0.48], [-0.05, -0.36], [-0.06, -0.06], [-0.5, -0.16], [-0.5, -0.08], [-0.06, 0.12]]
+  let JET = mesh(SHAPE.map(v => [v[0], v[1], 0]), [[15, 1, 0], [15, 12, 4, 1], [4, 3, 2, 1], [14, 13, 12, 15], [12, 11, 5, 4], [8, 7, 6, 5], [10, 9, 8, 11], [11, 8, 5]])
+  let POST = cylinder(3)
+  // Icon size on screen, in dp; from far off the planes are specks.
+  let isz = dist > 7000 ? 5 : dist > 2500 ? 9 : dist > 1200 ? 12 : dist > 500 ? 20 : 28
+  let airCap = dist < 600 ? 150 : 400
+  // The nearest planes, and always the one selected: a followed plane far down the list (an older saved one) used to vanish.
+  // Focus (its button, while following): only the followed plane is drawn, no other planes, trails or bubbles, so
+  // zooming out shows its whole way to where it lands and draws far less.
+  // Focus and follow are separate: focus draws only the chosen plane (or the flight waited for), whether or not
+  // the camera follows it; follow moves the camera with it. Unfollowing keeps focus; focus ends with no plane chosen.
+  let focus = focusOn && (selP != null || waitQ != "")
+  let airL = pMode == "bub" || focus ? [] : planes.take(airCap)
+  let airM = (airL + (selP != null && (pMode != "bub" || focus) && !any(airL, p => p.id == sel) ? [selP] : []) + (gP != null && pMode != "bub" && !any(airL, p => p.id == gP.id) && (selP == null || selP.id != gP.id) ? [gP] : [])).map(p => {
+    p: p,
+    u: [cos(rad(p.la)) * sin(rad(p.lo)), sin(rad(p.la)), cos(rad(p.la)) * cos(rad(p.lo))],
+    hk: get(p, "gnd", false) ? 0.03 : p.altFt * 0.0003048 * EXAG,
+    c: get(p, "gnd", false) ? (p.id == sel ? bright_magenta : magenta) : p.id == sel ? white : p.altFt < 10000 ? orange : p.altFt < 26000 ? yellow : cyan,
+    // Laid flat facing up, turned to its heading, tipped to its latitude, then round to its longitude.
+    t: [-p.la, p.lo, -p.track],
+    ts: [90 - p.la, p.lo, 0]
+    // Its speed along its heading, km/s: between ticks each frame moves it on by this, so it flies smoothly.
+    V: [cos(rad(p.lo)) * sin(rad(p.mvh)) - sin(rad(p.la)) * sin(rad(p.lo)) * cos(rad(p.mvh)), cos(rad(p.la)) * cos(rad(p.mvh)), -sin(rad(p.lo)) * sin(rad(p.mvh)) - sin(rad(p.la)) * cos(rad(p.lo)) * cos(rad(p.mvh))].map(c => c * (p.toGo > 0 || p.ago < 1200 ? p.kt * 0.000514444 : 0))
+  }).map(a => merge(a, {P: a.u.map(c => c * (RE + a.hk)), G: a.u.map(c => c * (RE + a.hk / 2))}))
+
+  // The fast way, zoomed out: a bubble per region, where its planes are on average, sized by how many.
+  let bLv = dist >= 6000 ? "A" : "5"
+  let bubbles = pMode != "bub" || focus ? [] : wl.filter(l => startsWith(l, bLv + " ")).map(l => words(l))
+    .map(w => {n: bLv == "5" && get(bubM, w[1] + "_" + w[2], null) != null ? num(words(bubM[w[1] + "_" + w[2]][0])[1], 0) : num(w[3], 0), la: num(w[4], 0), lo: num(w[5], 0)})
+    .map(b => merge(b, {v: [RE * cos(rad(b.la)) * sin(rad(b.lo)), RE * sin(rad(b.la)), RE * cos(rad(b.la)) * cos(rad(b.lo))], r: clamp(5 + sqrt(b.n) * (bLv == "A" ? 0.75 : 1.1), 7, 24)}))
+
+  // Trails, where each plane really was at each fetch, as ribbons in the air ending at the plane: the 40 nearest.
+  // Fixes more than about 60 km behind are left out (15 minutes apart, worldwide data drew 200 km lines): an old one from another download would draw a long
+  // straight line across the map.
+  let trailP = !layers.trails || dist >= 7000 ? [] : airM.take(40).map(a => {
+    c: alpha(a.c, 0.55),
+    pts: get(trails, a.p.id, []).filter(q => q[0] * a.u[0] + q[1] * a.u[1] + q[2] * a.u[2] > 0.99995).map(q => [q[0] * (RE + q[3] * EXAG), q[1] * (RE + q[3] * EXAG), q[2] * (RE + q[3] * EXAG)]) + [a.P]
+  }).filter(t => len(t.pts) > 1)
+  let r3 = trailP.map(p => {
+    n: len(p.pts),
+    c: p.c,
+    pts: flatten(range(len(p.pts)).map(i => [p.pts[i], cross(p.pts[min(i + 1, len(p.pts) - 1)], p.pts[max(i - 1, 0)])])
+      // Two fixes at the same spot give no direction: normalizing it blew the ribbon up into huge pale triangles.
+      .map(z => [z[0], z[1], sqrt(dot(z[1], z[1]))]).map(z => [z[0], z[2] > 0.001 ? z[1].map(c => c / z[2] * 0.75 * kpd) : [0, 0, 0]]).map(z => [[z[0][0] + z[1][0], z[0][1] + z[1][1], z[0][2] + z[1][2]], [z[0][0] - z[1][0], z[0][1] - z[1][1], z[0][2] - z[1][2]]]))
+  })
+  let r3g = scan(r3, (a, r) => a.e + 2 * r.n > 990 ? {g: a.g + 1, o: 0, e: 2 * r.n} : {g: a.g, o: a.e, e: a.e + 2 * r.n}, {g: 0, o: 0, e: 0})
+  let m3 = values(groupBy(range(len(r3)), i => r3g[i].g)).map(ix => mesh(
+    flatten(ix.map(i => r3[i].pts)),
+    flatten(ix.map(i => range(r3[i].n - 1).map(j => [r3g[i].o + 2 * j, r3g[i].o + 2 * j + 2, r3g[i].o + 2 * j + 3, r3g[i].o + 2 * j + 1]))),
+    flatten(ix.map(i => range(r3[i].n - 1).map(j => r3[i].c)))))
+
+  let flying = len(airM) > 0
+  // Seconds since the tick the planes were placed at. Until the handler below has run for a new tick, the
+  // clock says (a stale flyT on new positions threw every plane forward for a frame, then back).
+  on tick {
+    flyT = max(clk - value, 0); flyAt = value; fcam = fG ? {eye: eye, cam: cam} : null
+    // Following: the area that is loaded (around lookLat/lookLon) moves with the plane, so it never flies out of
+    // it and gets lost. Cache first: the new area shows the saved planes at once, the fetch then adds to them.
+    if fG && headUp { yaw = selP.mvh }
+    if fG && !get(selP, "gnd", false) && !selP.guess && selP.orig != "" && selP.dest != "" && (lastLeg == null || lastLeg.id != selP.id || lastLeg.dest != selP.dest) { lastLeg = {id: selP.id, orig: selP.orig, dest: selP.dest} }
+    // Landed with the user on board: the phone's own location works again.
+    if landed && onboard != null && onboard.id == selP.id { onboard = null }
+    // The flight the user is on has landed (slow and low), or 20 hours have passed: back to the phone's location.
+    let ob = onboard == null ? null : planes.find(q => q.id == onboard.id)
+    if onboard != null && (clk - onboard.at > 72000 || (ob != null && ob.kt < 60 && ob.altFt < 1500)) { onboard = null }
+    if fG && !pan && abs(selP.la - (lookLat ?? 0)) + abs(((selP.lo - (lookLon ?? 0)) + 540) % 360 - 180) > 0.4 { lookLat = selP.la; lookLon = selP.lo }
+    if fG && (anchor == null || anchor.id != selP.id || abs(selP.la - anchor.la) + abs(((selP.lo - anchor.lo) + 540) % 360 - 180) > 0.4) { anchor = {la: selP.la, lo: selP.lo, id: selP.id} }
+  }
+  on raw {
+    let fresh = value.filter(a => get(born, a.hex, null) == null)
+    if len(fresh) > 0 {
+      born = merge(len(keys(born)) > 1500 ? {} : born, groupBy(range(len(fresh)).map(i => {id: fresh[i].hex, t: anim + min(i * 0.012, 1.2), c: clk}), x => x.id))
+    }
+  }
+
+  // Call signs for the planes nearest the eye.
+  let callA = dist >= 2500 ? [] : airM.filter(a => a.p.id != sel).sortBy(a => dist(a.P, eyeH)).take(dist < 300 ? 30 : 14)
+
+  // Names on screen, most important first: your region's towns up close, then the level's names. One that
+  // would cover a name already placed is left out, so the map stays readable at every zoom. Chosen as seen
+  // when the finger came down; drawn where they are now.
+  let townS = !layers.labels || !nearL ? [] : cities.filter(c => abs(c.la - lLat) + abs(c.lo - lLon) < span * 1.5).take(lD < 300 ? 30 : 12)
+    .map(c => {k: "p", name: c.name, v: [RE * cos(rad(c.la)) * sin(rad(c.lo)), RE * sin(rad(c.la)), RE * cos(rad(c.la)) * cos(rad(c.lo))]})
+  let nameS = !layers.labels ? [] : names.filter(c => (c.k == "n") == (lv == 0) && (c.k != "p" || !nearL) && dot(c.v, eUH) > RE * (lv == 0 ? 0.5 : 0.2) && abs(c.la - lLat) < span * 1.6 + 10).take(lv == 0 ? 70 : 90)
+  let camH = hold != null ? hold.cam : fG && fcam != null ? fcam.cam : cam
+  let labels2d = reduce((townS + nameS)
+    .filter(c => dot(c.v, eyeH) > RE2)
+    .map(c => merge(c, {q: project(c.v, camH, W, H)}))
+    .filter(c => c.q != null && c.q.x > -40 && c.q.x < W + 40 && c.q.y > -20 && c.q.y < H + 20)
+    .map(c => merge(c, {cx: c.k == "p" ? c.q.x + 6 + len(c.name) * 3.1 : c.q.x, hw: len(c.name) * (c.k == "n" ? 3.4 : 3.1) + 3})),
+    (acc, c) => len(acc) < 50 && acc.find(o => abs(o.cx - c.cx) < o.hw + c.hw && abs(o.q.y - c.q.y) < 13) == null ? acc + [c] : acc, [])
+    .map(c => {k: c.k, name: c.name, v: c.v})
+
+  // ── a tap: the plane drawn nearest the finger, within 44 dp ─────────────────
+  on tapAt {
+    // A bubble flies in to its region: a 10° region's to its smaller regions, a 5° region's to its planes.
+    let bb = first(bubbles.filter(b => dot(b.v, eye) > RE2).map(b => merge(b, {s: project(b.v, cam, W, H)})).filter(b => b.s != null).map(b => merge(b, {e: sqrt(pow(b.s.x - value.x, 2) + pow(b.s.y - value.y, 2)) - b.r})).filter(b => b.e < 16).sortBy(b => b.e))
+    let h = first(airM.filter(a => dot(a.u, eye) * RE > RE2).map(a => {id: a.p.id, s: project(a.P, cam, W, H)}).filter(a => a.s != null).map(a => {id: a.id, d: pow(a.s.x - value.x, 2) + pow(a.s.y - value.y, 2)}).sortBy(a => a.d))
+    if bb != null {
+      lookLat = bb.la
+      lookLon = bb.lo
+      follow = false
+      sel = null
+      dist = bLv == "A" ? 3500 : 1100
+    } else if h != null && h.d < 44 * 44 {
+      sel = h.id
+      cardOff = false
+    } else if !fG {
+      sel = null
+      follow = false
+    }
+  }
+  // A flick glides on, slowing down: each frame turns the globe by what the finger's speed covers in it.
+  every frame {
+    if flying { flyT = flyT + dt }
+    if flying { anim = anim + dt }
+    if glide != null {
+      let f = pow(0.03, dt)
+      let k = min(dist, 9000) * 1.1 / H
+      let dx = glide[0] * dt
+      let dy = glide[1] * dt
+      if fG { pan = true } else { follow = false }
+      lookLat = clamp(tLat + (dx * sin(rad(yaw)) + dy * cos(rad(yaw))) * k / 111.2, -85, 85)
+      lookLon = ((tLon + (-dx * cos(rad(yaw)) + dy * sin(rad(yaw))) * k / (111.32 * max(cos(rad(tLat)), 0.1))) + 540) % 360 - 180
+      if abs(glide[0]) + abs(glide[1]) < 60 {
+        glide = null
+        commitN = commitN + 1
+      } else {
+        glide = [glide[0] * f, glide[1] * f]
+      }
+    }
+  }
+
+  // The gesture is over: what is fetched and read catches up with the view.
+  on commitN {
+    glide = null
+    hold = null
+    inG = false
+  }
+
+  // A lift the globe never heard of (the home screen took the touch) would leave the gesture open: closed after 8 s.
+  on clk {
+    // Also a glide left running when the page was turned (no frames off screen).
+    if inG && clk - lastT > 8 {
+      glide = null
+      fingers = []
+      moved = false
+      commitN = commitN + 1
+    }
+  }
+
+  let EARTH = sphere(48)
+
+  // Flat chips, as on earth.net.
+  component Chip(label, on = false, w = 0) {
+    Text {
+      text: label
+      font: mono
+      style: small
+      align: center
+      padding: [10, 8]
+      width: w > 0 ? w : null
+      color: on ? accent : alpha(foreground, 0.8)
+      background: on ? alpha(accent, 0.2) : alpha(foreground, 0.07)
+      radius: 2 * corners
+    }
+  }
+
+  // A turning arc: something is loading. It reads `time`, so it animates only while it shows.
+  component Spinner(s = 16) {
+    Canvas {
+      width: s
+      height: s
+      arc(s / 2, s / 2, s / 2 - 1.5, 0, 360, stroke: alpha(accent, 0.2), width: 2)
+      arc(s / 2, s / 2, s / 2 - 1.5, time * 300, 110, stroke: accent, width: 2, cap: round)
+    }
+  }
+
+  // A side button: an icon with a small caption, on a solid backing so it reads over any part of the map.
+  component SideBtn(icon, cap, on = false) {
+    Column {
+      gap: 0
+      align: center
+      width: 56
+      padding: [2, 6]
+      background: on ? alpha(accent, 0.3) : alpha(background, 0.88)
+      border: 1
+      borderColor: alpha(accent, on ? 0.8 : 0.35)
+      radius: 2 * corners
+      Text { text: icon; font: mono; style: small; align: center; maxLines: 1; color: on ? accent : foreground }
+      Text { text: cap; font: mono; fontSize: 9; align: center; maxLines: 1; color: on ? accent : alpha(foreground, 0.75) }
+    }
+  }
+
+  component Stat(label, value) {
+    Column {
+      gap: 0
+      weight: 1
+      Text { text: label; style: label; color: muted; font: mono; maxLines: 1 }
+      Text { text: value; style: small; font: mono; maxLines: 1 }
+    }
+  }
+
+  Box {
+    fill: true
+    clip: true
+
+    Canvas {
+      fill: true
+      clip: true
+
+      // The planet: a sphere lit by the sun where it is now, so its night side is dark.
+      scene(cam, light: SUN, ambient: 0.22) {
+        model(EARTH, scale: 2 * RE, color: mix(background, foreground, 0.08))
+      }
+      // Its edge, glowing.
+      for run in limb {
+        path(run, stroke: alpha(accent, 0.12), width: 7, cap: round)
+        path(run, stroke: alpha(accent, 0.55), width: 1.2)
+      }
+      // On the ground, drawn after the Earth so nothing sorts under it: grid, shores, borders, roads, rings.
+      scene(cam) {
+        if mGrid != null { model(mGrid, ambient: 1) }
+        for m in mGround { model(m, ambient: 1) }
+      }
+      // In the air: trails, posts and planes.
+      scene(cam) {
+        for m in m3 { model(m, ambient: 1) }
+        for a in airM {
+          let b0 = get(born, a.p.id, [{t: -9, c: 0}])[0]
+          let g0 = clk - b0.c > 3 ? 1 : clamp((anim - b0.t) / 0.35, 0, 1)
+          let g = g0 * (2 - g0)
+          if near {
+            model(POST, at: [a.G[0] + a.V[0] * fe, a.G[1] + a.V[1] * fe, a.G[2] + a.V[2] * fe], turn: a.ts, scale: [kpd, max(a.hk * g, 0.01), kpd], color: alpha(a.c, 0.35), ambient: 1)
+          }
+          model(JET, at: [a.P[0] + a.V[0] * fe, a.P[1] + a.V[1] * fe, a.P[2] + a.V[2] * fe], turn: a.t, scale: max(isz * dist * 0.9326 / H * g, 0.001), color: a.c, ambient: 1, twoSided: true)
+        }
+      }
+
+      // The rings' sizes, at the top of each.
+      if lat != null && dist < 2500 {
+        for i in range(len(rings)) {
+          let r = rings[i]
+          let v = [RE * cos(rad(lat + r / 111.2)) * sin(rad(lon)), RE * sin(rad(lat + r / 111.2)), RE * cos(rad(lat + r / 111.2)) * cos(rad(lon))]
+          let q = dot(v, eye) > RE2 ? project(v, cam, W, H) : null
+          if q != null {
+            text("${ringsU[i]} ${imp ? "mi" : "km"}", q.x + 4, q.y - 8, size: 10, color: alpha(accent, 0.7), font: mono)
+          }
+        }
+      }
+
+      // Names: countries from far off, states, provinces and big cities closer, your region's towns up close.
+      for c in labels2d {
+        let q = dot(c.v, eye) > RE2 ? project(c.v, cam, W, H) : null
+        if q != null {
+          if c.k == "p" {
+            circle(q.x, q.y, 2, fill: alpha(foreground, 0.6))
+          }
+          // On a patch of the background, so names read on a light theme's shaded globe too.
+          let cw = len(c.name) * (c.k == "n" ? 6.6 : 6) + 6
+          rect(c.k == "p" ? q.x + 4 : q.x - cw / 2, q.y - 7, cw, 14, radius: 3, fill: alpha(background, 0.6))
+          text(c.name, c.k == "p" ? q.x + 6 : q.x, q.y, size: c.k == "n" ? 11 : 10, color: alpha(foreground, c.k == "n" ? 0.7 : c.k == "t" ? 0.42 : 0.6), font: mono, align: c.k == "p" ? "start" : "center")
+        }
+      }
+      if layers.labels && near {
+        for a in airports {
+          let v = [RE * cos(rad(a.la)) * sin(rad(a.lo)), RE * sin(rad(a.la)), RE * cos(rad(a.la)) * cos(rad(a.lo))]
+          let q = dot(v, eye) > RE2 ? project(v, cam, W, H) : null
+          if q != null {
+            rect(q.x - 4, q.y - 4, 8, 8, stroke: accent, width: 1.2)
+            // Left of and under its box: the city it serves usually has its name just right of the same spot.
+            text(a.code, q.x - 7, q.y + 10, size: 11, bold: true, color: accent, font: mono, align: "end")
+          }
+        }
+      }
+
+      // Home, crosshaired as on weather net.
+      let home2d = homeV != null && dot(homeV, eye) > RE2 ? project(homeV, cam, W, H) : null
+      if home2d != null {
+        circle(home2d.x, home2d.y, 5, stroke: orange, width: 1.5)
+        line(home2d.x - 10, home2d.y, home2d.x - 5, home2d.y, stroke: orange)
+        line(home2d.x + 5, home2d.y, home2d.x + 10, home2d.y, stroke: orange)
+        line(home2d.x, home2d.y - 10, home2d.x, home2d.y - 5, stroke: orange)
+        line(home2d.x, home2d.y + 5, home2d.x, home2d.y + 10, stroke: orange)
+      }
+
+      for a in callA {
+        let q = dot(a.u, eye) * RE > RE2 ? project([a.P[0] + a.V[0] * fe, a.P[1] + a.V[1] * fe, a.P[2] + a.V[2] * fe], cam, W, H) : null
+        if q != null {
+          text(a.p.call, q.x + 10, q.y - 10, size: 10, color: alpha(foreground, 0.85), font: mono)
+        }
+      }
+      for b in bubbles {
+        let q = dot(b.v, eye) > RE2 ? project(b.v, cam, W, H) : null
+        if q != null {
+          circle(q.x, q.y, b.r, fill: alpha(accent, 0.18 + 0.3 * min(b.n / 300, 1)), stroke: alpha(accent, 0.8), width: 1)
+          text(b.n >= 1000 ? "${fixed(b.n / 1000, 1)}k" : "${b.n}", q.x, q.y, size: b.r > 12 ? 11 : 9, bold: true, color: foreground, font: mono, align: "center")
+        }
+      }
+      let sa = airM.find(a => a.p.id == sel)
+      // The selected or followed plane's way, on the ground along great circles: yellow ahead to where it lands,
+      // dashed behind from where it took off, so the map can be moved around and the flight read on it. Points
+      // behind the Earth are left out. Dashes are about 15 km long, segments ahead about 40 km.
+      // The lines run through the plane, at its height as drawn, and come down to the ground over the last 250 km
+      // to where it lands (and up over the first 250 km from where it took off).
+      let pp = sa == null ? null : [sa.P[0] + sa.V[0] * fe, sa.P[1] + sa.V[1] * fe, sa.P[2] + sa.V[2] * fe]
+      let pr = pp == null ? RE : sqrt(dot(pp, pp))
+      let pu = pp == null ? null : [pp[0] / pr, pp[1] / pr, pp[2] / pr]
+      let rB = sa == null ? null : get(sa.p, "B", null)
+      let rO = sa == null ? null : get(sa.p, "O", null)
+      let w1 = rB == null ? 0 : acos(clamp(dot(pu, rB), -1, 1))
+      let w2 = rO == null ? 0 : acos(clamp(dot(pu, rO), -1, 1))
+      let n1 = clamp(round(w1 * RE / 40), 4, 120)
+      let n2 = clamp(round(w2 * RE / 15), 4, 240) * 2
+      let ahead = w1 < 0.0005 ? [] : range(n1 + 1).map(i => range(3).map(c => (sin((1 - i / n1) * w1) * pu[c] + sin(i / n1 * w1) * rB[c]) / sin(w1) * (RE + (pr - RE) * clamp((1 - i / n1) * w1 * RE / min(250, w1 * RE), 0, 1)))).map(v => dot(v, eye) > RE2 ? project(v, cam, W, H) : null).map(q => q != null && q.depth > dist * 0.08 ? q : null)
+      let behind = w2 < 0.0005 ? [] : range(n2 + 1).map(i => range(3).map(c => (sin((1 - i / n2) * w2) * rO[c] + sin(i / n2 * w2) * pu[c]) / sin(w2) * (RE + (pr - RE) * clamp(i / n2 * w2 * RE / min(250, w2 * RE), 0, 1)))).map(v => dot(v, eye) > RE2 ? project(v, cam, W, H) : null).map(q => q != null && q.depth > dist * 0.08 ? q : null)
+      for i in range(max(len(behind) - 1, 0)) {
+        if i % 2 == 0 && behind[i] != null && behind[i + 1] != null {
+          line(behind[i].x, behind[i].y, behind[i + 1].x, behind[i + 1].y, stroke: alpha("#ffd400", 0.75), width: 2, cap: round)
+        }
+      }
+      for i in range(max(len(ahead) - 1, 0)) {
+        if ahead[i] != null && ahead[i + 1] != null {
+          line(ahead[i].x, ahead[i].y, ahead[i + 1].x, ahead[i + 1].y, stroke: "#ffd400", width: 3, cap: round)
+        }
+      }
+      // Where it lands and where it took off, marked at the lines' ends with their codes.
+      let dq = len(ahead) > 0 ? ahead[len(ahead) - 1] : null
+      let oq = len(behind) > 0 ? behind[0] : null
+      if dq != null {
+        circle(dq.x, dq.y, 6, stroke: "#ffd400", width: 2)
+        text(get(sa.p, "dest", ""), dq.x + 10, dq.y, size: 12, bold: true, color: "#ffd400", font: mono)
+      }
+      if oq != null {
+        circle(oq.x, oq.y, 4, stroke: alpha("#ffd400", 0.75), width: 1.5)
+        text(get(sa.p, "orig", ""), oq.x + 8, oq.y, size: 11, color: alpha("#ffd400", 0.75), font: mono)
+      }
+      let sq = sa != null && dot(sa.u, eye) * RE > RE2 ? project([sa.P[0] + sa.V[0] * fe, sa.P[1] + sa.V[1] * fe, sa.P[2] + sa.V[2] * fe], cam, W, H) : null
+      if sq != null {
+        if !focus { circle(sq.x, sq.y, 22, stroke: accent, width: 2) }
+        // On a backing, so the names under it stay out of the way.
+        rect(sq.x + 22, sq.y - 24, len(sa.p.call) * 8.2 + 8, 20, radius: 3, color: alpha(background, 0.85))
+        text(sa.p.call, sq.x + 26, sq.y - 14, size: 13, bold: true, color: accent, font: mono)
+      }
+    }
+
+    // Locked (🔒), the globe takes every finger: one drags it (a flick glides on), two pinch to zoom, twist to turn
+    // and move up or down together to tilt. Unlocked it only takes taps, and every swipe is the home screen's.
+    if locked {
+      Box {
+        fill: true
+        onTouch: {
+          // A new gesture: fetching holds still (hold) until it ends, and labels stay the ones chosen now.
+          if len(touches) > 0 && !inG {
+            inG = true
+            hold = {la: lookLat, lo: lookLon, d: dist, ta: tLat, to: tLon, eye: eye, cam: cam}
+            vel = [0, 0]
+          }
+          if len(touches) > 0 { glide = null; lastT = clk }
+          if len(touches) == 2 && len(fingers) != 2 { g2 = ""; gZ = 1; gT = 0; gY = 0 }
+          if len(touches) == 2 && len(fingers) == 2 && touches[0].id == fingers[0].id && touches[1].id == fingers[1].id {
+            let a = fingers[0]
+            let b = fingers[1]
+            let c = touches[0]
+            let e = touches[1]
+            let d0 = sqrt(pow(a.x - b.x, 2) + pow(a.y - b.y, 2))
+            let d1 = sqrt(pow(c.x - e.x, 2) + pow(c.y - e.y, 2))
+            let tw = deg(atan2(e.y - c.y, e.x - c.x)) - deg(atan2(b.y - a.y, b.x - a.x))
+            let mdy = (c.y + e.y - a.y - b.y) / 2
+            // Pinch zooms, twist turns, both fingers up or down tilt: only the one chosen for this gesture.
+            let twc = abs(tw) < 30 ? tw : 0
+            let z = gZ * max(d1, 1) / max(d0, 1)
+            let t = gT + twc
+            let y = gY + mdy
+            // Following a plane, nothing is dragged, so two fingers zoom and turn at once (a twist always changed
+            // the fingers' spread a little, which picked zoom and never turned): the view turns with the fingers, to
+            // look the way the plane flies. Moving both up or down still tilts.
+            let m = g2 != "" ? g2 : abs(y) > 45 && abs(z - 1) < 0.05 && abs(t) < 10 ? "tilt" : fG ? (abs(z - 1) > 0.03 || abs(t) > 4 ? "both" : "") : abs(z - 1) > 0.1 ? "zoom" : abs(t) > 20 ? "turn" : ""
+            gZ = z
+            gT = t
+            gY = y
+            g2 = m
+            if m == "zoom" || m == "both" { dist = clamp(dist * max(d0, 1) / max(d1, 1), 2, 40000) }
+            // Heading up holds the view turned with the plane: a small twist while pinching is ignored, a clear one (15°) takes over.
+            if (m == "turn" || m == "both") && (!headUp || !fG || abs(t) > 15) { yaw = yaw - twc; if fG { headUp = false } }
+            if m == "tilt" { tilt = clamp(tilt - mdy * 0.3, 8, 89) }
+            moved = true
+          } else if !two && len(touches) == 1 && len(fingers) == 1 && touches[0].id == fingers[0].id {
+            let dx = touches[0].x - fingers[0].x
+            let dy = touches[0].y - fingers[0].y
+            // How fast the finger moves, smoothed over the last few moves: a hard flick glides far, a slow
+            // drag that stops before lifting doesn't glide at all.
+            vel = [vel[0] * 0.35 + dx * 0.65, vel[1] * 0.35 + dy * 0.65]
+            if abs(touches[0].x - touches[0].startX) + abs(touches[0].y - touches[0].startY) > 14 { moved = true }
+            // The ground under the finger follows it.
+            if moved {
+              let k = min(dist, 9000) * 1.1 / H
+              if fG { pan = true } else { follow = false }
+              lookLat = clamp(tLat + (dx * sin(rad(yaw)) + dy * cos(rad(yaw))) * k / 111.2, -85, 85)
+              lookLon = ((tLon + (-dx * cos(rad(yaw)) + dy * sin(rad(yaw))) * k / (111.32 * max(cos(rad(tLat)), 0.1))) + 540) % 360 - 180
+            }
+          }
+          if len(touches) > 1 { moved = true; two = true }
+          if len(touches) == 0 && len(fingers) == 1 && !moved { tapAt = {x: fingers[0].x, y: fingers[0].y} }
+          if len(touches) == 0 {
+            if moved && !two && len(fingers) == 1 && abs(vel[0]) + abs(vel[1]) > 5 {
+              glide = [clamp(vel[0] * 60, -5000, 5000), clamp(vel[1] * 60, -5000, 5000)]
+            } else {
+              commitN = commitN + 1
+            }
+            moved = false
+          }
+          if len(touches) == 0 { two = false }
+          fingers = touches
+        }
+      }
+    } else {
+      Box { fill: true; ripple: false; onTap: tapAt = {x: x, y: y} }
+    }
+
+    // ── the HUD ──
+    Column {
+      fill: true
+      // Locked, the launcher's chip sits at the top: the HUD moves down under it.
+      padding: [screenLeft + 16, screenTop + (locked ? 52 : 10), screenRight + 16, 12]
+      gap: 10
+
+      // Title, status and layers on a dark backing, so planes and labels under them never hide them.
+      Column {
+      gap: 8
+      padding: [8, 6]
+      background: alpha(background, 0.86)
+      radius: 2 * corners
+      Row {
+        gap: 8
+        align: center
+        Text { text: "sky.net"; style: title; font: mono; color: accent; maxLines: 1; weight: 1 }
+        // Following: heading up turns the view so the plane flies up the screen (its arrow shows where it flies).
+        // It replaced the north-up button; ⌂ home turns north up again.
+        if fG {
+          Box {
+            onTap: { headUp = !headUp; if headUp { yaw = selP.mvh } }
+            Column {
+              gap: 0
+              align: center
+              width: 64
+              padding: [2, 4]
+              background: alpha(background, 0.88)
+              border: 1
+              borderColor: headUp ? accent : alpha(accent, 0.35)
+              radius: 2 * corners
+              Canvas {
+                width: 20
+                height: 20
+                rotate(selP.mvh - yaw, 10, 10) {
+                  path([[10, 2], [15, 17], [10, 14], [5, 17]], closed: true, fill: headUp ? accent : foreground)
+                }
+              }
+              Text { text: "heading up"; font: mono; fontSize: 9; align: center; maxLines: 1; color: headUp ? accent : alpha(foreground, 0.75) }
+            }
+          }
+        }
+        Box { onTap: { forceAt3 = [fixed(qLat ?? lat ?? 0, 1), fixed(qLon ?? lon ?? 0, 1), dist >= 1500 ? hs : 8]; forceAt = clk }; SideBtn { icon: refreshing ? "⟳" : "↻"; cap: refreshing ? "updating" : "refresh"; on: refreshing } }
+        Box { onTap: { searchOpen = !searchOpen; settingsOpen = false; layersOpen = false; findT = ""; sugOn = false }; SideBtn { icon: "🔍"; cap: "search"; on: searchOpen } }
+        Box { onTap: { settingsOpen = !settingsOpen; searchOpen = false; layersOpen = false }; SideBtn { icon: "⚙"; cap: "settings"; on: settingsOpen } }
+      }
+      // What is going on, the whole width under the title.
+      Column {
+        gap: 2
+        Row {
+        gap: 6
+        align: center
+        if stLoad { Spinner { s: 12 } }
+        Text {
+          text: lat == null ? "locating…" : fast && wsum == null ? "fetching every plane in the world…" : pMode == "bub" ? "${viewing} · ${fmtNum(wTotal)} planes worldwide" : pMode == "wait" ? " · loading this area's planes…" : pMode == "cells" && len(raw) == 0 ? "loading this region's planes…" : pMode == "std" && acs == null ? "fetching planes…" : len(raw) == 0 ? "no planes yet · retrying" : "${viewing} · ${len(planes)} planes" + (clk - newest > 150 ? " · as of ${round((clk - newest) / 60)} min ago" : "")
+          style: small
+          font: mono
+          color: muted
+          maxLines: 1
+        }
+        }
+        if len(raw) > 0 || pMode == "bub" {
+          Text {
+            text: busy ? "⟳ ${stMsg} · ${round(max(clk - stT, 0))} s" : refreshing ? "⟳ starting…" : (stK == "err" ? "⚠ ${stMsg} · " : "") + "updated " + (clk - newestU < 90 ? "${round(max(clk - newestU, 0))} s" : "${round((clk - newestU) / 60)} min") + " ago · every " + (wide || farF ? "15 min" : "1 min") + " · next in ~" + (newestA + ttlS - clk > 60 ? "${ceil((newestA + ttlS - clk) / 60)} min" : "${max(round(newestA + ttlS - clk), 0) + 30} s")
+            style: label
+            font: mono
+            color: refreshing ? accent : muted
+            maxLines: 1
+          }
+        }
+        if !busy && stK == "ok" && clk - stT < 30 {
+          Text { text: "✓ ${stMsg}"; style: label; font: mono; color: green; maxLines: 1 }
+        }
+      }
+
+      }
+
+      // What the map shows: a tap on a row turns that layer on or off.
+      if layersOpen {
+        Column {
+          gap: 2
+          padding: 12
+          background: alpha(background, 0.92)
+          border: 1
+          borderColor: alpha(accent, 0.4)
+          radius: 2 * corners
+          Row {
+            align: center
+            Text { text: "show on the map"; style: label; font: mono; color: muted; weight: 1 }
+            Text { text: "✕"; color: accent; padding: [10, 4]; onTap: layersOpen = false }
+          }
+          for l in [["coast", "shores", "coastlines and big lakes"], ["borders", "borders", "countries, states and provinces"], ["roads", "roads", "highways, smaller roads up close"], ["grid", "grid", "latitude and longitude lines"], ["labels", "names", "places and airports"], ["trails", "trails", "the path each plane just flew"]] {
+            Row {
+              gap: 10
+              align: center
+              padding: [4, 6]
+              onTap: layers = set(layers, l[0], !(layers[l[0]] ?? true))
+              Text { text: (layers[l[0]] ?? true) ? "☑" : "☐"; font: mono; color: (layers[l[0]] ?? true) ? accent : muted }
+              Column {
+                gap: 0
+                weight: 1
+                Text { text: l[1]; font: mono; style: small; color: (layers[l[0]] ?? true) ? foreground : muted; maxLines: 1 }
+                Text { text: l[2]; font: mono; style: label; color: muted; maxLines: 1 }
+              }
+            }
+          }
+        }
+      }
+
+      if searchOpen {
+        Column {
+          gap: 8
+          padding: 12
+          background: alpha(background, 0.92)
+          border: 1
+          borderColor: alpha(accent, 0.4)
+          radius: 2 * corners
+          Text { text: "find a flight"; style: label; font: mono; color: muted }
+          // No text binding: changing a field's text while the keyboard was still composing merged the two
+          // (AA826 typed over AAL826 showed AALAL826). The field starts empty each time search opens.
+          Input {
+            font: mono
+            placeholder: "flight number · AC123, ACA123 or a registration"
+            onChange: { findT = value; sugOn = true }
+            onSubmit: { findQ = upper(trim(value)); findT = findQ; findN = findN + 1; findGo = false; sugOn = false }
+          }
+          // Nothing typed yet: the recent searches that found a plane, a tap searches and follows it again.
+          if len(trim(findT)) < 2 && len(recent) > 0 {
+            Text { text: "recent"; style: small; font: mono; color: muted }
+            Column {
+              gap: 0
+              background: alpha(foreground, 0.05)
+              radius: 2 * corners
+              for r in recent {
+                Row {
+                  gap: 8
+                  align: center
+                  padding: [10, 9]
+                  onTap: { findQ = r; findT = r; findN = findN + 1; findGo = false; sugOn = false }
+                  Text { text: "↺"; font: mono; style: small; color: accent }
+                  Text { text: r; font: mono; style: body; color: foreground; maxLines: 1 }
+                  Spacer { weight: 1 }
+                  Text { text: r == followQ && follow ? "following" : r == waitQ ? "waiting for take-off" : "follow again"; font: mono; style: small; color: muted; maxLines: 1 }
+                }
+              }
+            }
+          }
+          // Suggestions under the field: planes already on the phone whose call sign or registration starts with what is typed.
+          if len(sugL) > 0 {
+            Column {
+              gap: 0
+              background: alpha(foreground, 0.05)
+              radius: 2 * corners
+              for s in sugL {
+                Row {
+                  gap: 8
+                  align: center
+                  padding: [10, 9]
+                  onTap: { findQ = upper(s[0] != "" ? s[0] : s[1]); findT = findQ; findN = findN + 1; findGo = false; sugOn = false }
+                  Text { text: (s[6] ?? "") != "" ? "🛫" : "✈"; font: mono; style: small; color: (s[6] ?? "") != "" ? magenta : accent }
+                  Text { text: s[0] != "" ? s[0] : s[1]; font: mono; style: body; color: foreground; maxLines: 1 }
+                  Text { text: ((s[7] ?? "") != "" ? "= ${s[7]}" + (s[1] != "" ? " · " : "") : "") + (s[0] != "" && s[1] != "" ? s[1] : ""); font: mono; style: small; color: muted; maxLines: 1 }
+                  Spacer { weight: 1 }
+                  Text { text: (s[6] ?? "") != "" ? "on the ground" + (s[6] != "?" ? " at ${s[6]}" : "") : s[4] != "" ? (s[3] != "" ? "${s[3]} → ${s[4]}" : "→ ${s[4]}") : s[2]; font: mono; style: small; color: (s[6] ?? "") != "" ? magenta : muted; maxLines: 1 }
+                }
+              }
+            }
+          } else if sugOn && len(trim(findT)) >= 2 && sugR == null {
+            Row { gap: 8; align: center; Spinner { s: 14 }; Text { text: "looking through saved planes…"; style: small; font: mono; color: muted } }
+          } else if peekOn && !peekDone {
+            Row { gap: 8; align: center; Spinner { s: 14 }; Text { text: "not in the saved planes · looking online…"; style: small; font: mono; color: muted; weight: 1 } }
+          } else if peekDone && peekF[0] != "none" && peekF[0] != "" {
+            // Found online: a row like a saved suggestion, marked 🌐. A tap searches it, which finds it at once (it was saved).
+            Column {
+              gap: 0
+              background: alpha(foreground, 0.05)
+              radius: 2 * corners
+              Row {
+                gap: 8
+                align: center
+                padding: [10, 9]
+                onTap: { findQ = upper(peekF[3] != "" ? peekF[3] : trim(findT)); findT = findQ; findN = findN + 1; findGo = false; sugOn = false }
+                Text { text: "🌐"; font: mono; style: small; color: accent }
+                Text { text: peekF[3] != "" ? peekF[3] : (peekF[6] ?? ""); font: mono; style: body; color: foreground; maxLines: 1 }
+                Text { text: peekF[3] != "" ? (peekF[6] ?? "") : ""; font: mono; style: small; color: muted; maxLines: 1 }
+                Spacer { weight: 1 }
+                Text { text: (peekF[9] ?? "") != "" ? ((peekF[8] ?? "") != "" ? "${peekF[8]} → ${peekF[9]}" : "→ ${peekF[9]}") : "found online"; font: mono; style: small; color: muted; maxLines: 1 }
+              }
+            }
+          } else if peekDone {
+            Text { text: peekF[5] == "off" ? "not in the saved planes · offline, so not looked up online" : peekF[5] == "ground" && (peekF[9] ?? "") == "" ? "${trim(findT)} isn't flying yet" + ((peekF[7] ?? "") != "" ? " · leaves from ${peekF[7]}" + ((peekF[12] ?? "") != "" ? " to ${peekF[12]}" : "") : "") + " · tap to follow it once it takes off" : peekF[5] == "ground" ? "${trim(findT)} (${peekF[6] ?? ""}) is on the ground" + ((peekF[7] ?? "") != "" ? " at ${peekF[7]}" : "") + " now · tap to follow it once it takes off" : "not in the saved planes, and not found online"; style: small; font: mono; color: yellow; onTap: { if peekF[5] == "ground" { findQ = upper(trim(findT)); findT = findQ; findN = findN + 1; findGo = false; sugOn = false } } }
+          }
+          if findQ != "" && !sugOn {
+            Row {
+              gap: 8
+              align: center
+              if findBusy { Spinner { s: 14 } }
+              Text {
+                text: findBusy ? "looking for ${findQ} in the saved planes… (online only if not there)" : findF[0] != "none" ? "found ${findF[3] ?? findQ}" + ((findF[5] ?? "") == "net" ? " online" : "") : (findF[5] ?? "") == "off" ? "${findQ} isn't in the saved planes, and you're offline" : (findF[5] ?? "") == "ground" && (findF[9] ?? "") == "" ? "${findQ} isn't flying yet" + ((findF[7] ?? "") != "" ? " · waiting at ${findF[7]}" + ((findF[12] ?? "") != "" ? " (to ${findF[12]})" : "") : "") + " · following it once it takes off" : (findF[5] ?? "") == "ground" ? "${findQ} (${findF[6] ?? ""}) is on the ground" + ((findF[7] ?? "") != "" ? " at ${findF[7]}" : "") + " now · following it once it takes off" : "${findQ} isn't flying now, or isn't sending its position"
+                style: small
+                font: mono
+                weight: 1
+                color: !findBusy && findF[0] == "none" ? yellow : muted
+              }
+              if !findBusy && findF[0] == "none" {
+                Text { text: "try again"; style: small; font: mono; color: accent; padding: [6, 4]; onTap: findN = findN + 1 }
+              }
+            }
+          }
+        }
+      }
+
+      if settingsOpen {
+        Column {
+          gap: 8
+          padding: 12
+          background: alpha(background, 0.92)
+          border: 1
+          borderColor: alpha(accent, 0.4)
+          radius: 2 * corners
+          Text { text: "center on"; style: label; font: mono; color: muted }
+          Input {
+            text: city
+            font: mono
+            placeholder: "a city · empty = my location"
+            onSubmit: { city = trim(value); lookLat = null; lookLon = null; follow = false; sel = null; settingsOpen = false }
+          }
+          if here != null && !here.granted {
+            Text { text: "use my location"; font: mono; color: accent; onTap: location("request") }
+          }
+          Text { text: "units"; style: label; font: mono; color: muted }
+          Row {
+            gap: 6
+            Box { onTap: units = "metric"; Chip { label: "km · m · km/h"; on: !imp } }
+            Box { onTap: units = "imperial"; Chip { label: "mi · ft · mph"; on: imp } }
+          }
+          Text { text: "planes"; style: label; font: mono; color: muted }
+          Text {
+            text: (useStd ? "OpenSky refused the worldwide download, so planes come by area for now · " : "") + "every plane in the world, one download every 15 min · zoomed out: how many planes each region has, tap one to go there · closer: its planes, at most 300 a region · under " + (imp ? "250 mi" : "400 km") + ": live every minute"
+            style: small
+            font: mono
+            color: muted
+          }
+          Text { text: "orange < ${imp ? "10,000 ft" : "3,000 m"} · yellow < ${imp ? "26,000 ft" : "7,900 m"} · cyan above · heights ×${round(EXAG)}"; style: small; font: mono; color: muted }
+          Text { text: "aircraft: opensky network, adsb.lol · routes: adsbdb.com · map: natural earth · globe and world shores: weather net by boogercheeseonrye"; style: label; font: mono; color: muted }
+        }
+      }
+
+      if !mapsOk && trim(regionDone ?? "") == "" && !settingsOpen && !searchOpen && !layersOpen {
+        Row {
+          gap: 8
+          align: center
+          padding: [12, 10]
+          background: alpha(background, 0.92)
+          border: 1
+          borderColor: alpha(accent, 0.4)
+          radius: 2 * corners
+          onTap: mapsOk = true
+          Text { text: "get the detailed maps: roads, borders and cities, about 70 MB, once"; style: small; font: mono; color: foreground; weight: 1 }
+          Text { text: "get"; style: small; font: mono; bold: true; color: accent }
+        }
+      }
+      if geo == null && lat != null && mapsOk {
+        Text { text: "drawing your region… (the first time downloads ~70 MB)"; style: small; font: mono; color: muted }
+      }
+
+      // The side buttons, in the room left over. Hidden while ⚙ or the keyboard is open (they sat on top of the
+      // settings), and only the three most used while a plane card takes the bottom.
+      Row {
+        weight: 1
+        Spacer { weight: 1 }
+        if !settingsOpen && !searchOpen && !layersOpen && screenInset < 120 {
+          Column {
+            gap: 6
+            justify: center
+            Box { onTap: dist = clamp(dist / 1.6, 2, 40000); SideBtn { icon: "+"; cap: "zoom in" } }
+            Box { onTap: dist = clamp(dist * 1.6, 2, 40000); SideBtn { icon: "−"; cap: "zoom out" } }
+            if selP == null {
+              Box { onTap: { tilt = tilt < 25 ? 45 : tilt < 60 ? 80 : 15; if dist > 2000 { dist = 600 } }; SideBtn { icon: tilt < 25 ? "◣" : tilt < 60 ? "◢" : "▼"; cap: "tilt" } }
+            }
+            // Where the phone is now (not a typed city), with the planes saved around it: they show offline too.
+            // On a flight (onboard): that plane, followed (searched for when it is not loaded). Else the phone's own spot.
+            Box { onTap: { if onboard != null && (any(planes, q => q.id == onboard.id) || (gP != null && gP.id == onboard.id)) { sel = onboard.id; follow = true; dist = 600; tilt = 32 } else if onboard != null { findQ = onboard.call; findN = findN + 1; findGo = false } else { lookLat = here != null && here.available && here.lat != null ? here.lat : null; lookLon = here != null && here.available && here.lat != null ? here.lon : null; follow = false; sel = null; dist = 600; tilt = 32; yaw = 0 } }; SideBtn { icon: "◎"; cap: "location"; on: onboard != null } }
+            if selP == null {
+              Box { onTap: { follow = false; dist = 22000 }; SideBtn { icon: "◯"; cap: "globe"; on: dist > 7000 } }
+            }
+            if fG {
+              Box { onTap: cardOff = !cardOff; SideBtn { icon: "▤"; cap: "details"; on: !cardOff } }
+            }
+            Box { onTap: { layersOpen = true; searchOpen = false; settingsOpen = false }; SideBtn { icon: "◫"; cap: "layers" } }
+          }
+        }
+      }
+
+      if selP == null && findGo && sel != null {
+        Row {
+          gap: 8
+          align: center
+          padding: [8, 6]
+          background: alpha(background, 0.85)
+          radius: 2 * corners
+          Spinner { s: 14 }
+          Text { text: "flying to ${findF[3] != null && findF[3] != "" ? findF[3] : findQ}, waiting for its position…"; style: small; font: mono; color: muted; weight: 1 }
+          Text { text: "✕"; color: accent; padding: [6, 2]; onTap: { findGo = false; sel = null; follow = false } }
+        }
+      }
+      if waitQ != "" && selP == null && !searchOpen {
+        Row {
+          gap: 8
+          align: center
+          padding: [8, 6]
+          background: alpha(background, 0.85)
+          radius: 2 * corners
+          Text { text: "🛫"; style: small }
+          Text { text: tkoOn ? "${waitQ} in the air since ${fmtTime(tko.at, "HH:mm")} (estimated, offline) · tap it on the map" : lastLeg != null && waitG != null && lastLeg.id == waitG.id && waitAp == lastLeg.dest ? "${waitQ} landed at ${waitAp} (magenta, tap it) · followed again when it takes off" : waitG == null || startsWith(waitG.id, "w-") ? "${waitQ} isn't flying yet" + (waitAp != "" ? " · waiting at ${waitAp}" : "") + " · followed as soon as it takes off" : "${waitQ} is on the ground" + (waitAp != "" ? " at ${waitAp}" : "") + " (magenta, tap it) · followed as soon as it takes off"; style: small; font: mono; color: muted; weight: 1 }
+          // On board at the gate, offline in the air soon: a tap at take-off flies it by the clock from then on.
+          if !tkoOn && len(wR) == 5 {
+            Text { text: "🛫 taking off now"; style: small; font: mono; color: background; background: "#ffd400"; padding: [6, 4]; radius: 2 * corners; onTap: { tko = {call: waitCall, at: clk}; sel = waitG != null ? waitG.id : "tko-" + lower(waitCall); follow = true; cardOff = false } }
+          }
+          Text { text: "✕"; color: accent; padding: [6, 2]; onTap: { waitQ = ""; tko = null; focusOn = false } }
+        }
+      }
+      if selP != null && !(fG && cardOff) {
+        PlaneCard { p: selP }
+      } else {
+        Text {
+          text: locked ? "drag: move · flick: glide · pinch: zoom · twist: rotate · two fingers up/down: tilt" : "tap a plane or a number to see it"
+          style: small
+          font: mono
+          color: muted
+          align: center
+          padding: [8, 4]
+          background: alpha(background, 0.75)
+          radius: 2 * corners
+        }
+      }
+      // 🔒 at the bottom, in thumb reach: on, the globe takes drags and pinches and the home screen holds still.
+      if screenInset < 120 {
+        Row {
+          fill: width
+          justify: center
+          Row {
+            gap: 8
+            align: center
+            padding: [16, 10]
+            background: locked ? alpha(accent, 0.3) : alpha(background, 0.9)
+            border: 1
+            borderColor: alpha(accent, locked ? 0.9 : 0.45)
+            radius: 22
+            onTap: { locked = !locked; fingers = []; moved = false; commitN = commitN + 1 }
+            Text { text: locked ? "🔒" : "🔓"; style: body }
+            Text { text: locked ? "moving the globe · tap to stop" : "tap to drag & zoom the globe"; font: mono; style: small; color: locked ? accent : foreground; maxLines: 1 }
+          }
+        }
+      }
+      Spacer { height: screenInset }
+    }
+  }
+
+  // ── the tapped plane: route and aircraft from adsbdb ─────────────────────────
+  let cR = selP == null ? null : get(routes, selP.call, null)
+  source route = http(sel == null || selP == null || selP.call == upper(sel) || cR != null ? null : "https://api.adsbdb.com/v0/callsign/${enc(selP.call)}") timeout 10s json status
+  on route { if value.ok && value.out.response.flightroute != null { routes = set(len(keys(routes)) > 300 ? {} : routes, upper(value.out.response.flightroute.callsign ?? ""), value.out.response.flightroute) } }
+  let cA = sel == null ? null : get(crafts, sel, null)
+  source craft = http(sel == null || startsWith(sel, "w-") || startsWith(sel, "tko-") || cA != null ? null : "https://api.adsbdb.com/v0/aircraft/${enc(sel)}") timeout 10s json status
+  on craft { if value.ok && value.out.response.aircraft != null { crafts = set(len(keys(crafts)) > 300 ? {} : crafts, lower(value.out.response.aircraft.mode_s ?? ""), value.out.response.aircraft) } }
+  let fr = cR ?? (selP != null && route.ok && upper(route.out.response.flightroute.callsign ?? "") == selP.call ? route.out.response.flightroute : null)
+  let ac = cA ?? (sel != null && craft.ok && lower(craft.out.response.aircraft.mode_s ?? "") == sel ? craft.out.response.aircraft : null)
+  // The card's route: adsbdb's answer when it matches where the plane flies, else the codes this widget knows
+  // with the names its route lookups saved (apnames.tsv: code|city|airport).
+  source apnF = file("~/.cache/sky3d/apnames.tsv")
+  let apRows = lines(apnF ?? "").map(l => split(l, "|")).filter(r => len(r) > 2)
+  let frOk = selP != null && fr != null && (selP.dest == "" || selP.guess || (fr.destination.iata_code ?? fr.destination.icao_code) == selP.dest)
+  let cRoute = landed || selP != null && (frOk || (!selP.guess && selP.orig != "" && selP.dest != ""))
+  let cOc = !cRoute ? "" : landed ? lastLeg.orig : frOk ? fr.origin.iata_code ?? fr.origin.icao_code : selP.orig
+  let cDc = !cRoute ? "" : landed ? lastLeg.dest : frOk ? fr.destination.iata_code ?? fr.destination.icao_code : selP.dest
+  let cOr = apRows.find(r => r[0] == cOc)
+  let cDr = apRows.find(r => r[0] == cDc)
+  let cOcity = frOk && !landed ? fr.origin.municipality ?? "" : cOr != null ? cOr[1] : ""
+  let cDcity = frOk && !landed ? fr.destination.municipality ?? "" : cDr != null ? cDr[1] : ""
+  let cOname = frOk && !landed ? fr.origin.name ?? "" : cOr != null ? cOr[2] : ""
+  let cDname = frOk && !landed ? fr.destination.name ?? "" : cDr != null ? cDr[2] : ""
+  // Each airport's time zone (aptz.tsv: code|zone, IATA and ICAO, from OpenFlights' airports, fetched once and
+  // kept), so the card shows departure and arrival times as each airport's clocks show them, offline too.
+  let TZS = """
+    f=$HOME/.cache/sky3d/aptz.tsv
+    if [ ! -s "$f" ]; then
+      curl -sf -m 30 https://raw.githubusercontent.com/jpatokal/openflights/master/data/airports.dat | awk -F, '{ gsub(/"/, ""); n = NF; z = $(n - 2); if (z ~ /\//) { if ($(n - 9) ~ /^[A-Z0-9][A-Z0-9][A-Z0-9]$/) print $(n - 9) "|" z; if ($(n - 8) ~ /^[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]$/) print $(n - 8) "|" z } }' > "$f.$$" && [ -s "$f.$$" ] && mv "$f.$$" "$f"; rm -f "$f.$$"
+    fi
+    awk -F'|' -v o="$1" -v t="$2" '$1 == o && a == "" { a = $2 } $1 == t && b == "" { b = $2 } END { print a "|" b }' "$f" 2>/dev/null
+  """
+  source tzR = cmd(cOc == "" && cDc == "" ? "true" : "bash -c ${sh(GATE + TZS)} sky3d ${sh(cOc)} ${sh(cDc)}") timeout 40s
+  let tzP = split(trim(tzR ?? ""), "|")
+  let cOtz = len(tzP) == 2 && tzP[0] != "" ? tzP[0] : null
+  let cDtz = len(tzP) == 2 && tzP[1] != "" ? tzP[1] : null
+  // How much of the way is flown: the great circle from departure to destination against what is left.
+  let cTot = selP == null || get(selP, "O", null) == null || get(selP, "B", null) == null ? 0 : acos(clamp(dot(selP.O, selP.B), -1, 1)) * 6371
+  let cProg = landed ? 1 : selP != null && get(selP, "gnd", false) ? 0 : cTot > 1 ? clamp(1 - selP.toGo / cTot, 0, 1) : 0.5
+  let cEta = selP != null && etaFix != null && etaFix.id == selP.id && (selP.ago > 300 || get(selP, "tko", false)) ? etaFix.at : selP != null && get(selP, "tko", false) && tkoOn ? tko.at + (tD <= 172.8 ? tD / 0.144 : 1200 + (tD - 172.8) / cKm) : selP == null || selP.B == null || selP.kt < 80 || selP.toGo <= 0 ? 0 : clk + selP.toGo / (selP.kt * 1.852) * 3600
+  // The arrival airport's clock against the phone's, in minutes (−180 for São Paulo seen from Dallas… +180).
+  let cDiff = cEta <= 0 || cDtz == null ? 0 : ((num(fmtTime(cEta, "H", cDtz), 0) * 60 + num(fmtTime(cEta, "m", cDtz), 0) - num(fmtTime(cEta, "H"), 0) * 60 - num(fmtTime(cEta, "m"), 0)) % 1440 + 2160) % 1440 - 720
+
+  component PlaneCard(p) {
+    Column {
+      gap: 8
+      padding: 14
+      background: alpha(background, 0.94)
+      radius: 2 * corners
+      border: 1
+      borderColor: alpha(accent, 0.5)
+
+      // Who it is and ✕ on top, the buttons on their own row under it, so none of them is squeezed thin.
+      Row {
+        gap: 10
+        align: center
+        Text { text: p.call; style: title; font: mono; color: accent; maxLines: 1 }
+        Text { text: lower(fr.airline.name ?? ac.registered_owner ?? ""); style: small; font: mono; color: muted; maxLines: 1; weight: 1 }
+        Text { text: "✕"; padding: [10, 6]; color: accent; onTap: { if follow { cardOff = true } else { sel = null } } }
+      }
+      Row {
+        gap: 8
+        align: center
+        // On this flight: ◎ location then means this plane (the phone gets no location fix in the air, offline).
+        Row {
+          weight: 1
+          Box {
+            onTap: onboard = onboard != null && onboard.id == p.id ? null : {id: p.id, call: p.call, at: clk}
+            Text { text: onboard != null && onboard.id == p.id ? "✓ I'm on it" : "✈ I'm on this flight"; style: small; font: mono; maxLines: 1; padding: [6, 4]; radius: 2 * corners; color: onboard != null && onboard.id == p.id ? background : "#ffd400"; background: onboard != null && onboard.id == p.id ? "#ffd400" : alpha("#ffd400", 0.14) }
+          }
+          Box { weight: 1 }
+        }
+        Box { onTap: { follow = !follow; if follow && dist > 300 { dist = 120 } }; Chip { label: follow ? "following" : "follow"; on: follow } }
+        // Focus follows too, and draws only this plane and its way: zoom out to see it to where it lands.
+        Box { onTap: { focusOn = !focusOn; if focusOn { follow = true; pan = false } }; Chip { label: "focus"; on: focusOn } }
+        if pan && follow { Box { onTap: { pan = false; lookLat = selP.la; lookLon = selP.lo }; Chip { label: "⌖" } } }
+      }
+      if get(p, "tko", false) {
+        Row {
+          gap: 8
+          align: center
+          Text { text: "🛫 estimated by the clock · ${cKt} kt${len(wK) == 3 ? " (${wK[2] == "flight" ? "this flight" : "this route"}, ${wK[1]} seen)" : ""}"; style: small; font: mono; color: "#ffd400"; weight: 1; maxLines: 2 }
+          Text { text: "undo"; style: small; font: mono; color: accent; padding: [6, 4]; onTap: tko = null }
+        }
+      }
+      if get(p, "gnd", false) {
+        Row {
+          gap: 8
+          align: center
+          Text { text: landed ? "🛬 landed · followed when it flies again" : startsWith(p.id, "w-") ? "🛫 not seen yet · at the gate" : "🛫 at the gate"; style: small; font: mono; color: magenta; weight: 1; maxLines: 2 }
+          if !tkoOn && len(wR) == 5 && !landed {
+            Text { text: "🛫 taking off now"; style: small; font: mono; color: background; background: "#ffd400"; padding: [6, 4]; radius: 2 * corners; onTap: { tko = {call: waitCall, at: clk}; follow = true } }
+          }
+          Text { text: "stop"; style: small; font: mono; color: accent; padding: [6, 4]; onTap: { waitQ = ""; sel = null; follow = false } }
+        }
+      }
+
+      // Where it flies from and to: codes, cities and airports' names (from adsbdb, else saved by the route
+      // lookups, so offline too), a bar from the departure that fills as the plane gets nearer where it lands,
+      // and when it should land, at the speed it flies now.
+      if cRoute {
+        Row {
+          gap: 10
+          align: center
+          Column {
+            gap: 0
+            Text { text: cOc; style: title; font: mono; maxLines: 1 }
+            Text { text: lower(cOcity != "" ? cOcity : cOname); style: small; font: mono; color: muted; maxLines: 1 }
+          }
+          Canvas {
+            weight: 1
+            height: 22
+            line(4, 11, width - 4, 11, stroke: alpha(accent, 0.25), width: 2, cap: round)
+            line(4, 11, 4 + (width - 8) * cProg, 11, stroke: accent, width: 3, cap: round)
+            circle(4, 11, 3.5, fill: accent)
+            circle(width - 4, 11, 3.5, stroke: accent, width: 1.5)
+            text("✈", clamp(4 + (width - 8) * cProg, 10, width - 10), 11, size: 15, color: accent, align: "center")
+          }
+          Column {
+            gap: 0
+            Text { text: cDc; style: title; font: mono; align: end; maxLines: 1 }
+            Text { text: lower(cDcity != "" ? cDcity : cDname); style: small; font: mono; color: muted; align: end; maxLines: 1 }
+          }
+        }
+        Text { text: landed ? "landed" : get(p, "gnd", false) ? (cTot > 1 || wLen > 1 ? fmtNum((cTot > 1 ? cTot : wLen) / (imp ? 1.609344 : 1)) + (imp ? " mi" : " km") : "") : (cEta > clk ? (cEta - clk >= 3600 ? "${floor((cEta - clk) / 3600)}h ${floor((cEta - clk) / 60) % 60}m · " : "${max(round((cEta - clk) / 60), 1)} min · ") : "") + (imp ? fmtNum(p.toGo / 1.609344) + " mi" : fmtNum(p.toGo) + " km") + " left"; style: small; font: mono; color: muted; align: center; maxLines: 1 }
+        // Times at each end, in that airport's own time zone (aptz.tsv), and the phone's time with the difference
+        // under the arrival, so a flight across zones reads like the boarding pass. ✎ sets the arrival (offline).
+        if cEta > 0 || get(p, "B", null) != null {
+          Row {
+            gap: 8
+            align: end
+            Column {
+              gap: 0
+              weight: 1
+              Text { text: get(p, "tko", false) ? "took off" : "local now"; style: small; font: mono; color: muted }
+              Text { text: fmtTime(get(p, "tko", false) ? tko.at : clk, "HH:mm", cOtz); style: label; font: mono; maxLines: 1 }
+            }
+            Column {
+              gap: 0
+              Text { text: landed ? "landed" : etaFix != null && cEta == etaFix.at ? "lands · set by you" : "lands ≈"; style: small; font: mono; color: muted; align: end }
+              Row {
+                gap: 4
+                align: center
+                Text { text: cEta > 0 ? fmtTime(cEta, "HH:mm", cDtz) : "--:--"; style: title; font: mono; color: "#ffd400"; maxLines: 1 }
+                Text { text: "✎"; font: mono; color: accent; padding: [6, 2]; onTap: etaEdit = !etaEdit }
+              }
+              if cEta > 0 && cDtz != null && cDiff != 0 {
+                Text { text: "${fmtTime(cEta, "HH:mm")} your time · ${cDiff > 0 ? "+" : "−"}${abs(cDiff) % 60 == 0 ? "${floor(abs(cDiff) / 60)}h" : "${floor(abs(cDiff) / 60)}h${abs(cDiff) % 60}"}"; style: small; font: mono; color: muted; align: end; maxLines: 1 }
+              }
+            }
+          }
+          if etaEdit {
+            Row {
+              gap: 8
+              align: center
+              Input {
+                placeholder: cDtz != null ? "arrival ${cDc} time (09:05) or 2h15 left" : "arrival (21:40) or 2h15 left"
+                font: mono
+                weight: 1
+                onSubmit: {
+                  let v = replace(replace(lower(trim(value)), " ", ""), "min", "m")
+                  let dur = startsWith(v, "+") || contains(v, "h") || contains(v, "m")
+                  let parts = split(replace(replace(replace(v, "+", ""), "h", ":"), "m", ""), ":")
+                  let hh = len(parts) > 1 ? num(parts[0], 0) : 0
+                  let mm = len(parts) > 1 ? num(parts[1], 0) : num(parts[0], 0)
+                  let nowM = num(fmtTime(clk, "H", cDtz), 0) * 60 + num(fmtTime(clk, "m", cDtz), 0)
+                  if hh * 60 + mm > 0 || (!dur && len(parts) > 1) {
+                    etaFix = {id: p.id, at: dur ? clk + (hh * 60 + mm) * 60 : clk - num(fmtTime(clk, "s"), 0) + (((hh * 60 + mm - nowM) % 1440 + 1440) % 1440) * 60}
+                  }
+                  etaEdit = false
+                }
+              }
+              if etaFix != null && etaFix.id == p.id {
+                Text { text: "clear"; style: small; font: mono; color: accent; padding: [6, 4]; onTap: { etaFix = null; etaEdit = false } }
+              }
+            }
+          }
+        }
+        if p.guess && p.dest != "" && fr != null {
+          Text { text: "the route listed for this flight, but the plane is not heading there: flown to ${p.dest}, the likeliest airport ahead"; style: small; font: mono; color: yellow; maxLines: 2 }
+        }
+      } else {
+        Text { text: (route == null && p.call != upper(p.id) ? "looking up the route…" : "route unknown") + (p.guess && p.dest != "" ? " · flown to ${p.dest}, the likeliest airport ahead (a guess) · ${imp ? fmtNum(p.toGo / 1.609344) + " mi" : fmtNum(p.toGo) + " km"}" : ""); style: small; font: mono; color: muted; maxLines: 2 }
+      }
+
+      Text {
+        text: lower(join([ac != null ? "${ac.manufacturer} ${ac.type}" : p.type, p.reg != "" ? p.reg : ac.registration, p.squawk != "" ? "squawk ${p.squawk}" : null].filter(s => s != null && s != ""), " · "))
+        style: small
+        font: mono
+        maxLines: 1
+      }
+
+      Row {
+        gap: 6
+        Stat { label: "altitude"; value: (imp ? fmtNum(round(p.altFt / 100) * 100) + " ft" : fmtNum(round(p.altFt * 0.3048 / 10) * 10) + " m") }
+        Stat { label: "speed"; value: "${round(p.kt)} kt · " + (imp ? "${round(p.kt * 1.15078)} mph" : "${round(p.kt * 1.852)} km/h") }
+      }
+      Row {
+        gap: 6
+        Stat { label: "heading"; value: "${(round(p.track) % 360 + 360) % 360}°" }
+        Stat { label: "climb"; value: abs(p.vs) < 100 ? "level" : "${p.vs > 0 ? "↑" : "↓"} " + (imp ? "${fmtNum(abs(round(p.vs / 10) * 10))} ft/min" : "${fixed(abs(p.vs) * 0.00508, 1)} m/s") }
+        Stat { label: "from you"; value: (imp ? fmtNum(sqrt(pow((p.la - lat) * 111.2, 2) + pow((p.lo - lon) * 111.32 * cos(rad(lat)), 2)) / 1.609344) + " mi" : fmtNum(sqrt(pow((p.la - lat) * 111.2, 2) + pow((p.lo - lon) * 111.32 * cos(rad(lat)), 2))) + " km") }
+      }
+      if p.ago > 120 {
+        Text { text: "estimated · last seen ${round(p.ago / 60)} min ago" + (p.dest != "" ? " · ${imp ? fmtNum(p.toGo / 1.609344) + " mi" : fmtNum(p.toGo) + " km"} to ${p.guess ? "≈ " : ""}${p.dest}" : ""); style: small; font: mono; color: yellow; maxLines: 1 }
+      }
+      if !startsWith(p.id, "w-") && !startsWith(p.id, "tko-") { Text { text: "open on adsb.lol ↗"; style: small; font: mono; color: accent; onTap: url("https://globe.adsb.lol/?icao=${enc(p.id)}") } }
+    }
+  }
+}

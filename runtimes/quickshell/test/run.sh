@@ -14,6 +14,9 @@
 # and `owl check` and Owl.js must accept and reject the same files: those, and
 # cases/*.owl, small files that each pass or fail one rule.
 #
+# replay.js takes every file through made-up changes, and the lets Owl.js keeps between them must give what
+# working them all out again does.
+#
 # On a Mac it also runs walk.js in JavaScriptCore, through ../../swiftui's owl-walk,
 # since the SwiftUI runtime runs this same Owl.js there.
 #
@@ -114,6 +117,14 @@ done
 for w in "${widgets[@]}"; do
   check "$(basename "$(dirname "$w")") without data" "$w" "$here/base.fixture.json"
 done
+
+# What Owl.js keeps between changes is what it would work out afresh: lets.owl long, for each thing a let can be
+# made from, and every store file through a few dozen changes.
+node "$here/replay.js" "$owl" --steps 400 "$here/lets.owl" || failed=1
+node "$here/replay.js" "$owl" "$here/edge.owl" "${widgets[@]}" || failed=1
+
+# What a frame may cost, which the jar, that draws nothing itself, can't be asked.
+node "$here/limits.js" "$owl" || failed=1
 
 # Accepted and rejected alike, with the same message at the same place.
 mine=$(node -e '

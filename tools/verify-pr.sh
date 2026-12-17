@@ -20,6 +20,11 @@ head=$(git rev-parse "refs/verify/pr-$pr")
 base=$(git merge-base "${BASE:-origin/main}" "$head")
 login=$(echo "${LOGIN:-$(gh pr view "$pr" --json author --jq .author.login)}" | tr 'A-Z' 'a-z')
 role=${ROLE:-$(gh api "repos/{owner}/{repo}/pulls/$pr" --jq .author_association)}
+# Accounts renamed on GitHub keep the folder they had: the launcher tracks installs by <author>/<name>.
+case "$login" in
+  sittingonagate) former=aypex-agent ;;
+  *) former="" ;;
+esac
 trusted() { [ "$role" = OWNER ] || [ "$role" = MEMBER ]; }
 
 echo "pull request #$pr at $head, by @$login ($role)" >&2
@@ -41,7 +46,7 @@ while read -r f; do
   esac
   top=$(echo "$f" | cut -d/ -f1)
   author=$(echo "$f" | cut -d/ -f2)
-  if [ "$author" != "$login" ] && ! trusted; then
+  if [ "$author" != "$login" ] && [ "$author" != "$former" ] && ! trusted; then
     fail "$f" "$top/$author/ belongs to @$author; put yours under $top/$login/"
   fi
   folders="$folders $(echo "$f" | cut -d/ -f1-3)"
