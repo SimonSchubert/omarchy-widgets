@@ -6,12 +6,14 @@ widget "radio player" {
   // A pixel leopard cat in headphones dances while the radio plays, in the style of the station's
   // genre (its tags and name): party (dance, house, pop…) jumps with paws up and sunglasses on,
   // rock headbangs with horns, chill (lofi, jazz, ambient…) sways with eyes shut, anything else
-  // grooves. Paused it sits and looks; stopped it sleeps. It only moves while music plays.
-  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.0.2"; license: "MIT"; category: "media" }
+  // grooves. Paused it sits and looks; stopped it sleeps, its tail twitching now and then.
+  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.0.3"; license: "MIT"; category: "media" }
   size: 5x2
   minSize: 4x2
   padding: [8, 8]
-  fps: modes.saver ? 6 : 12
+  // The tile always reads `time` (the tail twitches now and then), so the dance starts as soon as
+  // play is pressed on the tile; 1 frame a second is enough while the cat rests.
+  fps: moving ? (modes.saver ? 6 : 12) : 1
   requires { pacman: ["mpv", "socat", "jq"] }
   onTap: screen()
 
@@ -128,8 +130,9 @@ widget "radio player" {
     end
     mp.register_event("shutdown", function() cancel(); write(true) end)
     LUA
-    resume=false
+    resume=false; fails=0
     while :; do
+      started=$(date +%s)
       rm -f "$S"
       vol=$(jq -r '.volume // 70' "$D/status.json" 2>/dev/null); [ -z "$vol" ] && vol=70
       if $resume; then
@@ -144,7 +147,11 @@ widget "radio player" {
           --msg-level=all=error --term-osd-bar=no
       # Still playing when mpv went away (it crashed or was killed)? Then the next mpv resumes the station.
       [ "$(jq -r '.idle == false and .pause != true' "$D/status.json" 2>/dev/null)" = true ] && resume=true || resume=false
-      rm -f "$S"; echo "radio: mpv stopped, restarting"; sleep 2
+      # An mpv that dies within 10 s again and again (no audio server, broken install) is restarted
+      # ever more slowly, up to every 60 s, so it can't spin and drain the battery.
+      if [ $(( $(date +%s) - started )) -lt 10 ]; then fails=$(( fails + 1 )); else fails=0; fi
+      delay=$(( fails < 5 ? 2 * (1 << fails) : 60 )); [ "$delay" -gt 60 ] && delay=60
+      rm -f "$S"; echo "radio: mpv stopped, restarting in ${delay}s"; sleep "$delay"
     done
   """
   // What the buttons run: `bash -c ctl radio play <url> <name> <favicon> <genre>`, toggle, stop, vol <0-100>.
@@ -170,12 +177,16 @@ widget "radio player" {
   let paused = playing && status.pause == true
   let moving = playing && !paused && status.buffering != true
   let asleep = !playing
-  let vol = status.volume ?? 70
+  // The volume the finger left the slider at, shown until mpv reports it back, so the slider
+  // doesn't jump back to the old value meanwhile.
+  state volPick = null
+  on status.volume { volPick = null }
+  let vol = volPick ?? status.volume ?? 70
 
   // Stations for the screen: the most liked ones, or those whose name matches the search.
   state query = "" persist
   state custom = ""
-  source rb = http("https://de1.api.radio-browser.info/json/stations/search?hidebroken=true&limit=60&reverse=true&order=votes&name=${enc(query)}") every 1h json timeout 20s status
+  source rb = http("https://all.api.radio-browser.info/json/stations/search?hidebroken=true&limit=60&reverse=true&order=votes&name=${enc(query)}") every 1h json timeout 20s status
   let stations = values(groupBy((rb != null && rb.ok ? rb.out : []).filter(s => trim(s.name ?? "") != ""), s => lower(trim(s.name)))).map(g => g[0])
     .map(s => {name: trim(s.name), url: s.url_resolved || s.url, favicon: s.favicon ?? "", genre: s.tags ?? "", info: join([s.countrycode, s.bitrate > 0 ? "${s.bitrate} kbps" : "", replace(take(s.tags ?? "", 48), ",", ", ")].filter(x => x != "" && x != null), " · ")})
 
@@ -230,8 +241,7 @@ kkk.
       let p = max(2, floor(min(width / 22, height / 21)))
       let x0 = floor((width - 18 * p) / 2 / p) * p
       let y0 = floor((height - 19 * p) / 2 / p) * p + p
-      // Only while music plays does anything here read `time`, so a sleeping cat costs no frames.
-      let t = moving ? time : 0
+      let t = time
       let b = t * bpm / 60
       let beat = floor(b) % 2
       let jump = moving && style == "party" ? -round(abs(sin(3.14159 * b)) * 2) * p
@@ -243,7 +253,7 @@ kkk.
       let bodyDx = moving && style == "chill" ? round(sin(t * 1.4) * 0.5) * p : 0
       let leftUp = moving && (style == "party" ? beat == 0 : style == "groove" ? floor(b / 2) % 2 == 0 : false)
       let rightUp = moving && (style == "party" ? beat == 1 : style == "rock" ? true : style == "groove" ? floor(b / 2) % 2 == 1 : false)
-      let sway = moving ? round(sin(t * (style == "chill" ? 2 : 6))) * p : 0
+      let sway = moving ? round(sin(t * (style == "chill" ? 2 : 6))) * p : (floor(t / 4) % 3 == 0 ? p : 0)
       let hx = x0 + p + headDx
       let hy = y0 + p + jump + headDy
       let bx = x0 + 2 * p + bodyDx
@@ -367,10 +377,10 @@ kkk.
           Box {
             width: 34; height: 34; radius: 10; background: surface; align: center
             onTap: screen()
+            // The letter lies under the logo, so a logo that won't load leaves the letter showing.
+            Text { text: upper(take(station.name ?? "", 1)); bold: true; color: accent; align: center }
             if startsWith(station.favicon ?? "", "https://") {
               Image { src: station.favicon; width: 34; height: 34; radius: 10; fit: cover }
-            } else {
-              Text { text: upper(take(station.name ?? "", 1)); bold: true; color: accent; align: center }
             }
           }
         }
@@ -378,7 +388,7 @@ kkk.
       Row {
         gap: 6; align: center
         Image { src: icVol; tint: muted; width: 16; height: 16 }
-        Slider { value: vol; min: 0; max: 100; step: 5; weight: 1; height: 26; color: accent; onChange: run("bash -c ${sh(ctl)} radio vol ${int(value)}") }
+        Slider { value: vol; min: 0; max: 100; step: 5; weight: 1; height: 26; color: accent; onChange: { volPick = int(value); run("bash -c ${sh(ctl)} radio vol ${int(value)}") } }
         Text { text: "${vol}%"; style: small; color: muted; width: 36; align: end }
       }
     }
@@ -406,10 +416,9 @@ kkk.
             onTap: run("bash -c ${sh(ctl)} radio play ${sh(s.url)} ${sh(s.name)} ${sh(s.favicon)} ${sh(s.genre)}")
             Box {
               width: 44; height: 44; radius: 10; background: surface; align: center
+              Text { text: upper(take(s.name, 1)); bold: true; color: accent; align: center }
               if startsWith(s.favicon, "https://") {
                 Image { src: s.favicon; width: 44; height: 44; radius: 10; fit: cover }
-              } else {
-                Text { text: upper(take(s.name, 1)); bold: true; color: accent; align: center }
               }
             }
             Column {
