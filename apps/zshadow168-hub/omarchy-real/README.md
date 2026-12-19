@@ -44,6 +44,21 @@ if you need to override the defaults.
 Packages declared in `requires`: `util-linux` provides `setsid` and `flock`;
 `socat` reads Hyprland's event socket for `input-refresh.sh`.
 
+## Omarchy 4.0 or 4.6
+
+The app's version choice (persisted, default 4.6) decides which install the
+launch and screensaver buttons use, by setting `OMARCHY_REAL_PREFIX` for
+`session.sh` and `screensaver.sh` (the nested Hyprland, its config loader and
+`input-refresh.sh` follow the same variable):
+
+- **Omarchy 4.6**: `/opt/omarchy-real` — a full install root with `bin/` and
+  `share/omarchy/`.
+- **Omarchy 4.0**: `~/.local/share/omarchy-real` — the install root the
+  recipe below builds into.
+
+The compositor status row checks the chosen root. Exporting
+`OMARCHY_REAL_PREFIX` yourself still works when running the scripts by hand.
+
 ## Getting the nested-capable Hyprland
 
 Arch's packaged `hyprland` cannot be used here: under omalauncher/proot
