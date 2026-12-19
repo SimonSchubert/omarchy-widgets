@@ -1,13 +1,13 @@
 widget "radio player" {
   // Internet radio with a dancing cat. mpv plays in this tile's Terminal, 1 dp tall and out of
-  // sight, and keeps playing while its page is off screen. Tap the cat or the station to pick one
+  // sight, and keeps playing while its page is off screen; a station that drops is reconnected. Tap the cat or the station to pick one
   // from Radio Browser (radio-browser.info) or play any stream URL.
   //
   // A pixel leopard cat in headphones dances while the radio plays, in the style of the station's
   // genre (its tags and name): party (dance, house, pop…) jumps with paws up and sunglasses on,
   // rock headbangs with horns, chill (lofi, jazz, ambient…) sways with eyes shut, anything else
   // grooves. Paused it sits and looks; stopped it sleeps. It only moves while music plays.
-  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.0.1"; license: "MIT"; category: "media" }
+  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.0.2"; license: "MIT"; category: "media" }
   size: 5x2
   minSize: 4x2
   padding: [8, 8]
@@ -21,6 +21,7 @@ widget "radio player" {
       pick: "tap to pick a station"
       asleep: "the cat is asleep · radio off"
       buffering: "buffering…"
+      retry: "connection lost · reconnecting…"
       paused: "paused"
       onAir: "on air"
       search: "search stations…"
@@ -38,43 +39,112 @@ widget "radio player" {
   asset icStop = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3QgeD0iNS41IiB5PSI1LjUiIHdpZHRoPSIxMyIgaGVpZ2h0PSIxMyIgcng9IjIuNSIgZmlsbD0iI2ZmZmZmZiIvPjwvc3ZnPg=="
   asset icVol = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZD0iTTMgOS41aDMuNUwxMSA1LjV2MTNsLTQuNS00SDN6IiBmaWxsPSIjZmZmZmZmIi8+PHBhdGggZD0iTTE0LjUgOC41YTUgNSAwIDAgMSAwIDdNMTcuNSA1LjVhOS41IDkuNSAwIDAgMSAwIDEzIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PC9zdmc+"
 
-  // The engine, run by the Terminal below: mpv waits for stations on a socket, and mpv's own
-  // property events are written to status.json for this tile. If mpv ends while playing, it comes back
-  // and plays the station again; a fresh start (the phone or launcher restarted) stays quiet.
+  // The engine, run by the Terminal below: mpv waits for stations on a socket. A small Lua script in
+  // mpv writes its state to status.json whenever it changes, and keeps a station going: when the
+  // stream drops (network lost, a station hiccup) or stays stuck buffering, it loads the station again,
+  // waiting longer each try, for about 20 minutes. If mpv itself ends while playing, it comes back and
+  // plays the station again; a fresh start (the phone or launcher restarted) stays quiet.
   let engine = """
     D="$HOME/.cache/radio-player"; S="$D/mpv.sock"; mkdir -p "$D"
     ipc() { printf '%s\n' "$1" | socat -t 2 - "UNIX-CONNECT:$S" 2>/dev/null; }
     alive() { [ -S "$S" ] && ipc '{"command":["get_property","idle-active"]}' | grep -q '"error":"success"'; }
     while alive; do echo "radio: another engine is playing; waiting"; sleep 10; done
-    again=
+    # Nothing plays yet: don't let the tile show what played before the restart.
+    if [ -s "$D/status.json" ]; then
+      jq -c '.idle = true | .retry = false' "$D/status.json" > "$D/status.tmp" 2>/dev/null && mv "$D/status.tmp" "$D/status.json"
+    fi
+    cat > "$D/radio.lua" <<'LUA'
+    local utils = require 'mp.utils'
+    local dir = os.getenv("HOME") .. "/.cache/radio-player/"
+    local pending, retry_timer, stall_timer, tries, loaded_at = false, nil, nil, 0, 0
+    local MAX_TRIES = 40
+    local function write(idle_override)
+      pending = false
+      local s = {
+        idle = idle_override or mp.get_property_bool("idle-active", true),
+        pause = mp.get_property_bool("pause", false),
+        buffering = mp.get_property_bool("paused-for-cache", false),
+        volume = math.floor(mp.get_property_number("volume", 70) + 0.5),
+        title = mp.get_property("metadata/by-key/icy-title", ""),
+        retry = retry_timer ~= nil and not idle_override,
+      }
+      local f = io.open(dir .. "status.tmp", "w")
+      if f then f:write(utils.format_json(s), "\n"); f:close(); os.rename(dir .. "status.tmp", dir .. "status.json") end
+    end
+    local function schedule()
+      if not pending then pending = true; mp.add_timeout(0.3, function() write() end) end
+    end
+    local function station_url()
+      local f = io.open(dir .. "station.json", "r")
+      if not f then return nil end
+      local st = utils.parse_json(f:read("*a") or "")
+      f:close()
+      if st and type(st.url) == "string" and st.url ~= "" then return st.url end
+    end
+    local function cancel()
+      if retry_timer then retry_timer:kill(); retry_timer = nil end
+      if stall_timer then stall_timer:kill(); stall_timer = nil end
+    end
+    local function reconnect()
+      local url = station_url()
+      if not url then return end
+      if os.time() - loaded_at > 60 then tries = 0 end
+      tries = tries + 1
+      if tries > MAX_TRIES then tries = 0; cancel(); schedule(); return end
+      if retry_timer then retry_timer:kill() end
+      retry_timer = mp.add_timeout(math.min(2 * 2 ^ (tries - 1), 30), function()
+        retry_timer = nil
+        mp.commandv("loadfile", url, "replace")
+        mp.set_property_bool("pause", false)
+      end)
+      schedule()
+    end
+    mp.register_event("end-file", function(e)
+      if stall_timer then stall_timer:kill(); stall_timer = nil end
+      if e.reason ~= "eof" and e.reason ~= "error" then return end
+      mp.add_timeout(0.5, function()
+        if mp.get_property_bool("idle-active", false) then reconnect() end
+      end)
+    end)
+    mp.register_event("start-file", function()
+      if retry_timer then retry_timer:kill(); retry_timer = nil end
+    end)
+    mp.register_event("file-loaded", function() loaded_at = os.time() end)
+    mp.observe_property("paused-for-cache", "bool", function(_, buffering)
+      if stall_timer then stall_timer:kill(); stall_timer = nil end
+      if buffering then
+        stall_timer = mp.add_timeout(30, function()
+          stall_timer = nil
+          if mp.get_property_bool("paused-for-cache", false) and not mp.get_property_bool("pause", false) then
+            mp.command("stop")
+            reconnect()
+          end
+        end)
+      end
+    end)
+    mp.register_script_message("radio-cancel", function() cancel(); tries = 0; schedule() end)
+    for _, p in ipairs({ "idle-active", "pause", "paused-for-cache", "volume", "metadata" }) do
+      mp.observe_property(p, "native", schedule)
+    end
+    mp.register_event("shutdown", function() cancel(); write(true) end)
+    LUA
+    resume=false
     while :; do
       rm -f "$S"
       vol=$(jq -r '.volume // 70' "$D/status.json" 2>/dev/null); [ -z "$vol" ] && vol=70
-      resume=false; [ -n "$again" ] && resume=$(jq -r '.idle == false and .pause != true' "$D/status.json" 2>/dev/null)
-      again=1
-      (
-        for _ in $(seq 40); do sleep 0.5; alive && break; done
-        url=$(jq -r '.url // empty' "$D/station.json" 2>/dev/null)
-        if [ "$resume" = true ] && [ -n "$url" ]; then
-          ipc "$(jq -cn --arg u "$url" '{command:["loadfile",$u,"replace"]}')" >/dev/null
-        fi
-        { for p in idle-active pause paused-for-cache volume metadata/by-key/icy-title; do
-            printf '{"command":["observe_property",1,"%s"]}\n' "$p"
-          done
-          while [ -S "$S" ]; do sleep 5; done
-        } | socat - "UNIX-CONNECT:$S" 2>/dev/null \
-          | jq -cn --unbuffered 'foreach (inputs | select(.event == "property-change")) as $e ({};
-              .[$e.name] = $e.data;
-              {idle: (if has("idle-active") then .["idle-active"] != false else true end), pause: (.pause // false), buffering: (.["paused-for-cache"] // false),
-               volume: ((.volume // 70) | round), title: (.["metadata/by-key/icy-title"] // "")})' \
-          | while IFS= read -r line; do printf '%s\n' "$line" > "$D/status.tmp" && mv "$D/status.tmp" "$D/status.json"; done
-      ) &
+      if $resume; then
+        ( for _ in $(seq 40); do sleep 0.5; alive && break; done
+          url=$(jq -r '.url // empty' "$D/station.json" 2>/dev/null)
+          [ -n "$url" ] && ipc "$(jq -cn --arg u "$url" '{command:["loadfile",$u,"replace"]}')" >/dev/null ) &
+      fi
       printf '\033[2J\033[H radio engine · tap the radio tile to choose a station\n'
-      mpv --idle=yes --no-video --vid=no --force-window=no --input-ipc-server="$S" \
+      mpv --idle=yes --no-video --vid=no --force-window=no --input-ipc-server="$S" --script="$D/radio.lua" \
           --volume="$vol" --cache=yes --demuxer-max-bytes=4MiB --demuxer-readahead-secs=20 \
-          --network-timeout=20 --stream-lavf-o=reconnect_streamed=1,reconnect_delay_max=10 \
+          --network-timeout=20 --stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=10 \
           --msg-level=all=error --term-osd-bar=no
-      rm -f "$S"; echo "radio: mpv stopped, restarting"; sleep 6
+      # Still playing when mpv went away (it crashed or was killed)? Then the next mpv resumes the station.
+      [ "$(jq -r '.idle == false and .pause != true' "$D/status.json" 2>/dev/null)" = true ] && resume=true || resume=false
+      rm -f "$S"; echo "radio: mpv stopped, restarting"; sleep 2
     done
   """
   // What the buttons run: `bash -c ctl radio play <url> <name> <favicon> <genre>`, toggle, stop, vol <0-100>.
@@ -87,8 +157,9 @@ widget "radio player" {
             load "$2" ;;
       toggle) if [ "$(jq -r '.idle' "$D/status.json" 2>/dev/null)" = false ]; then ipc '{"command":["cycle","pause"]}'
               else url=$(jq -r '.url // empty' "$D/station.json" 2>/dev/null); [ -n "$url" ] && load "$url"; fi ;;
-      stop) ipc '{"command":["stop"]}' ;;
-      vol) ipc "{\"command\":[\"set_property\",\"volume\",$(( ${2:-70} + 0 ))]}" ;;
+      stop) ipc '{"command":["script-message","radio-cancel"]}'; ipc '{"command":["stop"]}' ;;
+      vol) v=${2:-70}; case "$v" in ''|*[!0-9]*) exit 2 ;; esac; [ "$v" -gt 100 ] && v=100
+           ipc "{\"command\":[\"set_property\",\"volume\",$v]}" ;;
     esac
   """
 
@@ -269,6 +340,7 @@ kkk.
         Text {
           style: small; color: moving ? accent : muted; maxLines: 2
           text: station == null || station.url == null ? str.pick
+            : status.retry == true ? str.retry
             : !playing ? str.asleep
             : status.buffering ? str.buffering
             : paused ? str.paused
