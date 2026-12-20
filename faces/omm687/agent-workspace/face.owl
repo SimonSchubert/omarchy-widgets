@@ -6,7 +6,7 @@ face "agent-workspace" {
   // keeps it alive in the background, and Stop ends it. Sans carries the
   // structure, mono only the data.
 
-    meta { owl: 29; description: "An opencode workspace: service, sessions, plugins, agents, skills, models, usage and config files, with service start and stop, plugin and skill management, and a session one tap away."; version: "1.4.5"; license: "MIT"; category: "dev" }
+    meta { owl: 29; description: "An opencode workspace: service, sessions, plugins, agents, skills, models, usage and config files, with service start and stop, plugin and skill management, and a session one tap away."; version: "1.4.6"; license: "MIT"; category: "dev" }
 
 
   requires { pacman: ["opencode", "python", "findutils"] }
@@ -88,11 +88,13 @@ face "agent-workspace" {
   down.
   '''
 
+  import base64
   import json
   import os
   import re
   import subprocess
   import time
+  import urllib.request
 
   HOME = os.path.expanduser("~")
   CFG = os.path.join(HOME, ".config", "opencode")
@@ -151,6 +153,28 @@ face "agent-workspace" {
       return os.path.join(state, "opencode", "service.json")
 
 
+  def service_ready(svc):
+      '''True when the service answers HTTP 200 on /api/info.
+
+      A CLI call during shutdown would wake a fresh service, so a live pid is
+      not enough: the server must still answer.
+      '''
+      url = str(svc.get("url", "") or "").strip().rstrip("/")
+      if not url:
+          return False
+      auth = base64.b64encode(
+          ("opencode:" + str(svc.get("password", "") or "")).encode()
+      ).decode()
+      req = urllib.request.Request(
+          url + "/api/info", headers={"Authorization": "Basic " + auth}
+      )
+      try:
+          with urllib.request.urlopen(req, timeout=1.5) as resp:
+              return resp.status == 200
+      except Exception:
+          return False
+
+
   def service():
       svc = read_json(state_file())
       url = str(svc.get("url", "") or "").strip()
@@ -162,7 +186,7 @@ face "agent-workspace" {
           with open("/proc/%d/cmdline" % pid, "rb") as f:
               cmdline = f.read()
           if b"serve" in cmdline and b"--service" in cmdline:
-              return url
+              return url if service_ready(svc) else ""
       except Exception:
           pass
       return ""
@@ -1302,47 +1326,66 @@ face "agent-workspace" {
   // the service only when its process is up, so a stopped service stays
   // stopped instead of being woken by a poll.
   let activePy = """
-  import json, os, subprocess
-
-  def run(cmd, timeout=6):
-      try:
-          return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout).stdout
-      except Exception:
-          return ""
+  import base64, json, os, urllib.request
 
   state = os.path.expanduser(
       os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
   )
   svcfile = os.path.join(state, "opencode", "service.json")
 
-  def service_up():
+  def service():
+      # Returns the state record only while the service process is alive and
+      # has not started shutting down: /api/info must still answer 200.
       try:
           with open(svcfile, encoding="utf-8") as f:
               svc = json.load(f)
           pid = svc.get("pid")
-          if not isinstance(pid, int) or pid <= 1:
-              return False
+          url = str(svc.get("url", "") or "").strip()
+          if not url or not isinstance(pid, int) or pid <= 1:
+              return None
           os.kill(pid, 0)
           with open("/proc/%d/cmdline" % pid, "rb") as f:
               cmdline = f.read()
-          return b"serve" in cmdline and b"--service" in cmdline
+          if b"serve" not in cmdline or b"--service" not in cmdline:
+              return None
+          return svc
       except Exception:
-          return False
+          return None
+
+  def get(svc, path):
+      # Direct HTTP, never the opencode CLI: a CLI call would wake a stopped
+      # service, and during shutdown this poll must not start a new one.
+      auth = base64.b64encode(
+          ("opencode:" + str(svc.get("password", "") or "")).encode()
+      ).decode()
+      req = urllib.request.Request(
+          svc["url"].strip().rstrip("/") + path,
+          headers={"Authorization": "Basic " + auth},
+      )
+      with urllib.request.urlopen(req, timeout=4) as resp:
+          return json.loads(resp.read().decode("utf-8"))
 
   out = {"ok": False, "ids": [], "count": 0}
-  if service_up():
+  svc = service()
+  if svc:
       try:
-          data = json.loads(run("opencode api GET /api/session/active", 6) or "{}")
+          info = get(svc, "/api/info")
       except Exception:
-          data = {}
-      ids = sorted((data.get("data") or {}).keys()) if isinstance(data, dict) else []
-      out = {"ok": True, "ids": ids, "count": len(ids)}
+          info = None
+      if isinstance(info, dict):
+          try:
+              data = get(svc, "/api/session/active")
+          except Exception:
+              data = None
+          if isinstance(data, dict):
+              ids = sorted((data.get("data") or {}).keys())
+              out = {"ok": True, "ids": ids, "count": len(ids)}
   print(json.dumps(out))
   """
   // Cached session list: same file as the workspace cache, so a managed
   // change or a session delete clears it and the next refresh reads fresh.
   let sessPy = """
-  import json, os, subprocess, sys, time
+  import base64, json, os, subprocess, sys, time, urllib.request
 
   home = os.path.expanduser("~")
   cache_dir = os.path.expanduser(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"))
@@ -1363,16 +1406,29 @@ face "agent-workspace" {
   svcfile = os.path.join(state, "opencode", "service.json")
 
   def service_up():
+      # A live pid is not enough: during shutdown the service still has a pid
+      # for a moment, and a CLI call then would wake a fresh one. Require
+      # /api/info to answer 200 first.
       try:
           with open(svcfile, encoding="utf-8") as f:
               svc = json.load(f)
           pid = svc.get("pid")
-          if not isinstance(pid, int) or pid <= 1:
+          url = str(svc.get("url", "") or "").strip().rstrip("/")
+          if not url or not isinstance(pid, int) or pid <= 1:
               return False
           os.kill(pid, 0)
           with open("/proc/%d/cmdline" % pid, "rb") as f:
               cmdline = f.read()
-          return b"serve" in cmdline and b"--service" in cmdline
+          if b"serve" not in cmdline or b"--service" not in cmdline:
+              return False
+          auth = base64.b64encode(
+              ("opencode:" + str(svc.get("password", "") or "")).encode()
+          ).decode()
+          req = urllib.request.Request(
+              url + "/api/info", headers={"Authorization": "Basic " + auth}
+          )
+          with urllib.request.urlopen(req, timeout=1.5) as resp:
+              return resp.status == 200
       except Exception:
           return False
 
