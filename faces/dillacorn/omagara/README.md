@@ -1,4 +1,10 @@
-# Omagara v2.2.0
+# Omagara v2.2.1
+
+## v2.2.1 changes
+
+- **Bubble borders:** ON by default. Toggle under **Settings → Appearance**; existing explicit choices are preserved.
+
+- **Native scrolling (beta):** An optional, experimental browser that renders the app list in the engine's native lazy Column for display-rate momentum, overscroll and virtualization, with the alphabet worm jumping to a letter (`scroll: n`). OFF by default — enable under **Settings → Appearance → Native scrolling (beta)**. While ON, app reorder, static step scrolling and letter previews remain on the classic path, and the worm jumps instead of tracking free scrolling because the engine exposes neither instant scroll-to-item positioning nor scroll-position feedback (requested upstream: SimonSchubert/omalauncher#589). Classic scrolling stays available as the fallback, and all existing preferences and settings backups are unaffected. Worm jumps require Omalauncher 1.18+.
 
 ## v2.2.0 changes: Search destinations
 
