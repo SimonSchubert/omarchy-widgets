@@ -1,6 +1,6 @@
-# copland-clock
+# signal-clock
 
-Copland OS // NAVI terminal clock widget for Omalauncher.
+Signal OS // oscilloscope terminal clock & lyric waveform widget for Omalauncher.
 
 ## Optional live audio visualizer
 
