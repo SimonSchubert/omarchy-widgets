@@ -2,12 +2,11 @@ app "Wi-Fi скан" {
   meta {
     owl: 17
     description: "Wi-Fi scanner: finds devices, follows router and provider chains, identifies devices, and full-scans all TCP ports of any device on tap"
-    version: "1.0.0"
+    version: "1.1.0"
     license: "MIT"
     category: "system"
   }
-
-  requires { pacman: ["python", "python-zeroconf", "python-cryptography", "iproute2"] }
+  requires { pacman: ["python", "python-zeroconf", "python-cryptography", "iproute2", "openssh"] }
 
   state selected = ""
   state deep_ip = ""
@@ -20,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import struct
@@ -35,6 +35,23 @@ try:
 except Exception:
     pass
 CACHE_FILE = os.path.join(BASE, 'cache.json')
+PROGRESS_FILE = os.path.join(BASE, 'progress.json')
+
+
+def write_progress(ip, stage, current, scanned, total=65535):
+    try:
+        with open(PROGRESS_FILE, 'w', encoding='utf-8') as f:
+            json.dump({
+                'ip': ip,
+                'stage': stage,
+                'current': current,
+                'scanned': scanned,
+                'total': total,
+                'percent': round(scanned * 100.0 / total),
+                'updated': time.strftime('%H:%M:%S'),
+            }, f, ensure_ascii=False)
+    except Exception:
+        pass
 GENERIC_TITLES = {
     'Яндекс Станция', 'Tuya устройство', 'Android-телефон',
     'Устройство в сети', 'Веб-устройство', 'Устройство с SSH',
@@ -42,12 +59,12 @@ GENERIC_TITLES = {
 
 PORT_NAMES = {
     21: 'FTP', 22: 'SSH', 23: 'Telnet', 25: 'SMTP', 53: 'DNS', 80: 'HTTP',
-    81: 'HTTP', 110: 'POP3', 111: 'rpcbind', 139: 'NetBIOS', 143: 'IMAP',
+    81: 'HTTP', 110: 'POP3', 111: 'rpcbind', 135: 'MSRPC', 139: 'NetBIOS', 143: 'IMAP',
     443: 'HTTPS', 445: 'SMB', 548: 'AFP', 554: 'RTSP', 631: 'IPP',
     993: 'IMAPS', 995: 'POP3S', 1883: 'MQTT', 1884: 'MQTT',
     1961: 'YandexIO', 2049: 'NFS', 3000: 'HTTP', 3306: 'MySQL',
     3389: 'RDP', 4357: '?', 5000: 'HTTP', 5081: 'YandexIO',
-    5355: 'LLMNR', 5357: 'WSD', 5432: 'PostgreSQL', 5555: 'ADB',
+    5040: 'Windows', 5355: 'LLMNR', 5357: 'WSD', 5432: 'PostgreSQL', 5555: 'ADB', 5985: 'WinRM', 7680: 'Windows',
     6053: 'ESPHome', 6379: 'Redis', 6668: 'Tuya', 7447: 'YandexIO',
     7638: 'SLZB', 7681: 'ttyd', 8000: 'HTTP', 8080: 'HTTP',
     8123: 'Home Assistant', 8124: '?', 8443: 'HTTPS', 8554: 'RTSP',
@@ -204,9 +221,10 @@ def get_wifi_info():
     return iface, ip, subnet, gateway, hosts
 
 
-async def _alive_probe(ip, timeout=0.35):
-    # A TCP SYN on port 80 gets an immediate RST/ACK from a live host and
-    # silence from an unused IP. ICMP sweep covers hosts that drop port 80.
+async def _alive_probe(ip, timeout=0.3):
+    # A TCP SYN gets an immediate RST/ACK from a live host and silence from an
+    # unused IP. If port 80 is filtered (common on Windows firewall), try a few
+    # other typical service ports in parallel.
     try:
         r, w = await asyncio.wait_for(asyncio.open_connection(ip, 80), timeout)
         w.close()
@@ -214,7 +232,62 @@ async def _alive_probe(ip, timeout=0.35):
     except (ConnectionRefusedError, ConnectionResetError):
         return True
     except Exception:
-        return False
+        pass
+
+    async def probe(port):
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(ip, port), 0.25)
+            w.close()
+            return True
+        except (ConnectionRefusedError, ConnectionResetError):
+            return True
+        except Exception:
+            return False
+
+    res = await asyncio.gather(*(probe(p) for p in (
+        443, 445, 139, 22, 3389, 8080, 135, 5357, 5040, 7680,
+        6668, 1961, 1883, 5555, 6053, 8000, 8443,
+    )), return_exceptions=True)
+    return any(x is True for x in res)
+
+
+def nbns_sweep(hosts, timeout=1.5):
+    import select
+    result = {}
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        q = struct.pack('!HHHHHH', 0x8a1b, 0, 1, 0, 0, 0) + \
+            b'\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00' + struct.pack('!HH', 0x0021, 1)
+        for ip in hosts:
+            try:
+                s.sendto(q, (ip, 137))
+            except Exception:
+                pass
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([s], [], [], max(0.0, end - time.time()))
+            if not r:
+                break
+            try:
+                data, addr = s.recvfrom(1024)
+            except Exception:
+                break
+            ip = addr[0]
+            if ip in result:
+                continue
+            names = []
+            for m in re.finditer(rb'([A-Za-z0-9_-]{2,15}) +', data[12:]):
+                nm = m.group(1).decode('ascii', 'ignore').strip()
+                if nm and nm.upper() not in ('WORKGROUP', 'MSBROWSE') and not nm.startswith('CK'):
+                    if nm not in names:
+                        names.append(nm)
+            if names:
+                result[ip] = names[0]
+        s.close()
+    except Exception:
+        pass
+    return result
 
 
 async def _alive_all(hosts):
@@ -611,6 +684,12 @@ def main():
     cache_meta = cache.get('__meta__') if isinstance(cache.get('__meta__'), dict) else {}
     cached_networks = cache_meta.get('networks') if isinstance(cache_meta.get('networks'), list) else []
     cached_router_wan = cache_meta.get('router_wan') if isinstance(cache_meta.get('router_wan'), dict) else {}
+    if cached_networks:
+        c0 = cached_networks[0] if isinstance(cached_networks[0], dict) else {}
+        if c0.get('subnet') != local_subnet or c0.get('gateway') != local_gateway:
+            cache_meta = {}
+            cached_networks = []
+            cached_router_wan = {}
 
     # Walk the router chain upwards while the router's WAN address is private.
     networks = []
@@ -693,15 +772,25 @@ def main():
     all_hosts = list(hosts)
     for n in networks[1:]:
         all_hosts += [n['base'] + str(i) for i in range(1, 255)]
+    nbns_result = {}
+    nbns_thread = threading.Thread(
+        target=lambda: nbns_result.update(nbns_sweep(all_hosts, 1.5)), daemon=True
+    )
+    nbns_thread.start()
     live = alive_scan(all_hosts)
     live.add(my_ip)
     live |= icmp_live
+    nbns_thread.join(timeout=3)
+    for nip in nbns_result:
+        live.add(nip)
     for n in networks:
         if n.get('gateway'):
             live.add(n['gateway'])
         # router WAN addresses belong to the routers themselves, not clients
         if n.get('wan_ip'):
             live.discard(n['wan_ip'])
+
+
 
     mdns_result = []
     tuya_result = {}
@@ -985,6 +1074,10 @@ def main():
         if kind == 'unknown':
             if 3389 in ports:
                 title, subtitle, kind, kind_label = 'Windows-ПК (RDP)', 'Открыт RDP (3389)', 'pc', 'ПК'
+            elif 445 in ports or 139 in ports:
+                title, subtitle, kind, kind_label = 'Windows-ПК (SMB)', 'Открыты SMB/NetBIOS (139/445)', 'pc', 'ПК'
+            elif 5357 in ports or 5040 in ports or 7680 in ports:
+                title, subtitle, kind, kind_label = 'Windows-ПК', 'Открыты службы Windows (5357/5040/7680)', 'pc', 'ПК'
             elif 5555 in ports:
                 title, subtitle, kind, kind_label = 'Android (ADB)', 'Открыт ADB (5555)', 'phone', 'телефон'
             elif 22 in ports:
@@ -1004,6 +1097,13 @@ def main():
         network_level = net_rec['level'] if net_rec else 0
         if network == 'upstream' and kind == 'unknown' and not subtitle:
             subtitle = 'Верхняя сеть %s' % network_subnet
+
+        nb_name = nbns_result.get(ip)
+        if nb_name and kind in ('unknown', 'pc'):
+            extra_sub = subtitle if subtitle and subtitle != 'Устройство в сети' else ''
+            title = nb_name
+            subtitle = 'Windows-ПК · NetBIOS' + ((' · ' + extra_sub) if extra_sub else '')
+            kind, kind_label = 'pc', 'ПК'
 
         # add mdns hostname into subtitle for unknown-ish devices
         if kind in ('unknown', 'web', 'service', 'router') and mdns_host and mdns_host not in subtitle:
@@ -1487,9 +1587,17 @@ def rdns_probe(ip):
 async def full_port_scan(ip, concurrency=600, timeout=0.35):
     found = []
     sem = asyncio.Semaphore(concurrency)
+    total = 65535
+    done = 0
+    started = 0
+    last = [0.0]
+    write_progress(ip, 'ports', 0, 0, total)
 
     async def one(p):
+        nonlocal done, started
         async with sem:
+            if p > started:
+                started = p
             try:
                 r, w = await asyncio.wait_for(asyncio.open_connection(ip, p), timeout)
                 found.append(p)
@@ -1499,13 +1607,43 @@ async def full_port_scan(ip, concurrency=600, timeout=0.35):
                     pass
             except Exception:
                 pass
+            done += 1
+            now = time.time()
+            if now - last[0] >= 0.2 or done == total:
+                last[0] = now
+                write_progress(ip, 'ports', started, done, total)
 
-    await asyncio.gather(*(one(p) for p in range(1, 65536)))
+    await asyncio.gather(*(one(p) for p in range(1, total + 1)))
+    write_progress(ip, 'ports', total, total, total)
     return sorted(set(found))
+
+
+def kill_previous_deep():
+    me = os.getpid()
+    try:
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit() or int(pid) == me:
+                continue
+            try:
+                raw = open('/proc/%s/cmdline' % pid, 'rb').read()
+            except Exception:
+                continue
+            parts = [p.decode('utf-8', 'replace') for p in raw.split(b'\0') if p]
+            if not parts:
+                continue
+            exe = os.path.basename(parts[0])
+            if exe.startswith('python') and any('scan.py' in p for p in parts) and '--deep' in parts:
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def deep_scan(ip):
     t0 = time.time()
+    kill_previous_deep()
     cache = load_cache()
     cached = cache.get(ip) if isinstance(cache, dict) else {}
     if not isinstance(cached, dict):
@@ -1525,6 +1663,7 @@ def deep_scan(ip):
     except Exception:
         pass
 
+    write_progress(ip, 'details', 65535, 65535, 65535)
     # run service discovery after the full port scan (less multicast packet loss)
     mdns_result = []
     tuya_result = {}
@@ -1584,9 +1723,9 @@ def deep_scan(ip):
         if retry:
             tuya = retry
         if not tuya:
-            tuya = {'id': '', 'product': '', 'version': '', 'note': 'Туя: порт 6668 открыт (локальный ID без ключа не получить)'}
+            tuya = {'id': '', 'product': '', 'version': '', 'note': 'Tuya: порт 6668 открыт (локальный ID без ключа не получить)'}
     if not tuya and 6668 in ports:
-        tuya = {'id': '', 'product': '', 'version': '', 'note': 'Туя: порт 6668 открыт (локальный ID без ключа не получить)'}
+        tuya = {'id': '', 'product': '', 'version': '', 'note': 'Tuya: порт 6668 открыт (локальный ID без ключа не получить)'}
 
     ssdp = next((x for x in ssdp_result if x), None)
     dns_name = rdns_probe(ip)
@@ -1613,6 +1752,7 @@ def deep_scan(ip):
         'dns_name': dns_name,
         'note': 'Полный скан 1–65535 TCP; MAC/производитель из proot недоступны.',
     }
+    write_progress(ip, 'done', 65535, 65535, 65535)
     print(json.dumps(out, ensure_ascii=False))
 
 
@@ -1634,14 +1774,17 @@ if __name__ == '__main__':
 
   source scan = cmd("python3 -c ${sh(scanCode)}") every 60s json timeout 30s status
   source detail = cmd("python3 -c ${sh(scanCode)} --deep ${sh(deep_ip)}") every 10m json timeout 150s status
+  source prog = file("~/.cache/omalauncher-wifi-scan/progress.json") json
 
   let data = scan != null && scan.ok ? scan.out : null
   let devices = data != null && data.devices != null ? data.devices : []
   let dout = detail != null && detail.ok && detail.out != null && detail.out.ip != null ? detail.out : null
+  let pdata = prog != null && prog.ip != null ? prog : null
 
   title: selected == "" ? "Wi-Fi скан" : selected == "__wall__" ? "Стена · провайдер" : (dout != null && dout.title != null ? dout.title : selected)
   back: selected != ""
   onBack: { selected = ""; deep_ip = "" }
+  when selected == "" { run("rm -f ~/.cache/omalauncher-wifi-scan/progress.json") }
   icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
     <rect width="256" height="256" rx="56" fill="#14263A"/>
     <circle cx="103" cy="103" r="66" fill="#0E1D2E" stroke="#57D7FF" stroke-width="16"/>
@@ -1951,6 +2094,10 @@ if __name__ == '__main__':
               padding: [10, 8]
               radius: 8 * corners
               background: alpha(foreground, 0.04)
+              let web_port = p.port == 80 || p.port == 81 || p.port == 443 || p.port == 8000 || p.port == 8080 || p.port == 8443 || (p.http != null && p.port != 1961 && p.port != 5081 && p.port != 7447)
+              let web_scheme = p.tls != null && p.http != null ? "https" : "http"
+              let is_ssh = p.port == 22
+              let is_rdp = p.port == 3389
               Row {
                 gap: 6
                 align: center
@@ -1984,15 +2131,56 @@ if __name__ == '__main__':
                   }
                 }
               }
+              Row {
+                gap: 6
+                wrap: true
+                if web_port {
+                  Button { text: "открыть"; onTap: url("${web_scheme}://${data.wall.router_ip}:${p.port}/") }
+                  Button { text: "копировать URL"; onTap: copy("${web_scheme}://${data.wall.router_ip}:${p.port}/") }
+                } else if is_ssh {
+                  Button { text: "ssh root"; onTap: terminal("ssh root@${sh(data.wall.router_ip)}") }
+                  Button { text: "ssh admin"; onTap: terminal("ssh admin@${sh(data.wall.router_ip)}") }
+                  Button { text: "копировать ssh"; onTap: copy("ssh root@${data.wall.router_ip}") }
+                } else if is_rdp {
+                  Button { text: "открыть RDP"; onTap: url("rdp://${data.wall.router_ip}:${p.port}") }
+                  Button { text: "копировать адрес"; onTap: copy("${data.wall.router_ip}:${p.port}") }
+                }
+                Button { text: "копировать IP:порт"; onTap: copy("${data.wall.router_ip}:${p.port}") }
+              }
             }
           }
         } else {
           Column {
-            gap: 2
+            gap: 4
             padding: [10, 8]
-            align: center
-            Text { text: "Полное сканирование ${data.wall.router_ip}…"; style: small; color: foreground; align: center }
-            Text { text: "проверяю все порты 1–65535, баннеры, TLS, HTTP — обычно 30–45 секунд"; style: small; color: muted; align: center; maxLines: 3 }
+            radius: 8 * corners
+            background: alpha(foreground, 0.04)
+            Text { text: "Полное сканирование ${data.wall.router_ip}…"; style: small; color: foreground; align: center; maxLines: 2 }
+            if pdata != null && pdata.stage != "done" {
+              if pdata.stage == "details" {
+                Text {
+                  text: pdata.ip == data.wall.router_ip ? "порты проверены · собираю баннеры, TLS, HTTP…" : "завершаю предыдущий скан ${pdata.ip}…"
+                  style: small
+                  color: muted
+                  align: center
+                  maxLines: 2
+                }
+              } else {
+                Text {
+                  text: pdata.ip == data.wall.router_ip ? "порт ${pdata.current} из ${pdata.total} · ${pdata.percent}%" : "сейчас идёт скан ${pdata.ip}: порт ${pdata.current} · ${pdata.percent}% · следующий начнётся после него"
+                  style: small
+                  color: muted
+                  font: mono
+                  align: center
+                  maxLines: 2
+                }
+              }
+              Progress { value: pdata.percent; max: 100; color: accent; height: 8 }
+            } else if pdata != null && pdata.ip == data.wall.router_ip && pdata.stage == "done" {
+              Text { text: "скан завершён · загружаю результат…"; style: small; color: muted; align: center; maxLines: 2 }
+            } else {
+              Text { text: "проверяю все порты 1–65535, баннеры, TLS, HTTP — обычно 30–45 секунд"; style: small; color: muted; align: center; maxLines: 3 }
+            }
           }
         }
 
@@ -2007,6 +2195,7 @@ if __name__ == '__main__':
       Row {
         gap: 8
         align: center
+        wrap: true
         Button { text: "← к списку"; onTap: { selected = ""; deep_ip = "" } }
         Button { text: "пересканировать"; onTap: refresh() }
       }
@@ -2043,6 +2232,15 @@ if __name__ == '__main__':
           padding: [10, 8]
           radius: 8 * corners
           background: alpha(foreground, 0.04)
+
+          let web_port = p.port == 80 || p.port == 81 || p.port == 443 || p.port == 3000 || p.port == 5000 || p.port == 7681 || p.port == 8000 || p.port == 8080 || p.port == 8123 || p.port == 8124 || p.port == 8443 || (p.http != null && p.port != 1961 && p.port != 5081 && p.port != 7447)
+          let web_scheme = p.tls != null && p.http != null ? "https" : "http"
+          let is_yandex = p.port == 1961 || p.port == 5081 || p.port == 7447
+          let is_tuya = p.port == 6668
+          let is_ssh = p.port == 22
+          let is_rdp = p.port == 3389
+          let is_mqtt = p.port == 1883 || p.port == 1884
+          let is_slzb = p.port == 7638
 
           Row {
             gap: 6
@@ -2091,6 +2289,46 @@ if __name__ == '__main__':
                 Text { text: p.http.preview; style: small; color: muted; maxLines: 2 }
               }
             }
+          }
+
+          if web_port {
+            Text {
+              text: p.port == 7681 ? "Веб-терминал ttyd: откроется в браузере (осторожно, это терминал)" : "Веб-интерфейс: можно открыть в браузере или скопировать ссылку"
+              style: small
+              color: muted
+              maxLines: 2
+            }
+          } else if is_ssh {
+            Text { text: "SSH: вход в терминал по логину/паролю (попробуй root или admin)"; style: small; color: muted; maxLines: 2 }
+          } else if is_rdp {
+            Text { text: "RDP: удалённый рабочий стол Windows (нужен RDP-клиент и логин)"; style: small; color: muted; maxLines: 2 }
+          } else if is_mqtt {
+            Text { text: "MQTT-брокер: подключение по mqtt:// (логин/пароль из настроек брокера)"; style: small; color: muted; maxLines: 2 }
+          } else if is_tuya {
+            Text { text: "Tuya local: для команд нужны device_id и local_key (ключ из Tuya Cloud API)"; style: small; color: muted; maxLines: 3 }
+          } else if is_yandex {
+            Text { text: "YandexIO: локальное управление станцией требует токен устройства из Яндекс-аккаунта"; style: small; color: muted; maxLines: 3 }
+          } else if is_slzb {
+            Text { text: "SLZB: порт Zigbee-координатора; настройка через веб-порт 80/81"; style: small; color: muted; maxLines: 2 }
+          }
+
+          Row {
+            gap: 6
+            wrap: true
+            if web_port {
+              Button { text: "открыть"; onTap: url("${web_scheme}://${dout.ip}:${p.port}/") }
+              Button { text: "копировать URL"; onTap: copy("${web_scheme}://${dout.ip}:${p.port}/") }
+            } else if is_ssh {
+              Button { text: "ssh root"; onTap: terminal("ssh root@${sh(dout.ip)}") }
+              Button { text: "ssh admin"; onTap: terminal("ssh admin@${sh(dout.ip)}") }
+              Button { text: "копировать ssh"; onTap: copy("ssh root@${dout.ip}") }
+            } else if is_rdp {
+              Button { text: "открыть RDP"; onTap: url("rdp://${dout.ip}:${p.port}") }
+              Button { text: "копировать адрес"; onTap: copy("${dout.ip}:${p.port}") }
+            } else if is_mqtt {
+              Button { text: "копировать MQTT"; onTap: copy("mqtt://${dout.ip}:${p.port}") }
+            }
+            Button { text: "копировать IP:порт"; onTap: copy("${dout.ip}:${p.port}") }
           }
         }
       }
@@ -2182,16 +2420,41 @@ if __name__ == '__main__':
         }
       } else {
         Column {
-          gap: 4
-          padding: [16, 12]
-          align: center
+          gap: 6
+          padding: [14, 10]
+          radius: 8 * corners
+          background: alpha(foreground, 0.04)
           Text { text: "Полное сканирование ${selected}…"; fontSize: 16; bold: true; align: center; maxLines: 2 }
-          Text {
-            text: "проверяю все порты 1–65535, баннеры, TLS, HTTP, mDNS, Tuya и UPnP — обычно 35–45 секунд"
-            style: small
-            color: muted
-            align: center
-            maxLines: 4
+          if pdata != null && pdata.stage != "done" {
+            if pdata.stage == "details" {
+              Text {
+                text: pdata.ip == selected ? "порты проверены · собираю баннеры, TLS, HTTP, mDNS…" : "завершаю предыдущий скан ${pdata.ip}…"
+                style: small
+                color: muted
+                align: center
+                maxLines: 2
+              }
+            } else {
+              Text {
+                text: pdata.ip == selected ? "порт ${pdata.current} из ${pdata.total} · ${pdata.percent}%" : "сейчас идёт скан ${pdata.ip}: порт ${pdata.current} · ${pdata.percent}% · ${selected} начнётся после него"
+                style: small
+                color: muted
+                font: mono
+                align: center
+                maxLines: 2
+              }
+            }
+            Progress { value: pdata.percent; max: 100; color: accent; height: 8 }
+          } else if pdata != null && pdata.ip == selected && pdata.stage == "done" {
+            Text { text: "скан завершён · загружаю результат…"; style: small; color: muted; align: center; maxLines: 2 }
+          } else {
+            Text {
+              text: "проверяю все порты 1–65535, баннеры, TLS, HTTP, mDNS, Tuya и UPnP — обычно 35–45 секунд"
+              style: small
+              color: muted
+              align: center
+              maxLines: 4
+            }
           }
           Button { text: "отменить"; onTap: { selected = ""; deep_ip = "" } }
         }
