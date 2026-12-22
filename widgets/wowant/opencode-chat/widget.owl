@@ -1,0 +1,487 @@
+widget "OpenCode Chat" {
+  size: 6x9
+  minSize: 6x9
+  meta { owl: 33; description: "Chat with OpenCode 2 in Russian, attach images, select models and manage or delete sessions. Starts the local service and saves chats on the device."; version: "1.0"; license: "MIT"; category: "dev" }
+  requires { pacman: ["bash", "util-linux", "nodejs", "opencode", "coreutils"] }
+  let helper = """
+import fs from 'node:fs'
+import {normalize,isAbsolute,basename,dirname} from 'node:path'
+import {execFileSync} from 'node:child_process'
+import {homedir} from 'node:os'
+import {Buffer} from 'node:buffer'
+
+process.umask(0o077)
+const home=homedir()
+const dir=home+'/.local/state/opencode'
+const file=dir+'/store-chat.json'
+const read=p=>JSON.parse(fs.readFileSync(p,'utf8'))
+const [action,arg]=process.argv.slice(2)
+const phone=(...args)=>execFileSync('omalauncher',args,{encoding:'utf8',timeout:12000,maxBuffer:16000000,stdio:['ignore','pipe','pipe']})
+const imageName=/\.(png|jpe?g|webp|gif)$/i
+const limit=20000000
+function entries(path){
+  const rows=JSON.parse(path?phone('ls','--',path):phone('folders'))
+  return rows.filter(r=>!path||r.dir||imageName.test(r.name))
+    .map(r=>({...r,dir:!path||r.dir,tooBig:r.size>limit}))
+}
+if(action==='browse'){
+  const page=Number(process.argv[4])||0
+  const result={path:arg,page,parent:arg.includes('/')?dirname(arg):''}
+  try{
+    const rows=entries(arg).sort((a,b)=>Number(b.dir)-Number(a.dir)||(b.modified-a.modified)||a.name.localeCompare(b.name))
+    result.items=rows.slice(page*100,page*100+100)
+    result.more=rows.length>(page+1)*100
+  }catch{result.error='Не удалось открыть папку. Проверьте доступ в лаунчере.'}
+  console.log(JSON.stringify(result))
+  process.exitCode=0
+}else{
+await main()
+}
+function attachment(path,budget){
+  if(!path.includes('/')||path.split('/').some(p=>!p||p==='.'||p==='..')) throw Error('Неверный путь')
+  const name=basename(path)
+  const row=entries(dirname(path)).find(r=>!r.dir&&r.name===name)
+  if(!row) throw Error('Картинка недоступна. Выберите её заново.')
+  if(row.tooBig) throw Error('Картинка больше 20 МБ')
+  const tmp=fs.mkdtempSync(dir+'/image-')
+  try{
+    phone('get','--',path,tmp)
+    const dest=tmp+'/'+name
+    const stat=fs.lstatSync(dest)
+    if(!stat.isFile()||stat.size>budget.remaining) throw Error('Общий размер картинок больше 20 МБ')
+    budget.remaining-=stat.size
+    const bytes=fs.readFileSync(dest)
+    const sig=bytes.subarray(0,12).toString('hex')
+    const type=sig.startsWith('89504e470d0a1a0a')?'png':sig.startsWith('ffd8ff')?'jpeg':
+      /^47494638(37|39)61/.test(sig)?'gif':/^52494646.{8}57454250/.test(sig)?'webp':null
+    if(!type) throw Error('Ожидается PNG, JPEG, GIF или WebP')
+    return {name,uri:`data:image/${type};base64,${bytes.toString('base64')}`}
+  }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+}
+function display(text,files){
+  return [...(files??[]).map(f=>'📎 '+(f.name||'Вложение')),text].filter(Boolean).join('\n')
+}
+async function main(){
+const state=fs.existsSync(file)?read(file):{messages:[],models:[]}
+const image=action==='send'?process.argv[6]:undefined
+const save=()=>{
+  fs.writeFileSync(file+'.tmp',JSON.stringify(state))
+  fs.renameSync(file+'.tmp',file)
+}
+let service
+async function api(path,body,page=false,method=body===undefined?'GET':'POST'){
+  if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(service.url)) throw Error('Нужен локальный сервис')
+  const response=await fetch(service.url+'/api/'+path,{
+    method,redirect:'error',signal:AbortSignal.timeout(7000),
+    headers:{Authorization:'Basic '+Buffer.from('opencode:'+service.password).toString('base64'),'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  })
+  const result=await response.json().catch(()=>({}))
+  if(!response.ok) throw Error(result.message || `Ошибка ${response.status}`)
+  return page?result:result.data
+}
+async function connect(){
+  try {service=read(dir+'/service.json'); await api('info')}
+  catch {
+    execFileSync('opencode',['service','start'],{stdio:'ignore',timeout:14000})
+    service=read(dir+'/service.json')
+    await api('info')
+  }
+}
+const ref=({id,providerID,variant})=>({id,providerID,variant})
+const key=m=>m.providerID+'/'+m.id
+async function models(){
+  const list=await api('model')
+  const recent=(fs.existsSync(dir+'/model.json') ? read(dir+'/model.json').recent??[] : []).map(m=>m.providerID+'/'+m.modelID)
+  const order=m=>recent.includes(key(m))?recent.indexOf(key(m)):999
+  state.models=list.filter(m=>m.enabled!==false&&m.type==='chat').sort((a,b)=>order(a)-order(b))
+    .map(m=>{
+      const levels=(m.variants??[]).map(v=>v.id)
+      const variant=state.models.find(old=>old.key===key(m))?.variant
+      return {id:m.id,providerID:m.providerID,name:m.name,key:key(m),levels,
+        variant:levels.includes(variant)?variant:undefined}
+    })
+  state.model=state.models.find(m=>m.key===state.model?.key)??state.models[0]
+  if(!state.model) throw Error('Нет подключённых моделей')
+}
+async function update(){
+  const base='session/'+state.sid
+  const [active,list,permissions,forms]=await Promise.all([
+    api('session/active'),api(base+'/message?order=desc&limit=200'),api(base+'/permission'),api(base+'/form')
+  ])
+  state.busy=!!active[state.sid]
+  const lastUser=list.findIndex(m=>m.type==='user')
+  state.sending=state.busy && (active[state.sid]?.type?.startsWith('retry') ||
+    (lastUser>=0 && !list.slice(0,lastUser).some(m=>m.type==='assistant' && m.content?.length)))
+  state.attention=permissions.length||forms.length?'Нужно подтверждение · открыть диалог ↗':''
+  state.messages=list.map(m=>({
+    id:m.id,user:m.type==='user',
+    text:m.type==='user'?display(m.text,m.files):m.type==='assistant'?m.content.filter(c=>c.type==='text').map(c=>c.text).join('\n'):
+      m.type==='idle'&&m.outcome==='failed'?m.error?.message||'Ошибка модели':''
+  })).filter(m=>m.text).slice(0,100).map(m=>({...m,text:m.text.slice(-15000)}))
+}
+try {
+  state.error=''
+  const paths=image?.startsWith('[')?JSON.parse(image):image?[image]:[]
+  if(action==='new'){
+    state.request=process.argv[4]
+    const directory=normalize(arg||home).replace(/\/+$/,'')||'/'
+    if(!isAbsolute(directory)||!fs.statSync(directory,{throwIfNoEntry:false})?.isDirectory())
+      throw Error('Укажите полный путь к существующей папке')
+    Object.assign(state,{sid:null,directory,title:'',messages:[],attention:'',draft:'',busy:false,sending:false})
+  }else if(action==='level'){
+    const model=state.models.find(m=>m.key===state.model.key)
+    if(arg==='auto'||model.levels.includes(arg)){
+      model.variant=arg==='auto'?undefined:arg
+      state.model=model
+    }
+  }else if(action==='choose'){
+    const model=state.models.find(m=>m.key===arg)
+    if(model) state.model=model
+  }else{
+    if(action==='send'&&arg?.trim()){state.draft=arg;save()}
+    await connect()
+    if(!state.model||action==='models') await models()
+    if(action==='sessions'){
+      const list=[]
+      let path='session?archived=false&parentID=null&limit=100&order=desc'
+      while(path){
+        const page=await api(path,undefined,true)
+        list.push(...page.data)
+        path=page.cursor?.next?'session?cursor='+encodeURIComponent(page.cursor.next):null
+      }
+      state.sessions=list.filter(s=>!s.parentID).map(s=>({
+        id:s.id,title:s.title||'Без названия',updated:s.time.updated/1000,path:s.location.directory
+      }))
+      state.title=state.sessions.find(s=>s.id===state.sid)?.title??state.title
+    }else if(action==='delete'){
+      if(!arg || !state.sessions?.some(s=>s.id===arg)) throw Error('Обновите список сессий')
+      if((await api('session/active'))[arg]) throw Error('Сначала остановите ответ в этой сессии')
+      await api('session/'+encodeURIComponent(arg),undefined,false,'DELETE')
+      state.sessions=state.sessions.filter(s=>s.id!==arg)
+      if(state.sid===arg) Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:'',busy:false})
+    }else if(action==='switch'){
+      if(!state.sessions?.some(s=>s.id===arg)) throw Error('Обновите список сессий')
+      const session=await api('session/'+arg)
+      const model=state.models.find(m=>session.model&&m.key===key(session.model))
+      if(!model) throw Error('Модель сессии недоступна. Обновите модели.')
+      Object.assign(state,{sid:arg,directory:session.location.directory,title:session.title,messages:[],draft:'',attention:'',model})
+      await update()
+    }else if((action==='send')&&(arg?.trim()||paths.length)){
+      if(process.argv[4]!==undefined && process.argv[4]!== (state.sid??'')) throw Error('Сессия изменилась. Проверьте получателя и повторите отправку.')
+      const budget={remaining:limit}
+      const files=paths.length?paths.map(path=>attachment(path,budget)):undefined
+      const model=ref(state.model)
+      if(!state.sid){
+        const directory=state.directory||home
+        if(!fs.statSync(directory,{throwIfNoEntry:false})?.isDirectory()) throw Error('Папка больше недоступна')
+        const session=await api('session',{title:arg.trim().split('\n')[0].slice(0,65)||basename(paths[0]),model,location:{directory}})
+        state.sid=session.id
+        state.directory=directory
+        state.title=session.title
+        save()
+      }else await api('session/'+state.sid+'/model',{model})
+      await api('session/'+state.sid+'/prompt',{text:arg,files})
+      state.messages.unshift({id:'sending-'+(process.argv[5]??Date.now()),user:true,text:display(arg,files)})
+      state.sentReceipt=process.argv[5]
+      Object.assign(state,{busy:true,sending:true,attention:''})
+      state.draft=''
+    }else if(state.sid){
+      if(action==='stop') await api('session/'+state.sid+'/interrupt',{})
+      await update()
+    }
+  }
+}catch(e){
+  state.error=String(e.message).slice(0,180)
+  if(!['new','sessions','delete'].includes(action)) state.busy=false
+}
+if(action==='send') state.sendReceipt=process.argv[5]
+save()
+}
+
+"""
+  source oc = file("~/.local/state/opencode/store-chat.json") json
+  state browsing = false
+  state location = "" persist
+  state sheet = 0
+  state photos = []
+  state picked = []
+  state sentPhotos = []
+  let pickedBytes = sum(picked, p => p.size)
+  source listing = cmd(browsing ? "umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home browse ${sh(location)} ${sh(sheet)}" : "echo '{}'") every 5m json
+  state selecting = false
+  state sessions = false
+  state confirmId = ""
+  state input = ""
+  state outgoing = ""
+  state receipt = ""
+  state elapsed = 0
+  let waiting = receipt != "" && receipt != oc.sendReceipt
+  let posting = waiting && elapsed < 35
+  on receipt {
+    if receipt != "" {
+      sentPhotos = photos
+      photos = []
+      elapsed = 0
+      input = ""
+      selecting = false
+      run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home send ${sh(outgoing)} ${sh(oc.sid ?? "")} ${sh(receipt)} ${sh(toJson(sentPhotos.map(p => p.path)))}")
+    }
+  }
+  on oc.sendReceipt {
+    if receipt != "" && receipt == oc.sendReceipt && receipt != oc.sentReceipt && len(oc.error) > 0 {
+      if input == "" { input = outgoing }
+      if len(photos) == 0 { photos = sentPhotos }
+    }
+  }
+  state folders = false
+  state folder = ""
+  state custom = ""
+  state ticket = ""
+  state ticks = 0
+  let pending = ticket != "" && ticket != (oc.request ?? "") && ticks < 12
+  let inside = sessions && folders && folder != ""
+  let recent = oc.sessions ?? []
+  let visibleChats = inside ? recent.filter(s => s.path == folder) : recent.take(100)
+  every 2s {
+    if posting { elapsed = elapsed + 1 }
+    if pending { ticks = ticks + 1 }
+    if oc.busy { run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home update") }
+  }
+  Column {
+    gap: 6
+    if browsing {
+      Row {
+        align: center
+        if location != "" { Button { text: "‹"; onTap: { location = join(take(split(location, "/"), len(split(location, "/")) - 1), "/"); sheet = 0 } } }
+        Text { text: location == "" ? "Доверенные папки" : last(split(location, "/")); weight: 1; color: accent; maxLines: 2 }
+        Button { text: "Отмена"; onTap: browsing = false }
+      }
+      Text { text: "PNG, JPEG, GIF, WebP · до 20 МБ суммарно"; style: small; color: muted }
+      if listing.path != location || listing.page != sheet {
+        Text { text: "Загрузка…" }
+      } else if listing.error != null {
+        Text { text: listing.error; color: red }
+        Button { text: "Повторить"; onTap: refresh() }
+      } else {
+        Column {
+          weight: 1
+          lazy: true
+          if len(listing.items) == 0 { Text { text: location == "" ? "Добавьте папку в разрешениях лаунчера" : "Нет доступных картинок или подпапок"; color: muted } }
+          for item in listing.items key item.name {
+            let fullPath = location == "" ? item.name : location + "/" + item.name
+            let checked = any(picked, p => p.path == fullPath)
+            let over = !item.dir && !checked && pickedBytes + item.size > 20000000
+            Row {
+              fill: width
+              align: center
+              padding: [6, 12]
+              background: checked ? surface : transparent
+              radius: 10
+              Text { text: item.dir ? "📁" : checked ? "☑" : "☐"; color: checked ? accent : foreground; fontSize: 19 }
+              Text { text: item.name; weight: 1; maxLines: 3; color: item.dir || checked ? accent : foreground }
+              Text { text: item.dir ? "›" : fmtBytes(item.size); color: over ? red : muted; style: small }
+              onTap: {
+                if item.dir { location = fullPath; sheet = 0 }
+                else if checked { picked = picked.filter(p => p.path != fullPath); haptic() }
+                else if !over { picked = flatten([picked, [{path: fullPath, size: item.size}]]); haptic() }
+              }
+            }
+          }
+        }
+        Row {
+          if sheet > 0 { Button { text: "‹ Назад"; onTap: sheet = sheet - 1 } }
+          if listing.more { Button { text: "Далее ›"; onTap: sheet = sheet + 1 } }
+        }
+      }
+      Row {
+        align: center
+        Text { text: "Выбрано: " + len(picked) + " · " + fmtBytes(pickedBytes); weight: 1; fontSize: 13 }
+        Button { text: "Готово"; onTap: { photos = picked; browsing = false } }
+      }
+    } else {
+    Row {
+      align: center
+      Text { text: (oc.model.name ?? "Модель") + " ▾"; color: accent; weight: 1; maxLines: 1; padding: [4, 8]; onTap: { sessions = false; selecting = !selecting } }
+      if oc.busy && !pending {
+        Button { text: "Стоп"; onTap: { if !posting { haptic(); run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home stop") } } }
+        Spacer { width: 10 }
+      }
+      Button {
+        text: pending ? "…" : inside ? "+ Здесь" : "+"
+        onTap: {
+          if !pending && !posting {
+            haptic()
+            let target = inside ? folder : "/root"
+            ticks = 0
+            ticket = "new-${random(100000000)}"
+            sessions = false
+            selecting = false
+            run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home new ${sh(target)} ${sh(ticket)}")
+          }
+        }
+      }
+      Button { text: "↗"; onTap: { if oc.sid != null { terminal("opencode -s ${sh(oc.sid)}") } else { run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home models") } } }
+    }
+    Text {
+      text: pending ? "Открываю новый диалог…" : sessions ? "‹ Вернуться в чат" : "Сессии ▾  ·  " + (len(oc.title) > 0 ? oc.title : "Новый диалог")
+      fill: width
+      maxLines: 1
+      padding: [6, 8]
+      fontSize: 14
+      color: accent
+      onTap: { if !pending && !posting { confirmId = ""; selecting = false; sessions = !sessions; folders = false; if sessions { run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home sessions") } } }
+    }
+    if ticks >= 12 && ticket != (oc.request ?? "") { Text { text: "Нет подтверждения. Проверьте чат и повторите."; color: red } }
+    if pending {
+      Spacer { weight: 1 }
+    } else if sessions {
+      Row {
+        Button { text: "Недавние"; onTap: { confirmId = ""; folders = false } }
+        Button { text: inside ? "‹ Папки" : "Папки"; onTap: { confirmId = ""; folders = true; folder = "" } }
+      }
+      if inside {
+        Text { text: folder; color: accent; fontSize: 13 }
+      } else if folders {
+        Row {
+          Input { text: custom; weight: 1; placeholder: "Полный путь к папке"; onChange: custom = value; onSubmit: { if trim(value) != "" { folder = trim(value) } } }
+          Button { text: "Открыть"; onTap: { if trim(custom) != "" { folder = trim(custom) } } }
+        }
+      }
+      Column {
+        weight: 1
+        lazy: true
+        if len(oc.error) > 0 { Text { text: oc.error; color: red } }
+        if folders && !inside {
+          for d in unique(flatten([["/root"], recent.map(s => s.path)])) key d {
+            Text { text: d + "  ·  " + count(recent, s => s.path == d); padding: [8, 12]; fill: width; color: accent; onTap: { folder = d; haptic() } }
+          }
+        } else {
+        if len(visibleChats) == 0 { Text { text: "Сессий пока нет"; style: muted } }
+        for s in visibleChats key s.id {
+          Column {
+            fill: width
+            padding: [8, 8]
+            background: s.id == oc.sid ? surface : transparent
+            radius: 10
+            Row {
+              align: center
+              Column {
+                weight: 1
+                onTap: { run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home switch ${sh(s.id)}"); sessions = false }
+                Text { text: s.title; maxLines: 2; fontSize: 14; color: s.id == oc.sid ? accent : foreground }
+                Text { text: fmtTime(s.updated, "dd.MM HH:mm") + "  ·  " + s.path; style: small; maxLines: 1; color: muted }
+              }
+              Text { text: "🗑️"; fontSize: 19; padding: [10, 12]; onTap: { haptic(); confirmId = confirmId == s.id ? "" : s.id } }
+            }
+            if confirmId == s.id {
+              Text { text: "Удалить сессию и дочерние диалоги безвозвратно?"; color: red; fontSize: 13 }
+              Row {
+                Text { text: "Удалить"; padding: [12, 14]; color: red; onTap: { confirmId = ""; run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home delete ${sh(s.id)}") } }
+                Button { text: "Отмена"; onTap: confirmId = "" }
+              }
+            }
+          }
+        }
+        }
+      }
+    } else if selecting {
+      if len(oc.model.levels) > 0 {
+        Text { text: "Рассуждения · " + (oc.model.variant ?? "авто"); style: small }
+        Row {
+          scroll: true
+          for v in flatten([["auto"], oc.model.levels]) {
+            Text { text: v == "auto" ? "авто" : v; padding: [10, 9]; radius: 10; background: surface; color: (oc.model.variant ?? "auto") == v ? accent : muted; onTap: { run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home level ${sh(v)}"); selecting = false } }
+          }
+        }
+      }
+      Column {
+        lazy: true
+        weight: 1
+        for m in oc.models key m.key {
+          Text {
+            text: m.name + " · " + m.providerID
+            color: m.key == oc.model.key ? accent : foreground
+            padding: [4, 10]
+            fill: width
+            onTap: { run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home choose ${sh(m.key)}"); selecting = false }
+          }
+        }
+      }
+    } else {
+      Column {
+        lazy: true
+        reverse: true
+        weight: 1
+        if waiting {
+          Text { text: join(sentPhotos.map(p => "📎 " + last(split(p.path, "/")) + "\n"), "") + outgoing; fontSize: 14; fill: width; color: #999999; padding: [4, 6]; onTap: { copy(outgoing); haptic() } }
+        }
+        for msg in oc.messages key msg.id {
+          Column {
+            fill: width
+            for part in matchAll(msg.text, "(?ms)(^ *```([^`\\r\\n]*)\\r?\\n(.*?)(?:^ *```[ \\t]*\\r?$|\\z)|.+?(?=^ *```[^`\\r\\n]*\\r?\\n|\\z))") {
+              if startsWith(trim(part[0]), "```") && contains(part[0], "\n") {
+                Column {
+                  fill: width
+                  background: #19212c
+                  radius: 10
+                  padding: 8
+                  Row {
+                    align: center
+                    Text { text: len(trim(part[1])) > 0 ? trim(part[1]) : "Код"; weight: 1; color: #b7c8df; maxLines: 1 }
+                    Button { text: "Копировать"; onTap: { copy(part[2]); haptic() } }
+                  }
+                  Text { text: part[2]; font: mono; fontSize: 13; fill: width; color: #eef4ff }
+                }
+              } else if len(trim(part[0])) > 0 {
+                Text { text: trim(part[0]); fontSize: 14; fill: width; color: msg.user ? (oc.busy && oc.sending && msg.id == oc.messages[0].id ? #999999 : accent) : foreground; padding: [4, 6]; onTap: { copy(msg.text); haptic() } }
+              }
+            }
+          }
+        }
+      }
+      Text {
+        text: posting ? "Отправка…" : waiting ? "Нет подтверждения · нажмите, чтобы вернуть текст" : len(oc.error) > 0 ? oc.error : len(oc.attention) > 0 ? oc.attention : oc.busy ? (oc.sending ? "Отправка…" : "OpenCode работает…") : oc.sid == null ? "Новый диалог · " + (oc.directory ?? "/root") : "OpenCode · локальный сервис"
+        style: small
+        color: !posting && (waiting || len(oc.error) > 0) ? red : muted
+        onTap: { if !posting { if waiting { input = outgoing; photos = sentPhotos; receipt = "" } else if len(oc.draft) > 0 { input = oc.draft }; run("umask 077; mkdir -p ~/.local/state/opencode && flock -w 18 ~/.local/state/opencode/store-chat.lock node --input-type=module -e ${sh(helper)} -- oc-home update") } }
+      }
+    }
+    if !pending && !sessions {
+    if len(photos) > 0 {
+      Column {
+        height: min(len(photos), 3) * 36
+        lazy: true
+        gap: 0
+        for pic in photos key pic.path {
+          Row {
+            height: 36
+            align: center
+            Text { text: "📎 " + last(split(pic.path, "/")); weight: 1; color: accent; fontSize: 13; maxLines: 1 }
+            Text { text: fmtBytes(pic.size); style: small; color: muted }
+            Text { text: "✕"; padding: [12, 7]; onTap: photos = photos.filter(p => p.path != pic.path) }
+          }
+        }
+      }
+    }
+    Row {
+      align: center
+      background: surface
+      radius: 12
+      padding: [8, 4]
+      Text { text: "📎"; fontSize: 20; padding: [5, 6]; onTap: { if !posting { picked = photos; sheet = 0; browsing = true; selecting = false } } }
+      Input {
+        text: input
+        weight: 1
+        lines: 3
+        underline: false
+        placeholder: "Спросить OpenCode"
+        onChange: input = value
+        onSubmit: { if !posting && (trim(value) != "" || len(photos) > 0) { outgoing = value; receipt = "msg-${random(100000000)}" } }
+      }
+      Button { text: posting ? "…" : "➤"; onTap: { if !posting && (trim(input) != "" || len(photos) > 0) { outgoing = input; receipt = "msg-${random(100000000)}" } } }
+    }
+    }
+    }
+  }
+}
