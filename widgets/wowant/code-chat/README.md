@@ -1,0 +1,9 @@
+# code chat
+
+A home-screen chat for OpenCode 2 on Omalauncher. The interface follows the device language (English and Russian). Set up a provider and a chat model in OpenCode first. Tap ↗ in an empty chat to load models; in an existing chat it opens that session in the terminal.
+
+The widget embeds its Node.js and Python helpers. On first use it writes them to `~/.local/state/opencode/code-chat-1.mjs` and `~/.local/state/opencode/code-chat-idle-1.py`; prompts, IDs and paths are passed to them as separate arguments. The helper starts the local OpenCode service when needed, reads its credentials at runtime, and stores chat state in `~/.local/state/opencode/store-chat.json`. Messages, Markdown tables and code blocks are visible on the home screen.
+
+Prompts and selected images are sent through OpenCode to the configured provider. The picker lists folders shared with Omalauncher. It copies selected images into a temporary directory and removes that directory after reading them. Deleting a session after confirmation deletes it in OpenCode too.
+
+Tap the status row under the conversation to manage the service. There you can choose an idle timeout or energy-saving mode, check the idle countdown, and stop the service now after confirmation. Auto-stop stops the service when idle according to the battery state; sending a message starts it again automatically.

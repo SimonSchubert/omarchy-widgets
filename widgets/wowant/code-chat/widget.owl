@@ -1,0 +1,1191 @@
+widget "code chat" {
+  size: 6x9
+  minSize: 6x9
+  meta { owl: 33; description: "Chat with OpenCode 2, attach images, select models and manage or delete sessions. Starts the local service and saves chats on the device."; version: "1.0"; license: "MIT"; category: "dev" }
+  requires { pacman: ["bash", "util-linux", "coreutils", "python", "nodejs", "opencode"] }
+  let helper = """
+import fs from 'node:fs'
+import {normalize,isAbsolute,basename,dirname} from 'node:path'
+import {execFileSync} from 'node:child_process'
+import {homedir} from 'node:os'
+import {Buffer} from 'node:buffer'
+
+process.umask(0o077)
+const home=homedir()
+const dir=home+'/.local/state/opencode'
+const file=dir+'/store-chat.json'
+const read=p=>JSON.parse(fs.readFileSync(p,'utf8'))
+const [action,arg]=process.argv.slice(2)
+const phone=(...args)=>execFileSync('omalauncher',args,{encoding:'utf8',timeout:12000,maxBuffer:16000000,stdio:['ignore','pipe','pipe']})
+const imageName=/\.(png|jpe?g|webp|gif)$/i
+const limit=20000000
+function entries(path){
+  const rows=JSON.parse(path?phone('ls','--',path):phone('folders'))
+  return rows.filter(r=>!path||r.dir||imageName.test(r.name))
+    .map(r=>({...r,dir:!path||r.dir,tooBig:r.size>limit}))
+}
+if(action==='browse'){
+  const page=Number(process.argv[4])||0
+  const result={path:arg,page,parent:arg.includes('/')?dirname(arg):''}
+  try{
+    const rows=entries(arg).sort((a,b)=>Number(b.dir)-Number(a.dir)||(b.modified-a.modified)||a.name.localeCompare(b.name))
+    result.items=rows.slice(page*100,page*100+100)
+    result.more=rows.length>(page+1)*100
+  }catch{result.error='browseError'}
+  console.log(JSON.stringify(result))
+  process.exitCode=0
+}else{
+await main()
+}
+function attachment(path,budget){
+  if(!path.includes('/')||path.split('/').some(p=>!p||p==='.'||p==='..')) throw Error('badPath')
+  const name=basename(path)
+  const row=entries(dirname(path)).find(r=>!r.dir&&r.name===name)
+  if(!row) throw Error('missingImage')
+  if(row.tooBig) throw Error('imageLimit')
+  const tmp=fs.mkdtempSync(dir+'/image-')
+  try{
+    phone('get','--',path,tmp)
+    const dest=tmp+'/'+name
+    const stat=fs.lstatSync(dest)
+    if(!stat.isFile()||stat.size>budget.remaining) throw Error('totalLimit')
+    budget.remaining-=stat.size
+    const bytes=fs.readFileSync(dest)
+    const sig=bytes.subarray(0,12).toString('hex')
+    const type=sig.startsWith('89504e470d0a1a0a')?'png':sig.startsWith('ffd8ff')?'jpeg':
+      /^47494638(37|39)61/.test(sig)?'gif':/^52494646.{8}57454250/.test(sig)?'webp':null
+    if(!type) throw Error('badFormat')
+    return {name,uri:`data:image/${type};base64,${bytes.toString('base64')}`}
+  }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+}
+function display(text,files){
+  return [...(files??[]).map(f=>'📎 '+(f.name||'📎')),text].filter(Boolean).join('\n')
+}
+async function main(){
+const state=fs.existsSync(file)?read(file):{messages:[],models:[]}
+const image=action==='send'?process.argv[6]:undefined
+const save=()=>{
+  fs.writeFileSync(file+'.tmp',JSON.stringify(state))
+  fs.renameSync(file+'.tmp',file)
+}
+let service
+async function api(path,body,page=false,method=body===undefined?'GET':'POST'){
+  if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(service.url)) throw Error('localOnly')
+  const response=await fetch(service.url+'/api/'+path,{
+    method,redirect:'error',signal:AbortSignal.timeout(7000),
+    headers:{Authorization:'Basic '+Buffer.from('opencode:'+service.password).toString('base64'),'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  })
+  const result=await response.json().catch(()=>({}))
+  if(!response.ok) throw Object.assign(Error('httpError'),{status:response.status})
+  return page?result:result.data
+}
+async function connect(){
+  try {service=read(dir+'/service.json'); await api('info')}
+  catch {
+    execFileSync('opencode',['service','start'],{stdio:'ignore',timeout:14000})
+    service=read(dir+'/service.json')
+    await api('info')
+  }
+}
+const ref=({id,providerID,variant})=>({id,providerID,variant})
+const key=m=>m.providerID+'/'+m.id
+async function models(){
+  const list=await api('model')
+  const recent=(fs.existsSync(dir+'/model.json') ? read(dir+'/model.json').recent??[] : []).map(m=>m.providerID+'/'+m.modelID)
+  const order=m=>recent.includes(key(m))?recent.indexOf(key(m)):999
+  state.models=list.filter(m=>m.enabled!==false&&m.type==='chat').sort((a,b)=>order(a)-order(b))
+    .map(m=>{
+      const levels=(m.variants??[]).map(v=>v.id)
+      const variant=state.models.find(old=>old.key===key(m))?.variant
+      return {id:m.id,providerID:m.providerID,name:m.name,key:key(m),levels,
+        variant:levels.includes(variant)?variant:undefined}
+    })
+  state.model=state.models.find(m=>m.key===state.model?.key)??state.models[0]
+  if(!state.model) throw Error('noModels')
+}
+function makeCard(permissions,forms){
+  const p=permissions.find(x=>x.sessionID===state.sid)
+  const f=forms.find(x=>x.sessionID===state.sid)
+  if(p) return {sid:state.sid,id:p.id,kind:'permission',title:'allowAction',
+    detail:[p.action,p.message,...p.resources,p.metadata?.command,p.metadata?.diff]
+      .filter((x,i,a)=>typeof x==='string'&&x&&a.indexOf(x)===i).join('\n\n'),
+    choices:[{label:'rejectAction',value:'reject'},{label:'allowOnce',value:'once'}]}
+  if(!f) return null
+  const field=f.fields[0]
+  const card={sid:state.sid,id:f.id,kind:'form',title:'questionTitle',
+    detail:[f.title,field?.title,field?.description].filter(Boolean).join('\n'),choices:[]}
+  if(f.fields.length===1&&!field.hidden&&!field.when?.length){
+    card.key=field.key
+    if(field.type==='boolean') card.choices=[{label:'negative',value:false},{label:'positive',value:true}]
+    if(field.type==='string'&&field.options?.length<=40) card.choices=field.options
+  }
+  return card
+}
+async function reply(){
+  const card=state.card
+  const choice=card?.choices[Number(process.argv[5])]
+  if(!choice||card.sid!==state.sid||arg!==state.sid||card.id!==process.argv[4])
+    throw Error('refreshRequest')
+  const base='session/'+encodeURIComponent(arg)+'/'+card.kind
+  const list=await api(base)
+  const live=makeCard(card.kind==='permission'?list:[],card.kind==='form'?list:[])
+  if(JSON.stringify(live)!==JSON.stringify(card)){
+    await update()
+    throw Error('checkRequest')
+  }
+  const body=card.kind==='permission'?{decision:choice.value}:{answer:{[card.key]:choice.value}}
+  await api(base+'/'+encodeURIComponent(card.id)+'/reply',body)
+  state.card=null
+  await update()
+}
+function activity(status,turn){
+  if(!status) return ''
+  if(status.type?.startsWith('retry')) return 'retry'
+  const messages=turn.filter(m=>m.type==='assistant')
+  if(messages.some(m=>m.content.some(c=>c.type==='tool'&&['running','pending'].includes(c.state?.status)))) return 'tool'
+  const part=messages[0]?.content.at(-1)
+  if(!part) return 'waiting'
+  if(part.type==='text') return 'writing'
+  if(part.type==='retry') return 'retry'
+  if(part.type==='reasoning'||part.type==='tool') return 'thinking'
+  return 'working'
+}
+async function update(){
+  const base='session/'+state.sid
+  const [active,list,permissions,forms]=await Promise.all([
+    api('session/active'),api(base+'/message?order=desc&limit=200'),api(base+'/permission'),api(base+'/form')
+  ])
+  state.card=makeCard(permissions,forms)
+  state.busy=!!active[state.sid]||!!state.card
+  const lastUser=list.findIndex(m=>m.type==='user')
+  state.activity=activity(active[state.sid],lastUser<0?list:list.slice(0,lastUser))
+  state.sending=state.busy && (active[state.sid]?.type?.startsWith('retry') ||
+    (lastUser>=0 && !list.slice(0,lastUser).some(m=>m.type==='assistant' && m.content?.length)))
+  state.attention=''
+  state.messages=list.map(m=>({
+    id:m.id,user:m.type==='user',
+    text:m.type==='user'?display(m.text,m.files):m.type==='assistant'?m.content.filter(c=>c.type==='text').map(c=>c.text).join('\n'):
+      m.type==='idle'&&m.outcome==='failed'?m.error?.message||'':'',failed:m.type==='idle'&&m.outcome==='failed'
+  })).filter(m=>m.text||m.failed).slice(0,100).map(m=>({...m,text:m.text.slice(-15000)}))
+}
+try {
+  state.error='';state.errorKey='';state.status=null
+  const paths=image?.startsWith('[')?JSON.parse(image):image?[image]:[]
+  if(action==='shutdown'){
+    if(fs.existsSync(dir+'/service.json')){
+      try{
+        service=read(dir+'/service.json')
+        const check=async()=>{
+          if((await api('info',undefined,true)).pid!==service.pid) throw Error('stopFailed')
+          if(Object.keys(await api('session/active')).length) throw Error('activeTasks')
+        }
+        await check()
+        for(const path of ['experimental/job?status=running','form','permission/request','pty','shell']){
+          if((await api(path)).length) throw Error('activeTasks')
+        }
+        if((await api('experimental/automation')).some(a=>a.status==='active')) throw Error('activeTasks')
+        await check()
+        if(read(dir+'/service.json').pid!==service.pid) throw Error('stopFailed')
+        execFileSync('opencode',['service','stop'],{stdio:'ignore',timeout:14000})
+      }catch(e){throw Error(e.message==='activeTasks'?'activeTasks':'stopFailed')}
+    }
+    Object.assign(state,{offline:true,busy:false,sending:false,card:null})
+  }else if(action==='poll'&&state.offline){return}
+  else if(action==='new'){
+    state.request=process.argv[4]
+    const directory=normalize(arg||home).replace(/\/+$/,'')||'/'
+    if(!isAbsolute(directory)||!fs.statSync(directory,{throwIfNoEntry:false})?.isDirectory())
+      throw Error('badFolder')
+    Object.assign(state,{sid:null,directory,title:'',messages:[],attention:'',draft:'',busy:false,sending:false})
+  }else if(action==='level'){
+    const model=state.models.find(m=>m.key===state.model.key)
+    if(arg==='auto'||model.levels.includes(arg)){
+      model.variant=arg==='auto'?undefined:arg
+      state.model=model
+    }
+  }else if(action==='choose'){
+    const model=state.models.find(m=>m.key===arg)
+    if(model) state.model=model
+  }else{
+    if(action==='send'&&arg?.trim()){state.draft=arg;save()}
+    await connect()
+    state.offline=false
+    if(!state.model||action==='models') await models()
+    if(action==='reply'){
+      await reply()
+    }else if(action==='sessions'){
+      const list=[]
+      let path='session?archived=false&parentID=null&limit=100&order=desc'
+      while(path){
+        const page=await api(path,undefined,true)
+        list.push(...page.data)
+        path=page.cursor?.next?'session?cursor='+encodeURIComponent(page.cursor.next):null
+      }
+      state.sessions=list.filter(s=>!s.parentID).map(s=>({
+        id:s.id,title:s.title||'',updated:s.time.updated/1000,path:s.location.directory
+      }))
+      state.title=state.sessions.find(s=>s.id===state.sid)?.title??state.title
+    }else if(action==='delete'){
+      if(!arg || !state.sessions?.some(s=>s.id===arg)) throw Error('refreshSessions')
+      if((await api('session/active'))[arg]) throw Error('stopFirst')
+      await api('session/'+encodeURIComponent(arg),undefined,false,'DELETE')
+      state.sessions=state.sessions.filter(s=>s.id!==arg)
+      if(state.sid===arg) Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:'',busy:false})
+    }else if(action==='switch'){
+      if(!state.sessions?.some(s=>s.id===arg)) throw Error('refreshSessions')
+      const session=await api('session/'+arg)
+      const model=state.models.find(m=>session.model&&m.key===key(session.model))
+      if(!model) throw Error('missingModel')
+      Object.assign(state,{sid:arg,directory:session.location.directory,title:session.title,messages:[],draft:'',attention:'',model})
+      await update()
+    }else if((action==='send')&&(arg?.trim()||paths.length)){
+      if(process.argv[4]!==undefined && process.argv[4]!== (state.sid??'')) throw Error('changedChat')
+      const budget={remaining:limit}
+      const files=paths.length?paths.map(path=>attachment(path,budget)):undefined
+      const model=ref(state.model)
+      if(!state.sid){
+        const directory=state.directory||home
+        if(!fs.statSync(directory,{throwIfNoEntry:false})?.isDirectory()) throw Error('missingFolder')
+        const session=await api('session',{title:arg.trim().split('\n')[0].slice(0,65)||basename(paths[0]),model,location:{directory}})
+        state.sid=session.id
+        state.directory=directory
+        state.title=session.title
+        save()
+      }else await api('session/'+state.sid+'/model',{model})
+      await api('session/'+state.sid+'/prompt',{text:arg,files})
+      state.messages.unshift({id:'sending-'+(process.argv[5]??Date.now()),user:true,text:display(arg,files)})
+      state.sentReceipt=process.argv[5]
+      Object.assign(state,{busy:true,sending:true,attention:'',activity:'waiting'})
+      state.draft=''
+    }else if(state.sid){
+      if(action==='stop') await api('session/'+state.sid+'/interrupt',{})
+      await update()
+    }
+  }
+}catch(e){
+  state.errorKey=e.message||'failed'
+  state.status=e.status
+  state.error=state.errorKey
+  if(!['new','sessions','delete','shutdown'].includes(action)) state.busy=false
+}
+if(state.card?.sid!==state.sid) state.card=null
+if(action==='reply') state.replyReceipt=process.argv[6]
+if(action==='send') state.sendReceipt=process.argv[5]
+save()
+}
+"""
+  let idle = """
+import base64
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+STATE = Path.home() / ".local/state/opencode"
+SERVICE = STATE / "service.json"
+OPENCODE = shutil.which("opencode") or str(Path.home() / ".local/share/mise/shims/opencode")
+OMALAUNCHER = shutil.which("omalauncher") or "/usr/local/bin/omalauncher"
+CONFIG = STATE / "idle-settings.json"
+OPTIONS = {"minutes": (0, 1, 2, 5, 10, 15, 30), "mode": ("auto", "on", "off")}
+
+
+def settings():
+    values = {"minutes": 0, "mode": "auto"}
+    if CONFIG.exists():
+        saved = json.loads(CONFIG.read_text())
+        for key in OPTIONS:
+            if saved.get(key) in OPTIONS[key]:
+                values[key] = saved[key]
+    return values
+
+
+def configure(key, value):
+    if key == "minutes":
+        value = int(value)
+    if value not in OPTIONS[key]:
+        raise ValueError(key)
+    with (STATE / "idle-settings.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        new = settings()
+        new[key] = value
+        tmp = CONFIG.with_suffix(".tmp")
+        tmp.write_text(json.dumps(new))
+        tmp.replace(CONFIG)
+
+
+def timeout(config, battery):
+    base = config["minutes"] * 60
+    if not base:
+        if battery.get("charging") or battery.get("plugged"):
+            base = 900
+        else:
+            level = battery.get("level")
+            if not isinstance(level, (int, float)) or level < 0:
+                level = 100
+            base = 30 if level < 15 else 120 if level < 30 else 300
+    if config["mode"] == "on":
+        return 30
+    if config["mode"] == "off" or battery.get("charging") or battery.get("plugged"):
+        return base
+    return 30 if battery.get("saver") else base
+
+
+def limit_now(config):
+    battery = {}
+    if config["mode"] == "auto" or not config["minutes"]:
+        try:
+            battery = json.loads(subprocess.check_output(
+                [OMALAUNCHER, "battery"], timeout=4))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return timeout(config, battery)
+
+
+def last_use():
+    return max(p.stat().st_mtime for p in
+               (SERVICE, STATE / "idle-activity", STATE / "store-chat.json") if p.exists())
+
+
+def status():
+    result = {}
+    try:
+        os.kill(json.loads(SERVICE.read_text())["pid"], 0)
+        result["up"] = True
+        with (STATE / "idle.lock").open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result["lastUse"] = last_use()
+    except (FileNotFoundError, ProcessLookupError):
+        result.setdefault("up", False)
+    except (OSError, ValueError, KeyError):
+        pass
+    print(json.dumps(result))
+
+
+def api(service, path):
+    port = re.fullmatch(r"http://127\.0\.0\.1:(\d+)", service["url"])[1]
+    token = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=4)
+    try:
+        conn.request("GET", "/api/" + path, headers={"Authorization": "Basic " + token})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(response.status)
+        result = json.load(response)
+        return result if path == "info" else result["data"]
+    finally:
+        conn.close()
+
+
+def delay(service, limit):
+    def get(path):
+        return api(service, path)
+
+    if get("info")["pid"] != service["pid"]:
+        return 60
+    if get("session/active") != {}:
+        return 60
+    recent = get("session?limit=1&order=desc")
+    if recent:
+        times = recent[0]["time"]
+        last = max(times["updated"], times.get("idle", 0)) / 1000
+        remaining = limit + last - time.time()
+        if remaining > 0:
+            return min(limit, remaining)
+    for path in ("experimental/job?status=running", "form", "permission/request", "pty", "shell"):
+        if get(path) != []:
+            return 60
+    if any(a["status"] == "active" for a in get("experimental/automation")):
+        return limit
+    return 0
+
+
+def check():
+    service = json.loads(SERVICE.read_text())
+    os.kill(service["pid"], 0)
+    earliest = 30 + last_use() - time.time()
+    if earliest > 0:
+        return earliest
+    config = settings()
+    limit = limit_now(config)
+    remaining = limit + last_use() - time.time()
+    if remaining > 0:
+        return min(limit, remaining)
+    wait = delay(service, limit)
+    if wait:
+        return wait
+    with (STATE / "store-chat.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if api(service, "session/active") != {} or time.time() - last_use() < limit or config != settings():
+            return 60
+        if json.loads(SERVICE.read_text()) != service:
+            return 60
+        subprocess.run([OPENCODE, "service", "stop"],
+                       check=True, timeout=14)
+        return 0
+
+
+def main():
+    time.sleep(30)
+    while SERVICE.exists():
+        try:
+            wait = check()
+            if not wait:
+                break
+        except ProcessLookupError:
+            break
+        except Exception as error:
+            (STATE / "idle-error").write_text(time.ctime() + " " + type(error).__name__)
+            wait = 60
+        time.sleep(max(1, min(30, wait)))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        main()
+    elif sys.argv[1] == "status":
+        status()
+    elif sys.argv[1] == "set":
+        configure(*sys.argv[2:])
+"""
+  strings {
+    en {
+      sharedFolders: "Shared folders"
+      cancel: "Cancel"
+      formats: "PNG, JPEG, GIF, WebP · 20 MB total"
+      loading: "Loading…"
+      retry: "Retry"
+      grantFolder: "Share a folder in launcher permissions"
+      emptyFolder: "No images or subfolders available"
+      previous: "‹ Back"
+      nextPage: "Next ›"
+      selectedCount: "Selected: "
+      done: "Done"
+      modelName: "Model"
+      interrupt: "Stop"
+      createHere: "+ Here"
+      opening: "Opening chat…"
+      backChat: "‹ Back to chat"
+      sessionsLabel: "Sessions"
+      newChat: "New chat"
+      timeout: "No confirmation. Check the chat and try again."
+      recentChats: "Recent"
+      backFolders: "‹ Folders"
+      folderList: "Folders"
+      folderPath: "Full folder path"
+      openFolder: "Open"
+      emptyList: "No sessions yet"
+      deletePrompt: "Permanently delete this session and its child chats?"
+      removeChat: "Delete"
+      reasoning: "Reasoning · "
+      automatic: "Auto"
+      terminalForm: "Open the form in the terminal ↗"
+      replying: "Sending reply…"
+      submitReply: "Send reply"
+      pickReply: "Choose an answer"
+      reload: "Refresh"
+      codeBlock: "Code"
+      copyCode: "Copy"
+      swipeTable: "↔ Swipe to see all columns"
+      sending: "Sending message…"
+      waitModel: "Waiting for the model…"
+      thinking: "Model is thinking…"
+      writing: "Writing a reply…"
+      usingTool: "Running a tool…"
+      retrying: "Retrying request…"
+      recover: "No confirmation · tap to restore message"
+      working: "OpenCode is working…"
+      newPath: "New chat · "
+      serviceLabel: "OpenCode · active"
+      sleeping: "OpenCode · sleeping"
+      checkIn: "Idle check in "
+      saveError: "Setting not saved. Please select it again."
+      checking: "Checking service…"
+      wake: "Start service"
+      manage: "Service controls"
+      autoStop: "Auto-stop"
+      mins: " min"
+      saving: "Energy saving"
+      enabled: "On"
+      disabled: "Off"
+      savingInfo: "Auto: 30 sec in Android battery saver while unplugged. On: always 30 sec. Off: use timer."
+      profileInfo: "Auto: 15 min plugged in, 5 min at 30% or more, 2 min below 30%, 30 sec below 15%."
+      secondsUnit: " sec"
+      sleepInfo: "Sending a message will start OpenCode automatically."
+      ask: "Ask OpenCode"
+      browseError: "Cannot open folder. Check launcher permissions."
+      badPath: "Invalid path"
+      missingImage: "Image unavailable. Select it again."
+      imageLimit: "Image exceeds 20 MB"
+      totalLimit: "Images exceed 20 MB in total"
+      badFormat: "Expected PNG, JPEG, GIF or WebP"
+      attachment: "Attachment"
+      localOnly: "Local service required"
+      noModels: "No connected models"
+      allowAction: "Allow this action?"
+      rejectAction: "Reject"
+      allowOnce: "Allow once"
+      questionTitle: "OpenCode question"
+      negative: "No"
+      positive: "Yes"
+      refreshRequest: "Request changed. Refresh the chat."
+      checkRequest: "Request changed. Check the chat."
+      modelError: "Model error"
+      badFolder: "Enter the full path to an existing folder"
+      untitled: "Untitled"
+      refreshSessions: "Refresh the session list"
+      stopFirst: "Stop the response in this session first"
+      missingModel: "Session model unavailable. Refresh models."
+      changedChat: "Session changed. Check the recipient and try again."
+      missingFolder: "Folder no longer available"
+      shutdown: "Stop now"
+      confirmStop: "Stop the shared OpenCode service? Other clients may disconnect."
+      activeTasks: "Service in use. Finish active tasks first."
+      stopFailed: "Could not safely stop the service"
+      offline: "Service stopped · tap to start"
+      failed: "Request failed. Check OpenCode."
+      httpError: "Service error"
+    }
+    ru {
+      sharedFolders: "Доверенные папки"
+      cancel: "Отмена"
+      formats: "PNG, JPEG, GIF, WebP · до 20 МБ суммарно"
+      loading: "Загрузка…"
+      retry: "Повторить"
+      grantFolder: "Добавьте папку в разрешениях лаунчера"
+      emptyFolder: "Нет доступных картинок или подпапок"
+      previous: "‹ Назад"
+      nextPage: "Далее ›"
+      selectedCount: "Выбрано: "
+      done: "Готово"
+      modelName: "Модель"
+      interrupt: "Стоп"
+      createHere: "+ Здесь"
+      opening: "Открываю новый диалог…"
+      backChat: "‹ Вернуться в чат"
+      sessionsLabel: "Сессии"
+      newChat: "Новый диалог"
+      timeout: "Нет подтверждения. Проверьте чат и повторите."
+      recentChats: "Недавние"
+      backFolders: "‹ Папки"
+      folderList: "Папки"
+      folderPath: "Полный путь к папке"
+      openFolder: "Открыть"
+      emptyList: "Сессий пока нет"
+      deletePrompt: "Удалить сессию и дочерние диалоги безвозвратно?"
+      removeChat: "Удалить"
+      reasoning: "Рассуждения · "
+      automatic: "Авто"
+      terminalForm: "Откройте форму в терминале ↗"
+      replying: "Отправляю ответ…"
+      submitReply: "Отправить ответ"
+      pickReply: "Выберите ответ"
+      reload: "Обновить"
+      codeBlock: "Код"
+      copyCode: "Копировать"
+      swipeTable: "↔ Листайте таблицу вбок"
+      sending: "Отправка сообщения…"
+      waitModel: "Жду ответа модели…"
+      thinking: "Модель думает…"
+      writing: "Модель пишет ответ…"
+      usingTool: "Выполняется инструмент…"
+      retrying: "Повторная попытка…"
+      recover: "Нет подтверждения · нажмите, чтобы вернуть текст"
+      working: "OpenCode работает…"
+      newPath: "Новый диалог · "
+      serviceLabel: "OpenCode · активен"
+      sleeping: "OpenCode · спящий режим"
+      checkIn: "Проверка простоя через "
+      saveError: "Настройка не сохранилась. Выберите её ещё раз."
+      checking: "Проверка сервиса…"
+      wake: "Запустить сервис"
+      manage: "Управление сервисом"
+      autoStop: "Автоотключение"
+      mins: " мин"
+      saving: "Экономия энергии"
+      enabled: "Вкл."
+      disabled: "Выкл."
+      savingInfo: "Авто — 30 с при системной экономии без зарядки. Вкл. — всегда 30 с. Выкл. — по таймеру."
+      profileInfo: "Авто: на зарядке — 15 мин, от 30% — 5 мин, ниже 30% — 2 мин, ниже 15% — 30 с."
+      secondsUnit: " с"
+      sleepInfo: "При отправке сообщения OpenCode запустится автоматически."
+      ask: "Спросить OpenCode"
+      browseError: "Не удалось открыть папку. Проверьте доступ в лаунчере."
+      badPath: "Неверный путь"
+      missingImage: "Картинка недоступна. Выберите её заново."
+      imageLimit: "Картинка больше 20 МБ"
+      totalLimit: "Общий размер картинок больше 20 МБ"
+      badFormat: "Ожидается PNG, JPEG, GIF или WebP"
+      attachment: "Вложение"
+      localOnly: "Нужен локальный сервис"
+      noModels: "Нет подключённых моделей"
+      allowAction: "Разрешить действие?"
+      rejectAction: "Отклонить"
+      allowOnce: "Разрешить один раз"
+      questionTitle: "Вопрос OpenCode"
+      negative: "Нет"
+      positive: "Да"
+      refreshRequest: "Запрос изменился. Обновите чат."
+      checkRequest: "Запрос изменился. Проверьте чат."
+      modelError: "Ошибка модели"
+      badFolder: "Укажите полный путь к существующей папке"
+      untitled: "Без названия"
+      refreshSessions: "Обновите список сессий"
+      stopFirst: "Сначала остановите ответ в этой сессии"
+      missingModel: "Модель сессии недоступна. Обновите модели."
+      changedChat: "Сессия изменилась. Проверьте получателя и повторите отправку."
+      missingFolder: "Папка больше недоступна"
+      shutdown: "Остановить сейчас"
+      confirmStop: "Остановить общий сервис OpenCode? Другие клиенты могут отключиться."
+      activeTasks: "Сервис занят. Сначала завершите активные задачи."
+      stopFailed: "Не удалось безопасно остановить сервис"
+      offline: "Сервис остановлен · нажмите для запуска"
+      failed: "Сбой запроса. Проверьте OpenCode."
+      httpError: "Ошибка сервиса"
+    }
+  }
+  component ChatButton(label, chosen = false, tint = accent) {
+    Row {
+      align: center
+      height: 34
+      padding: [9, 0]
+      radius: 9
+      border: 1
+      borderColor: alpha(tint, chosen ? 0.8 : 0.44)
+      background: alpha(tint, chosen ? 0.18 : 0.08)
+      Text { text: label; fontSize: 14; color: tint; maxLines: 1 }
+    }
+  }
+  source oc = file("~/.local/state/opencode/store-chat.json") json
+  let tableStart = "^[^|\\n]*\\|[^\\n]*\\n[ \\t]*\\|?[ \\t]*:?-+:?[ \\t]*(?:\\|[ \\t]*:?-+:?[ \\t]*)+\\|?[ \\t]*\\r?$"
+  let tableBlocks = "(?ms)" + tableStart + "(?:\\n[^|\\n]*\\|[^\\n]*)*|.+?(?=" + tableStart + "|\\z)"
+  let inlineMd = "\\*\\*[^*\\n]+\\*\\*|`[^`\\n]+`|[^*`]+|[*`]"
+  let errors = {badPath: str.badPath, missingImage: str.missingImage, imageLimit: str.imageLimit, totalLimit: str.totalLimit, badFormat: str.badFormat, localOnly: str.localOnly, noModels: str.noModels, refreshRequest: str.refreshRequest, checkRequest: str.checkRequest, badFolder: str.badFolder, refreshSessions: str.refreshSessions, stopFirst: str.stopFirst, missingModel: str.missingModel, changedChat: str.changedChat, missingFolder: str.missingFolder, activeTasks: str.activeTasks, stopFailed: str.stopFailed, httpError: str.httpError}
+  let errorText = (errors[oc.errorKey ?? oc.error ?? ""] ?? (len(oc.errorKey) > 0 ? str.failed : oc.error)) + (oc.status == null ? "" : " " + oc.status)
+  state powerMenu = false
+  state confirmPower = false
+  state powerChoice = ""
+  on powerMenu { powerChoice = "" }
+  source policy = file("~/.local/state/opencode/idle-settings.json") json
+  source batteryInfo = android.battery
+  source deviceModes = android.modes
+  source power = cmd("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; python3 ~/.local/state/opencode/code-chat-idle-1.py status ${sh(toJson([oc.offline, oc.busy, oc.request, oc.sendReceipt, powerMenu]))}") every 1m json
+  source moment = clock every 1s
+  state pickedMinutes = -1
+  state pickedMode = ""
+  state minutesAt = 0
+  state modeAt = 0
+  let minuteMismatch = pickedMinutes >= 0 && pickedMinutes != policy.minutes
+  let modeMismatch = pickedMode != "" && pickedMode != policy.mode
+  let minutes = minuteMismatch && moment - minutesAt < 10 ? pickedMinutes : (policy.minutes ?? 0)
+  let mode = modeMismatch && moment - modeAt < 10 ? pickedMode : (policy.mode ?? "auto")
+  let saveFailed = (minuteMismatch && moment - minutesAt >= 10) || (modeMismatch && moment - modeAt >= 10)
+  let pluggedIn = batteryInfo.charging || batteryInfo.plugged != null
+  let charge = batteryInfo.level ?? 100
+  let autoSeconds = pluggedIn ? 900 : charge >= 0 && charge < 15 ? 30 : charge >= 0 && charge < 30 ? 120 : 300
+  let secondsIdle = mode == "on" || (mode == "auto" && deviceModes.saver && !pluggedIn) ? 30 : minutes == 0 ? autoSeconds : minutes * 60
+  let effectiveTime = secondsIdle < 60 ? secondsIdle + str.secondsUnit : floor(secondsIdle / 60) + str.mins
+  let remaining = powerMenu && power.lastUse != null ? max(0, ceil(power.lastUse + secondsIdle - moment)) : 0
+  let countdown = (remaining < 600 ? "0" : "") + floor(remaining / 60) + ":" + (remaining % 60 < 10 ? "0" : "") + (remaining % 60)
+  on oc.busy { powerMenu = false; confirmPower = false }
+  state browsing = false
+  state location = "" persist
+  state sheet = 0
+  state photos = []
+  state picked = []
+  state sentPhotos = []
+  let pickedBytes = sum(picked, p => p.size)
+  source listing = cmd(browsing ? "umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs browse ${sh(location)} ${sh(sheet)}" : "echo '{}'") every 5m json
+  state selecting = false
+  state sessions = false
+  let card = oc.card
+  state replyToken = ""
+  state replyTicks = 0
+  let replying = replyToken != "" && replyToken != oc.replyReceipt && replyTicks < 16
+  state chosenId = ""
+  state choice = -1
+  on card.id { chosenId = ""; choice = -1 }
+  state confirmId = ""
+  state input = ""
+  state outgoing = ""
+  state receipt = ""
+  state elapsed = 0
+  let waiting = receipt != "" && receipt != oc.sendReceipt
+  let posting = waiting && elapsed < 35
+  let activityLabels = {waiting: str.waitModel, thinking: str.thinking, writing: str.writing, tool: str.usingTool, retry: str.retrying}
+  on receipt {
+    if receipt != "" {
+      sentPhotos = photos
+      photos = []
+      elapsed = 0
+      input = ""
+      selecting = false
+      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs send ${sh(outgoing)} ${sh(oc.sid ?? "")} ${sh(receipt)} ${sh(toJson(sentPhotos.map(p => p.path)))}")
+    }
+  }
+  on oc.sendReceipt {
+    if receipt != "" && receipt == oc.sendReceipt && receipt != oc.sentReceipt && len(oc.error) > 0 {
+      if input == "" { input = outgoing }
+      if len(photos) == 0 { photos = sentPhotos }
+    }
+  }
+  state folders = false
+  state folder = ""
+  state custom = ""
+  state ticket = ""
+  state ticks = 0
+  let pending = ticket != "" && ticket != (oc.request ?? "") && ticks < 12
+  let canStop = !oc.busy && !posting && !pending && !replying
+  let inside = sessions && folders && folder != ""
+  let recent = oc.sessions ?? []
+  let visibleChats = inside ? recent.filter(s => s.path == folder) : recent.take(100)
+  every 2s {
+    if replying { replyTicks = replyTicks + 1 }
+    if posting { elapsed = elapsed + 1 }
+    if pending { ticks = ticks + 1 }
+    if oc.busy && !oc.offline { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs poll") }
+  }
+  Column {
+    gap: 6
+    if browsing {
+      Row {
+        align: center
+        if location != "" { Box { ChatButton { label: "‹" }; onTap: { location = join(take(split(location, "/"), len(split(location, "/")) - 1), "/"); sheet = 0 } } }
+        Text { text: location == "" ? str.sharedFolders : last(split(location, "/")); weight: 1; color: accent; maxLines: 2 }
+        Box { ChatButton { label: str.cancel }; onTap: browsing = false }
+      }
+      Text { text: str.formats; style: small; color: muted }
+      if listing.path != location || listing.page != sheet {
+        Text { text: str.loading }
+      } else if listing.error != null {
+        Text { text: str.browseError; color: red }
+        Box { ChatButton { label: str.retry }; onTap: refresh() }
+      } else {
+        Column {
+          weight: 1
+          lazy: true
+          if len(listing.items) == 0 { Text { text: location == "" ? str.grantFolder : str.emptyFolder; color: muted } }
+          for item in listing.items key item.name {
+            let fullPath = location == "" ? item.name : location + "/" + item.name
+            let checked = any(picked, p => p.path == fullPath)
+            let over = !item.dir && !checked && pickedBytes + item.size > 20000000
+            Row {
+              fill: width
+              align: center
+              padding: [6, 12]
+              background: checked ? surface : transparent
+              radius: 10
+              Text { text: item.dir ? "📁" : checked ? "☑" : "☐"; color: checked ? accent : foreground; fontSize: 19 }
+              Text { text: item.name; weight: 1; maxLines: 3; color: item.dir || checked ? accent : foreground }
+              Text { text: item.dir ? "›" : fmtBytes(item.size); color: over ? red : muted; style: small }
+              onTap: {
+                if item.dir { location = fullPath; sheet = 0 }
+                else if checked { picked = picked.filter(p => p.path != fullPath); haptic() }
+                else if !over { picked = flatten([picked, [{path: fullPath, size: item.size}]]); haptic() }
+              }
+            }
+          }
+        }
+        Row {
+          if sheet > 0 { Box { ChatButton { label: str.previous }; onTap: sheet = sheet - 1 } }
+          if listing.more { Box { ChatButton { label: str.nextPage }; onTap: sheet = sheet + 1 } }
+        }
+      }
+      Row {
+        align: center
+        Text { text: str.selectedCount + len(picked) + " · " + fmtBytes(pickedBytes); weight: 1; fontSize: 13 }
+        Box { ChatButton { label: str.done }; onTap: { photos = picked; browsing = false } }
+      }
+    } else {
+    Row {
+      align: center
+      gap: 6
+      Row {
+        weight: 1
+        align: center
+        height: 34
+        padding: [9, 0]
+        radius: 9
+        border: 1
+        borderColor: alpha(accent, selecting ? 0.8 : 0.44)
+        background: alpha(accent, selecting ? 0.18 : 0.08)
+        Text { text: oc.model.name ?? str.modelName; color: accent; weight: 1; maxLines: 1; fontSize: 14 }
+        Text { text: selecting ? "▴" : "▾"; color: accent; fontSize: 14 }
+        onTap: { haptic(); powerMenu = false; sessions = false; selecting = !selecting }
+      }
+      if oc.busy && !pending {
+        Row {
+          align: center; height: 34; padding: [8, 0]; radius: 9; border: 1
+          borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
+          Text { text: str.interrupt; color: accent; fontSize: 14 }
+          onTap: { if !posting { haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs stop") } }
+        }
+      }
+      Row {
+        align: center; justify: center; height: 34; width: inside ? 84 : 36; radius: 9; border: 1
+        borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
+        Text { text: pending ? "…" : inside ? str.createHere : "+"; color: accent; fontSize: inside ? 14 : 19 }
+        onTap: {
+          if !pending && !posting {
+            haptic()
+            let target = inside ? folder : "/root"
+            ticks = 0
+            ticket = "new-${random(100000000)}"
+            sessions = false
+            selecting = false
+            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs new ${sh(target)} ${sh(ticket)}")
+          }
+        }
+      }
+      Row {
+        align: center; justify: center; height: 34; width: 36; radius: 9; border: 1
+        borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
+        Text { text: "↗"; color: accent; fontSize: 18 }
+        onTap: { if oc.sid != null { terminal("opencode -s ${sh(oc.sid)}") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs models") } }
+      }
+    }
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      Box {
+        ChatButton { label: sessions ? str.backChat : str.sessionsLabel + " ▾" }
+        onTap: { if !pending && !posting { haptic(); powerMenu = false; confirmId = ""; selecting = false; sessions = !sessions; folders = false; if sessions { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs sessions") } } }
+      }
+      if !sessions {
+        Text { text: pending ? str.opening : len(oc.title) > 0 ? oc.title : str.newChat; weight: 1; maxLines: 2; fontSize: 14; fontWeight: 600; font: sans; color: foreground }
+      }
+    }
+    if ticks >= 12 && ticket != (oc.request ?? "") { Text { text: str.timeout; color: red } }
+    if pending {
+      Spacer { weight: 1 }
+    } else if sessions {
+      Row {
+        Box { ChatButton { label: str.recentChats; chosen: !folders }; onTap: { haptic(); confirmId = ""; folders = false } }
+        Box { ChatButton { label: inside ? str.backFolders : str.folderList; chosen: folders }; onTap: { haptic(); confirmId = ""; folders = true; folder = "" } }
+      }
+      if inside {
+        Text { text: folder; color: accent; fontSize: 13 }
+      } else if folders {
+        Row {
+          Input { text: custom; weight: 1; placeholder: str.folderPath; onChange: custom = value; onSubmit: { if trim(value) != "" { folder = trim(value) } } }
+          Box { ChatButton { label: str.openFolder }; onTap: { if trim(custom) != "" { folder = trim(custom) } } }
+        }
+      }
+      Column {
+        weight: 1
+        lazy: true
+        if len(oc.error) > 0 { Text { text: errorText; color: red } }
+        if folders && !inside {
+          for d in unique(flatten([["/root"], recent.map(s => s.path)])) key d {
+            Text { text: d + "  ·  " + count(recent, s => s.path == d); padding: [8, 12]; fill: width; color: accent; onTap: { folder = d; haptic() } }
+          }
+        } else {
+        if len(visibleChats) == 0 { Text { text: str.emptyList; style: muted } }
+        for s in visibleChats key s.id {
+          Column {
+            fill: width
+            padding: [8, 8]
+            background: s.id == oc.sid ? surface : transparent
+            radius: 10
+            Row {
+              align: center
+              Column {
+                weight: 1
+                onTap: { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs switch ${sh(s.id)}"); sessions = false }
+                Text { text: len(s.title) > 0 ? s.title : str.untitled; maxLines: 2; fontSize: 14; color: s.id == oc.sid ? accent : foreground }
+                Text { text: fmtTime(s.updated, "dd.MM HH:mm") + "  ·  " + s.path; style: small; maxLines: 1; color: muted }
+              }
+              Text { text: "🗑️"; fontSize: 19; padding: [10, 12]; onTap: { haptic(); confirmId = confirmId == s.id ? "" : s.id } }
+            }
+            if confirmId == s.id {
+              Text { text: str.deletePrompt; color: red; fontSize: 13 }
+              Row {
+                Box { ChatButton { label: str.removeChat; tint: red }; onTap: { confirmId = ""; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs delete ${sh(s.id)}") } }
+                Box { ChatButton { label: str.cancel }; onTap: confirmId = "" }
+              }
+            }
+          }
+        }
+        }
+      }
+    } else if selecting {
+      if len(oc.model.levels) > 0 {
+        Text { text: str.reasoning + (oc.model.variant ?? str.automatic); style: small }
+        Row {
+          scroll: true
+          for v in flatten([["auto"], oc.model.levels]) {
+            Box { ChatButton { label: v == "auto" ? str.automatic : v; chosen: (oc.model.variant ?? "auto") == v }; onTap: { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs level ${sh(v)}"); selecting = false } }
+          }
+        }
+      }
+      Column {
+        lazy: true
+        weight: 1
+        for m in oc.models key m.key {
+          Text {
+            text: m.name + " · " + m.providerID
+            color: m.key == oc.model.key ? accent : foreground
+            background: m.key == oc.model.key ? surface : transparent
+            radius: 10
+            padding: [8, 10]
+            fill: width
+            onTap: { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs choose ${sh(m.key)}"); selecting = false }
+          }
+        }
+      }
+    } else if card != null {
+      Text { text: card.kind == "permission" ? str.allowAction : str.questionTitle; color: accent; fontSize: 17 }
+      Column {
+        weight: 1
+        scroll: true
+        gap: 8
+        Text { text: card.detail; fontSize: 14; fill: width }
+        for idx in range(len(card.choices)) {
+          let option = card.choices[idx]
+          Column {
+            fill: width
+            padding: [10, 12]
+            background: surface
+            radius: 10
+            let selected = chosenId == card.id && choice == idx
+            Text { text: (selected ? "● " : "○ ") + (card.kind == "permission" ? (option.value == "once" ? str.allowOnce : str.rejectAction) : option.label == "negative" && option.value == false ? str.negative : option.label == "positive" && option.value == true ? str.positive : option.label); color: selected ? accent : foreground; fontSize: 15 }
+            if len(option.description) > 0 { Text { text: option.description; style: small } }
+            onTap: { if !replying { haptic(); chosenId = card.id; choice = idx } }
+          }
+        }
+      }
+      if len(oc.error) > 0 { Text { text: errorText; color: red; fontSize: 13 } }
+      if len(card.choices) == 0 {
+        Text { text: str.terminalForm; color: accent }
+      } else if replying {
+        Text { text: str.replying }
+      } else if chosenId == card.id && choice >= 0 {
+        Box {
+          ChatButton { label: card.kind == "permission" ? (card.choices[choice].value == "once" ? str.allowOnce : str.rejectAction) : str.submitReply }
+          onTap: {
+            if !replying && chosenId == card.id {
+              haptic()
+              replyTicks = 0
+              replyToken = "reply-${random(100000000)}"
+              run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs reply ${sh(card.sid)} ${sh(chosenId)} ${sh(choice)} ${sh(replyToken)}")
+            }
+          }
+        }
+      } else {
+        Text { text: str.pickReply; color: muted }
+      }
+      Box { ChatButton { label: str.reload }; onTap: run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs update") }
+    } else {
+      Column {
+        lazy: true
+        reverse: true
+        weight: 1
+        if waiting {
+          Text { text: join(sentPhotos.map(p => "📎 " + last(split(p.path, "/")) + "\n"), "") + outgoing; fontSize: 14; fill: width; color: #999999; padding: [4, 6]; onTap: { copy(outgoing); haptic() } }
+        }
+        for msg in oc.messages key msg.id {
+          Column {
+            fill: width
+            for part in matchAll(msg.failed && len(msg.text) == 0 ? str.modelError : msg.text, "(?ms)(^ *```([^`\\r\\n]*)\\r?\\n(.*?)(?:^ *```[ \\t]*\\r?$|\\z)|.+?(?=^ *```[^`\\r\\n]*\\r?\\n|\\z))") {
+              if startsWith(trim(part[0]), "```") && contains(part[0], "\n") {
+                Column {
+                  fill: width
+                  background: #19212c
+                  radius: 10
+                  padding: 8
+                  Row {
+                    align: center
+                    Text { text: len(trim(part[1])) > 0 ? trim(part[1]) : str.codeBlock; weight: 1; color: #b7c8df; maxLines: 1 }
+                    Box { ChatButton { label: str.copyCode }; onTap: { copy(part[2]); haptic() } }
+                  }
+                  Text { text: part[2]; font: mono; fontSize: 13; fill: width; color: #eef4ff }
+                }
+              } else if len(trim(part[0])) > 0 {
+                for block in contains(part[0], "|") ? matchAll(part[0], tableBlocks) : [part[0]] {
+                  if match(block, "(?m)\\A" + tableStart) != null {
+                    let rows = lines(replace(block, "\\|", "\uE000")).map(r => trim(r))
+                    let grid = rows.map(r => split(sub(r, startsWith(r, "|") ? 1 : 0, endsWith(r, "|") ? len(r) - 1 : len(r)), "|"))
+                    let cols = len(grid[0])
+                    if cols > 2 { Text { text: str.swipeTable; fontSize: 11; color: foreground; padding: [4, 2] } }
+                    Row {
+                      fill: width
+                      scroll: cols > 2
+                      gap: 0
+                      Column {
+                        width: cols > 2 ? cols * 128 : null
+                        fill: cols > 2 ? "none" : "width"
+                        radius: 8
+                        border: 1
+                        borderColor: alpha(accent, 0.28)
+                        gap: 0
+                        onTap: { copy(block); haptic() }
+                        for i in range(len(grid)) {
+                          if i != 1 {
+                            Row {
+                              fill: width
+                              gap: 1
+                              background: i == 0 ? alpha(accent, 0.15) : i % 2 == 0 ? surface : transparent
+                              for c in range(cols) {
+                                let cell = replace(trim(grid[i][c] ?? ""), "\uE000", "|")
+                                Text {
+                                  weight: 1
+                                  padding: [7, 7]
+                                  font: sans
+                                  fontSize: 13
+                                  color: i == 0 ? accent : foreground
+                                  spans: matchAll(cell, inlineMd).map(t => startsWith(t, "**") && len(t) > 4 ? {text: sub(t, 2, len(t)-2), bold: true} : startsWith(t, "`") && len(t) > 2 ? {text: sub(t, 1, len(t)-1), font: "mono"} : i == 0 ? {text: t, bold: true} : t)
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  } else if len(trim(block)) > 0 {
+                    Text {
+                      spans: matchAll(trim(block), inlineMd).map(t => startsWith(t, "**") && len(t) > 4 ? {text: sub(t, 2, len(t)-2), bold: true} : startsWith(t, "`") && len(t) > 2 ? {text: sub(t, 1, len(t)-1), font: "mono", color: accent} : t)
+                      fontSize: 14; fill: width; color: msg.user ? (oc.busy && oc.sending && msg.id == oc.messages[0].id ? #999999 : accent) : foreground; padding: [4, 6]; onTap: { copy(msg.text); haptic() }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if !posting && (waiting || len(oc.error) > 0) {
+        Text {
+          text: waiting ? str.recover : errorText
+          style: small
+          color: red
+          onTap: { if waiting { input = outgoing; photos = sentPhotos; receipt = "" } else if len(oc.draft) > 0 { input = oc.draft }; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs update") }
+        }
+      } else if oc.sid == null && !posting {
+        Text { text: str.newPath + (oc.directory ?? "/root"); style: small; maxLines: 1 }
+      }
+      if powerMenu {
+        Column {
+          fill: width
+          padding: 12
+          radius: 12
+          background: surface
+          gap: 3
+          Row {
+            align: center
+            Text { text: str.manage; weight: 1; fontSize: 16; color: accent }
+            Text { text: "✕"; padding: [8, 6]; onTap: { powerMenu = false; confirmPower = false } }
+          }
+          if confirmPower && canStop && power.up == true {
+            Text { text: str.confirmStop; fontSize: 13 }
+            Row {
+              Box { ChatButton { label: str.cancel }; onTap: confirmPower = false }
+              Box { ChatButton { label: str.shutdown; tint: red }; onTap: { haptic(); powerMenu = false; confirmPower = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-1.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs shutdown") } }
+            }
+          } else {
+            if saveFailed { Text { text: str.saveError; color: red; fontSize: 12 } }
+            if power.up == true && canStop && remaining > 0 {
+              Text { text: str.checkIn + countdown; fontSize: 13; color: foreground }
+            }
+            if power.up == true && canStop {
+              Text { text: str.shutdown; color: red; fontSize: 14; fill: width; padding: [0, 8]; onTap: { haptic(); confirmPower = true } }
+            } else if !canStop {
+              Text { text: str.activeTasks; style: small; padding: [0, 6] }
+            } else {
+              Text { text: power.up == false ? str.wake : str.reload; color: accent; padding: [0, 8]; onTap: { powerMenu = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-1.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-1.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-1.mjs.$$.tmp ~/.local/state/opencode/code-chat-1.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-1.mjs update") } }
+            }
+            Row {
+              align: center
+              padding: [0, 8]
+              onTap: powerChoice = powerChoice == "time" ? "" : "time"
+              Text { text: str.autoStop; weight: 1; fontSize: 14 }
+              Text { text: (minutes == 0 ? str.automatic + (effectiveTime == "" ? "" : " · " + effectiveTime) : minutes + str.mins) + (powerChoice == "time" ? " ▴" : " ▾"); color: accent; fontSize: 14 }
+            }
+            if powerChoice == "time" {
+              Text { text: str.profileInfo; fontSize: 12 }
+              Row {
+                Text { text: str.automatic; padding: [4, 9]; fontSize: 13; color: minutes == 0 ? accent : foreground; onTap: { pickedMinutes = 0; minutesAt = moment; powerChoice = ""; haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; python3 ~/.local/state/opencode/code-chat-idle-1.py set minutes 0") } }
+                for n in [1, 2, 5, 10, 15, 30] {
+                  Text { text: "" + n; weight: 1; padding: [5, 9]; color: minutes == n ? accent : foreground; onTap: { pickedMinutes = n; minutesAt = moment; powerChoice = ""; haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; python3 ~/.local/state/opencode/code-chat-idle-1.py set minutes ${sh(n)}") } }
+                }
+              }
+            }
+            Row {
+              align: center
+              padding: [0, 8]
+              onTap: powerChoice = powerChoice == "mode" ? "" : "mode"
+              Text { text: str.saving; weight: 1; fontSize: 14 }
+              Text { text: (mode == "auto" ? str.automatic : mode == "on" ? str.enabled : str.disabled) + (powerChoice == "mode" ? " ▴" : " ▾"); color: accent; fontSize: 14 }
+            }
+            if powerChoice == "mode" {
+              Row {
+                for m in ["auto", "on", "off"] {
+                  Text { text: m == "auto" ? str.automatic : m == "on" ? str.enabled : str.disabled; weight: 1; padding: [3, 8]; color: mode == m ? accent : foreground; onTap: { pickedMode = m; modeAt = moment; powerChoice = ""; haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-1.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-1.py.$$.tmp ~/.local/state/opencode/code-chat-idle-1.py; }; python3 ~/.local/state/opencode/code-chat-idle-1.py set mode ${sh(m)}") } }
+                }
+              }
+              Text { text: str.savingInfo; fontSize: 12 }
+            }
+          }
+        }
+      }
+      Row {
+        align: center
+        fill: width
+        padding: [6, 7]
+        gap: 7
+        onTap: { haptic(); confirmPower = false; powerMenu = !powerMenu }
+        Text { text: power.up == true || oc.busy ? "●" : "○"; color: power.up == true || oc.busy ? #65c58d : muted; fontSize: 14 }
+        if posting || oc.busy {
+          Text { text: posting ? str.sending : (activityLabels[oc.activity ?? ""] ?? str.working); weight: 1; fontSize: 13; color: foreground; maxLines: 1 }
+        } else {
+          Spacer { weight: 1 }
+        }
+        Text { text: powerMenu ? "▴" : "▾"; color: accent; fontSize: 14 }
+      }
+    }
+    if !pending && !sessions && card == null {
+    if len(photos) > 0 {
+      Column {
+        height: min(len(photos), 3) * 36
+        lazy: true
+        gap: 0
+        for pic in photos key pic.path {
+          Row {
+            height: 36
+            align: center
+            Text { text: "📎 " + last(split(pic.path, "/")); weight: 1; color: accent; fontSize: 13; maxLines: 1 }
+            Text { text: fmtBytes(pic.size); style: small; color: muted }
+            Text { text: "✕"; padding: [12, 7]; onTap: photos = photos.filter(p => p.path != pic.path) }
+          }
+        }
+      }
+    }
+    Row {
+      align: center
+      background: surface
+      radius: 12
+      padding: [8, 4]
+      Text { text: "📎"; fontSize: 20; padding: [5, 6]; onTap: { if !posting { picked = photos; sheet = 0; browsing = true; selecting = false } } }
+      Input {
+        text: input
+        weight: 1
+        lines: 3
+        underline: false
+        placeholder: str.ask
+        onChange: input = value
+        onSubmit: { if !posting && (trim(value) != "" || len(photos) > 0) { outgoing = value; receipt = "msg-${random(100000000)}" } }
+      }
+      Box { ChatButton { label: posting ? "…" : "➤" }; onTap: { if !posting && (trim(input) != "" || len(photos) > 0) { outgoing = input; receipt = "msg-${random(100000000)}" } } }
+    }
+    }
+    }
+  }
+}
