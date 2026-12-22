@@ -1,0 +1,2203 @@
+app "Wi-Fi скан" {
+  meta {
+    owl: 17
+    description: "Wi-Fi scanner: finds devices, follows router and provider chains, identifies devices, and full-scans all TCP ports of any device on tap"
+    version: "1.0.0"
+    license: "MIT"
+    category: "system"
+  }
+
+  requires { pacman: ["python", "python-zeroconf", "python-cryptography", "iproute2"] }
+
+  state selected = ""
+  state deep_ip = ""
+
+  let scanCode = """
+#!/usr/bin/env python3
+import asyncio
+import concurrent.futures
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+
+BASE = os.path.join(os.path.expanduser('~'), '.cache', 'omalauncher-wifi-scan')
+try:
+    os.makedirs(BASE, exist_ok=True)
+except Exception:
+    pass
+CACHE_FILE = os.path.join(BASE, 'cache.json')
+GENERIC_TITLES = {
+    'Яндекс Станция', 'Tuya устройство', 'Android-телефон',
+    'Устройство в сети', 'Веб-устройство', 'Устройство с SSH',
+}
+
+PORT_NAMES = {
+    21: 'FTP', 22: 'SSH', 23: 'Telnet', 25: 'SMTP', 53: 'DNS', 80: 'HTTP',
+    81: 'HTTP', 110: 'POP3', 111: 'rpcbind', 139: 'NetBIOS', 143: 'IMAP',
+    443: 'HTTPS', 445: 'SMB', 548: 'AFP', 554: 'RTSP', 631: 'IPP',
+    993: 'IMAPS', 995: 'POP3S', 1883: 'MQTT', 1884: 'MQTT',
+    1961: 'YandexIO', 2049: 'NFS', 3000: 'HTTP', 3306: 'MySQL',
+    3389: 'RDP', 4357: '?', 5000: 'HTTP', 5081: 'YandexIO',
+    5355: 'LLMNR', 5357: 'WSD', 5432: 'PostgreSQL', 5555: 'ADB',
+    6053: 'ESPHome', 6379: 'Redis', 6668: 'Tuya', 7447: 'YandexIO',
+    7638: 'SLZB', 7681: 'ttyd', 8000: 'HTTP', 8080: 'HTTP',
+    8123: 'Home Assistant', 8124: '?', 8443: 'HTTPS', 8554: 'RTSP',
+    8899: '?', 9000: 'HTTP', 9090: 'Prometheus', 9999: '?',
+    10700: 'Wyoming', 11700: 'HassMic', 27017: 'MongoDB',
+    32400: 'Plex', 34567: '?', 49152: '?', 49153: '?',
+}
+
+HTTP_PORTS = [80, 81, 443, 3000, 5000, 7681, 8000, 8080, 8123, 8124, 8443]
+TLS_PORTS = [443, 8443, 1961, 5081, 7447, 8899]
+
+FULL_SERVICE_NAMES = dict(PORT_NAMES)
+FULL_SERVICE_NAMES.update({
+    20: 'FTP-data', 37: 'time', 43: 'whois', 49: 'TACACS+', 79: 'finger',
+    88: 'Kerberos', 102: 'ISO-TSAP', 113: 'ident', 119: 'NNTP', 123: 'NTP',
+    135: 'MSRPC', 137: 'NetBIOS-NS', 138: 'NetBIOS-DGM', 161: 'SNMP',
+    162: 'SNMP-trap', 179: 'BGP', 389: 'LDAP', 427: 'SLP', 465: 'SMTPS',
+    500: 'ISAKMP', 514: 'Syslog', 515: 'LPD', 520: 'RIP', 587: 'Submission',
+    636: 'LDAPS', 873: 'rsync', 902: 'VMware', 1080: 'SOCKS', 1194: 'OpenVPN',
+    1433: 'MSSQL', 1521: 'Oracle', 1723: 'PPTP', 1900: 'UPnP',
+    2000: 'Cisco SCCP', 2181: 'ZooKeeper', 2375: 'Docker', 2376: 'Docker TLS',
+    3001: 'HTTP', 3128: 'HTTP proxy', 4505: 'Salt', 4506: 'Salt',
+    5060: 'SIP', 5061: 'SIP TLS', 5672: 'AMQP', 5900: 'VNC',
+    5984: 'CouchDB', 5985: 'WinRM', 5986: 'WinRM TLS', 6000: 'X11',
+    6443: 'Kubernetes', 8081: 'HTTP', 8082: 'HTTP', 8088: 'HTTP',
+    8181: 'HTTP', 8883: 'MQTT TLS', 8888: 'HTTP', 9001: 'Tor',
+    9091: 'HTTP', 9100: 'JetDirect', 9200: 'Elasticsearch',
+    9300: 'Elasticsearch', 11211: 'Memcached', 15672: 'RabbitMQ mgmt',
+    25565: 'Minecraft', 50000: '?',
+})
+
+PLAIN_ONLY_PORTS = {
+    21, 22, 23, 25, 53, 80, 81, 110, 111, 143, 445, 1883, 1884, 6668,
+    7638, 7681, 8000, 8080, 8123, 8124, 10700, 11700,
+}
+SKIP_HTTP_PORTS = {
+    21, 22, 23, 25, 53, 110, 111, 143, 445, 1883, 1884, 3306, 5432,
+    6379, 6668, 7638, 10700, 11700, 27017,
+}
+
+YANDEX_MODELS = {
+    'yandexstation': ('Яндекс Станция', 'Станция (2018)'),
+    'yandexstation_2': ('Яндекс Станция Макс', 'Станция Макс (2020)'),
+    'yandexmini': ('Яндекс Станция Мини', 'Станция Мини (2019)'),
+    'yandexmini_2': ('Яндекс Станция Мини 2', 'Станция Мини 2 (2021)'),
+    'bergamot': ('Яндекс Станция Мини 3', 'Станция Мини 3 (2024)'),
+    'yandexmicro': ('Яндекс Станция Лайт', 'Станция Лайт (2021)'),
+    'plum': ('Яндекс Станция Лайт 2', 'Станция Лайт 2 (2024)'),
+    'yandexmidi': ('Яндекс Станция 2', 'Станция 2 (2022)'),
+    'cucumber': ('Яндекс Станция Миди', 'Станция Миди (2023)'),
+    'chiron': ('Яндекс Станция Дуо Макс', 'Станция Дуо Макс (2023)'),
+    'orion': ('Яндекс Станция 3', 'Станция 3 (2025)'),
+    'mango': ('Яндекс Станция Стрит', 'Станция Стрит (2025)'),
+    'pickle': ('Яндекс Станция Мини 3 Про', 'Станция Мини 3 Про (2025)'),
+}
+
+TUYA_NAMES = {}
+
+OUI_VENDORS = {
+    'ac15a2': 'TP-Link Systems Inc',
+    '3c0b59': 'Tuya Smart Inc.',
+    'bc351e': 'Tuya Smart Inc.',
+    '18de50': 'Tuya Smart Inc.',
+    '3c0b4f': 'Intertech Services AG',
+    'c8478c': 'Beken Corporation',
+    '000822': 'InPro Comm',
+}
+
+
+def load_oui():
+    return OUI_VENDORS
+
+
+def load_cache():
+    try:
+        with open(CACHE_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_cache(cache):
+    try:
+        tmp = CACHE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, CACHE_FILE)
+    except Exception:
+        pass
+
+
+def get_wifi_info():
+    iface = 'wlan0'
+    ip = ''
+    cidr = ''
+    try:
+        out = subprocess.check_output(
+            ['ip', '-4', '-o', 'addr', 'show'], text=True, timeout=3
+        )
+        lines = [l for l in out.splitlines() if ' inet ' in l]
+        chosen = None
+        for line in lines:
+            if re.search(r'\bwl\w*', line) and 'scope global' in line:
+                chosen = line
+                break
+        if not chosen:
+            for line in lines:
+                if 'scope global' in line and not line.strip().startswith(('1:', '3:')):
+                    chosen = line
+                    break
+        if chosen:
+            parts = chosen.split()
+            iface = parts[1].split('@')[0]
+            cidr = parts[3]
+            ip = cidr.split('/')[0]
+    except Exception:
+        pass
+    gateway = ''
+    try:
+        out = subprocess.check_output(
+            ['ip', '-4', 'route', 'show', 'default'], text=True, timeout=3
+        )
+        m = re.search(r'default via (\d+\.\d+\.\d+\.\d+)', out)
+        if m:
+            gateway = m.group(1)
+    except Exception:
+        pass
+    if not ip:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(('8.8.8.8', 80))
+            ip = s.getsockname()[0]
+        except Exception:
+            ip = '127.0.0.1'
+        finally:
+            s.close()
+    if not cidr:
+        cidr = ip + '/24'
+    parts = ip.split('.')
+    prefix = int(cidr.split('/')[1]) if '/' in cidr else 24
+    if prefix <= 24:
+        base = '.'.join(parts[:3]) + '.'
+        hosts = [base + str(i) for i in range(1, 255)]
+        subnet = base + '0/24'
+    else:
+        # small subnet: enumerate the actual range
+        import ipaddress
+        net = ipaddress.ip_network(cidr, strict=False)
+        hosts = [str(x) for x in net.hosts()][:254]
+        subnet = str(net)
+    if not gateway and hosts:
+        gateway = '.'.join(parts[:3]) + '.1'
+    return iface, ip, subnet, gateway, hosts
+
+
+async def _alive_probe(ip, timeout=0.35):
+    # A TCP SYN on port 80 gets an immediate RST/ACK from a live host and
+    # silence from an unused IP. ICMP sweep covers hosts that drop port 80.
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(ip, 80), timeout)
+        w.close()
+        return True
+    except (ConnectionRefusedError, ConnectionResetError):
+        return True
+    except Exception:
+        return False
+
+
+async def _alive_all(hosts):
+    sem = asyncio.Semaphore(128)
+
+    async def one(ip):
+        async with sem:
+            return ip, await _alive_probe(ip)
+
+    res = await asyncio.gather(*(one(ip) for ip in hosts))
+    return {ip for ip, ok in res if ok}
+
+
+def alive_scan(hosts):
+    try:
+        return asyncio.run(_alive_all(hosts))
+    except Exception:
+        return set()
+
+
+def icmp_sweep(base, timeout=1.2):
+    # Send ICMP echo requests to base1..base254 on one ping socket.
+    result = set()
+
+    def checksum(data):
+        if len(data) % 2:
+            data += b'\0'
+        s = sum(struct.unpack('!%dH' % (len(data) // 2), data))
+        s = (s >> 16) + (s & 0xffff)
+        s += s >> 16
+        return (~s) & 0xffff
+
+    try:
+        import select
+        import struct
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+        s.setblocking(False)
+        for i in range(1, 255):
+            ip = base + str(i)
+            ident = i & 0xffff
+            seq = (i * 7) & 0xffff
+            hdr = struct.pack('!BBHHH', 8, 0, 0, ident, seq)
+            pkt = struct.pack('!BBHHH', 8, 0, checksum(hdr + b'x'), ident, seq) + b'x'
+            try:
+                s.sendto(pkt, (ip, 0))
+            except Exception:
+                pass
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([s], [], [], max(0, end - time.time()))
+            if not r:
+                break
+            try:
+                data, addr = s.recvfrom(1024)
+            except Exception:
+                break
+            if len(data) >= 8 and data[0] == 0:
+                result.add(addr[0])
+        s.close()
+    except Exception:
+        pass
+    return result
+
+
+def upnp_router_details(gateway, timeout=1.5):
+    info = {}
+    if not gateway:
+        return info
+    service = 'urn:schemas-upnp-org:service:WANIPConnection:1'
+    base = 'http://%s:1900/ipc' % gateway
+
+    def soap(action, args=''):
+        import urllib.request
+        env = (
+            '<?xml version="1.0"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            '<s:Body><u:%s xmlns:u="%s">%s</u:%s></s:Body></s:Envelope>'
+            % (action, service, args, action)
+        )
+        req = urllib.request.Request(
+            base, data=env.encode(),
+            headers={
+                'Content-Type': 'text/xml; charset="utf-8"',
+                'SOAPACTION': '"%s#%s"' % (service, action),
+            },
+        )
+        try:
+            return urllib.request.urlopen(req, timeout=timeout).read(8192).decode('utf-8', 'replace')
+        except Exception:
+            return ''
+
+    r = soap('GetExternalIPAddress')
+    m = re.search(r'<NewExternalIPAddress>(.*?)</NewExternalIPAddress>', r)
+    if m and re.match(r'^\d+\.\d+\.\d+\.\d+$', m.group(1).strip()):
+        info['external_ip'] = m.group(1).strip()
+    r = soap('GetConnectionTypeInfo')
+    m = re.search(r'<NewConnectionType>(.*?)</NewConnectionType>', r)
+    if m:
+        info['connection_type'] = m.group(1).strip()
+    r = soap('GetStatusInfo')
+    m = re.search(r'<NewUptime>(.*?)</NewUptime>', r)
+    if m:
+        digits = re.sub(r'\D', '', m.group(1))
+        if digits:
+            sec = int(digits)
+            d, rem = divmod(sec, 86400)
+            h, rem = divmod(rem, 3600)
+            mn = rem // 60
+            info['uptime'] = (('%dд ' % d) if d else '') + '%dч %dм' % (h, mn)
+            info['uptime_sec'] = sec
+    mappings = []
+    for i in range(8):
+        r = soap('GetGenericPortMappingEntry',
+                 '<NewPortMappingIndex>%d</NewPortMappingIndex>' % i)
+        if 'NewExternalPort' not in r:
+            break
+        def tag(name):
+            mm = re.search(r'<%s>(.*?)</%s>' % (name, name), r)
+            return mm.group(1).strip() if mm else ''
+        mappings.append({
+            'ext': tag('NewExternalPort'),
+            'int': tag('NewInternalPort'),
+            'client': tag('NewInternalClient'),
+            'proto': tag('NewProtocol'),
+            'desc': tag('NewPortMappingDescription'),
+        })
+    if mappings:
+        info['mappings'] = mappings
+    return info
+
+
+def ip_whois_lookup(ip, timeout=4.0):
+    import urllib.request
+    out = {}
+    try:
+        url = 'https://ipwho.is/%s' % ip
+        req = urllib.request.Request(url, headers={'User-Agent': 'wifi-scan'})
+        data = json.loads(urllib.request.urlopen(req, timeout=timeout).read(16384).decode('utf-8', 'replace'))
+        if data.get('success', True):
+            for k in ('country', 'region', 'city', 'ip'):
+                if data.get(k):
+                    out[k] = str(data[k])
+            conn = data.get('connection') or {}
+            for k in ('asn', 'isp', 'org', 'domain'):
+                if conn.get(k):
+                    out[k] = str(conn[k])
+    except Exception:
+        pass
+    return out
+
+
+def public_ip_lookup(timeout=4.0):
+    import urllib.request
+    for url in ('https://api.ipify.org', 'https://ifconfig.me/ip'):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'wifi-scan'})
+            val = urllib.request.urlopen(req, timeout=timeout).read(64).decode('utf-8', 'replace').strip()
+            if re.match(r'^\d+\.\d+\.\d+\.\d+$', val):
+                return val
+        except Exception:
+            pass
+    return ''
+
+
+def upnp_wan_ip(gateway, timeout=2.0):
+    if not gateway:
+        return ''
+    import urllib.request
+    service = 'urn:schemas-upnp-org:service:WANIPConnection:1'
+    action = 'GetExternalIPAddress'
+    env = (
+        '<?xml version="1.0"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        '<s:Body><u:%s xmlns:u="%s"></u:%s></s:Body></s:Envelope>'
+        % (action, service, action)
+    )
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(
+                'http://%s:1900/ipc' % gateway,
+                data=env.encode(),
+                headers={
+                    'Content-Type': 'text/xml; charset="utf-8"',
+                    'SOAPACTION': '"%s#%s"' % (service, action),
+                },
+            )
+            xml = urllib.request.urlopen(req, timeout=timeout).read(4096).decode('utf-8', 'replace')
+            m = re.search(r'<NewExternalIPAddress>(.*?)</NewExternalIPAddress>', xml)
+            if m:
+                val = m.group(1).strip()
+                if re.match(r'^\d+\.\d+\.\d+\.\d+$', val) and val != '0.0.0.0':
+                    return val
+        except Exception:
+            time.sleep(0.2)
+    return ''
+
+
+def mdns_scan(seconds=4.0):
+    services = []
+    seen = {}
+    lock = threading.Lock()
+    types = {
+        '_yandexio._tcp.local.', '_home-assistant._tcp.local.',
+        '_slzb-06._tcp.local.', '_wyoming._tcp.local.', '_hassmic._tcp.local.',
+        '_http._tcp.local.', '_adb-tls-connect._tcp.local.', '_matter._tcp.local.',
+    }
+    try:
+        from zeroconf import Zeroconf, ServiceBrowser, ServiceStateChange
+    except Exception:
+        return services
+    zc = Zeroconf()
+
+    def on_type(zeroconf=None, service_type=None, name=None, state_change=None, **kw):
+        if state_change == ServiceStateChange.Added and name and name.endswith('.'):
+            with lock:
+                types.add(name)
+
+    b_type = ServiceBrowser(zc, '_services._dns-sd._udp.local.', handlers=[on_type])
+    time.sleep(min(1.2, seconds * 0.3))
+
+    def on_service(zeroconf=None, service_type=None, name=None, state_change=None, **kw):
+        if state_change not in (ServiceStateChange.Added, ServiceStateChange.Updated):
+            return
+        stype = service_type or kw.get('stype') or ''
+        try:
+            info = zc.get_service_info(stype, name, timeout=900)
+            if not info:
+                return
+            addrs = tuple(socket.inet_ntoa(a) for a in info.addresses)
+            props = {}
+            for k, v in (info.properties or {}).items():
+                ks = k.decode('utf-8', 'replace') if isinstance(k, bytes) else str(k)
+                vs = v.decode('utf-8', 'replace') if isinstance(v, bytes) else (v or '')
+                props[ks] = vs
+            key = (stype, name, addrs, info.port)
+            entry = {
+                'type': stype, 'name': name or '', 'addrs': list(addrs),
+                'port': info.port, 'server': info.server or '',
+                'props': props,
+            }
+            with lock:
+                old = seen.get(key)
+                if old is None:
+                    seen[key] = entry
+                    services.append(entry)
+                elif len(props) > len(old.get('props', {})):
+                    old['props'] = props
+                    old['server'] = entry['server']
+        except Exception:
+            pass
+
+    browsers = []
+    with lock:
+        type_list = sorted(types)
+    for t in type_list:
+        try:
+            browsers.append(ServiceBrowser(zc, t, handlers=[on_service]))
+        except Exception:
+            pass
+    remaining = max(0.5, seconds - min(1.2, seconds * 0.3))
+    time.sleep(remaining)
+    try:
+        b_type.cancel()
+        for b in browsers:
+            b.cancel()
+        zc.close()
+    except Exception:
+        pass
+    return services
+
+
+def tuya_scan(seconds=5.0):
+    return {}
+
+
+async def port_scan(live_ips, timeout=1.2):
+    found = {ip: [] for ip in live_ips}
+    sem = asyncio.Semaphore(180)
+    ports = list(PORT_NAMES.keys())
+
+    async def one(ip, p):
+        async with sem:
+            try:
+                r, w = await asyncio.wait_for(asyncio.open_connection(ip, p), timeout)
+                found[ip].append(p)
+                w.close()
+                try:
+                    await w.wait_closed()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    await asyncio.gather(*(one(ip, p) for ip in live_ips for p in ports))
+    for ip in found:
+        found[ip].sort()
+    return found
+
+
+def http_probe(ip, port, timeout=1.5):
+    if port in (443, 8443):
+        return None
+    try:
+        s = socket.create_connection((ip, port), timeout=timeout)
+        s.settimeout(timeout)
+        req = (
+            'GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: wifi-scan\r\n'
+            'Connection: close\r\n\r\n' % ip
+        ).encode()
+        s.sendall(req)
+        data = b''
+        while len(data) < 8192:
+            chunk = s.recv(2048)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        txt = data.decode('utf-8', 'replace')
+        header = txt.split('\r\n\r\n', 1)[0]
+        body = txt.split('\r\n\r\n', 1)[1] if '\r\n\r\n' in txt else ''
+        title_m = re.search(r'<title[^>]*>(.*?)</title>', body, re.I | re.S)
+        title = re.sub(r'\s+', ' ', title_m.group(1)).strip() if title_m else ''
+        server_m = re.search(r'(?im)^Server:\s*(.+)\s*$', header)
+        server = server_m.group(1).strip() if server_m else ''
+        return {'title': title, 'server': server, 'body': body[:4096], 'header': header}
+    except Exception:
+        return None
+
+
+def tls_probe(ip, port, timeout=1.5):
+    try:
+        ctx = ssl._create_unverified_context()
+        raw = socket.create_connection((ip, port), timeout=timeout)
+        raw.settimeout(timeout)
+        tls = ctx.wrap_socket(raw, server_hostname=ip)
+        cert = tls.getpeercert() or {}
+        version = tls.version()
+        tls.close()
+        def flat(name):
+            vals = []
+            for rdn in cert.get(name, []):
+                for k, v in rdn:
+                    vals.append('%s=%s' % (k, v))
+            return ', '.join(vals)
+        return {
+            'subject': flat('subject'), 'issuer': flat('issuer'),
+            'version': version,
+        }
+    except Exception:
+        return None
+
+
+def scan_ip_details(ip, ports):
+    info = {'http': [], 'tls': [], 'titles': [], 'servers': [], 'body': ''}
+    for p in ports:
+        if p in HTTP_PORTS:
+            res = http_probe(ip, p)
+            if res:
+                info['http'].append((p, res))
+                if res['title']:
+                    info['titles'].append(res['title'])
+                if res['server']:
+                    info['servers'].append(res['server'])
+                info['body'] += res['body']
+        if p in TLS_PORTS:
+            res = tls_probe(ip, p)
+            if res:
+                info['tls'].append((p, res))
+    return info
+
+
+def fmt_ports(ports):
+    if not ports:
+        return 'порты не найдены'
+    out = []
+    for p in ports:
+        name = PORT_NAMES.get(p, '?')
+        if name == '?':
+            out.append(str(p))
+        else:
+            out.append('%d %s' % (p, name))
+    return ' · '.join(out)
+
+
+def main():
+    t0 = time.time()
+    oui = load_oui()
+    cache = load_cache()
+    cache_new = {}
+    iface, my_ip, local_subnet, local_gateway, hosts = get_wifi_info()
+    local_base = '.'.join(my_ip.split('.')[:3]) + '.'
+    cache_meta = cache.get('__meta__') if isinstance(cache.get('__meta__'), dict) else {}
+    cached_networks = cache_meta.get('networks') if isinstance(cache_meta.get('networks'), list) else []
+    cached_router_wan = cache_meta.get('router_wan') if isinstance(cache_meta.get('router_wan'), dict) else {}
+
+    # Walk the router chain upwards while the router's WAN address is private.
+    networks = []
+    cur_wan = upnp_wan_ip(local_gateway)
+    if not cur_wan:
+        cur_wan = cached_router_wan.get(local_gateway) or cache_meta.get('wan_ip', '')
+    networks.append({
+        'level': 0, 'subnet': local_subnet, 'base': local_base,
+        'gateway': local_gateway, 'wan_ip': cur_wan,
+    })
+    for _ in range(4):
+        prev = networks[-1]
+        w = prev.get('wan_ip', '')
+        if not w:
+            break
+        try:
+            if not ipaddress.ip_address(w).is_private:
+                break
+        except Exception:
+            break
+        next_base = '.'.join(w.split('.')[:3]) + '.'
+        if any(n['base'] == next_base for n in networks):
+            break
+        next_subnet = next_base + '0/24'
+        cached_net = next((
+            n for n in cached_networks
+            if isinstance(n, dict) and (
+                n.get('base') == next_base
+                or (n.get('subnet') or '').startswith(next_base)
+                or (n.get('gateway') or '').startswith(next_base)
+            )
+        ), None)
+        candidates = []
+        if cached_net and cached_net.get('gateway'):
+            candidates.append(cached_net['gateway'])
+        for g in (next_base + '1', next_base + '254'):
+            if g not in candidates:
+                candidates.append(g)
+        next_gw = ''
+        next_wan = ''
+        for cand in candidates:
+            w2 = upnp_wan_ip(cand, timeout=1.5)
+            if w2:
+                next_gw = cand
+                next_wan = w2
+                break
+            cw = cached_router_wan.get(cand)
+            if not cw and cached_net and cached_net.get('gateway') == cand:
+                cw = cached_net.get('wan_ip', '')
+            if cw:
+                next_gw = cand
+                next_wan = cw
+                break
+        if not next_gw:
+            if cached_net and cached_net.get('gateway'):
+                next_gw = cached_net['gateway']
+                next_wan = cached_net.get('wan_ip', '')
+            else:
+                next_gw = next_base + '1'
+                next_wan = ''
+        networks.append({
+            'level': len(networks), 'subnet': next_subnet, 'base': next_base,
+            'gateway': next_gw, 'wan_ip': next_wan,
+        })
+
+    gateway_by_ip = {n['gateway']: n for n in networks if n.get('gateway')}
+    max_level = max(n['level'] for n in networks)
+    router_wan = {n['gateway']: n['wan_ip'] for n in networks if n.get('gateway') and n.get('wan_ip')}
+    subnet = local_subnet
+    gateway = local_gateway
+    wan_ip = networks[0].get('wan_ip', '')
+
+    icmp_live = set()
+    for n in networks:
+        try:
+            icmp_live |= icmp_sweep(n['base'], 1.3)
+        except Exception:
+            pass
+
+    all_hosts = list(hosts)
+    for n in networks[1:]:
+        all_hosts += [n['base'] + str(i) for i in range(1, 255)]
+    live = alive_scan(all_hosts)
+    live.add(my_ip)
+    live |= icmp_live
+    for n in networks:
+        if n.get('gateway'):
+            live.add(n['gateway'])
+        # router WAN addresses belong to the routers themselves, not clients
+        if n.get('wan_ip'):
+            live.discard(n['wan_ip'])
+
+    mdns_result = []
+    tuya_result = {}
+    router_ssdp = {}
+    public_ip_res = []
+    public_info = {}
+    wall_upnp = {}
+
+    def query_public_ip():
+        try:
+            v = public_ip_lookup()
+            if v:
+                public_ip_res.append(v)
+                d = ip_whois_lookup(v)
+                if d:
+                    public_info.update(d)
+                r = rdns_probe(v)
+                if r:
+                    public_info['rdns'] = r
+        except Exception:
+            pass
+
+    def query_wall_upnp():
+        try:
+            top_gw = networks[-1].get('gateway', '')
+            d = upnp_router_details(top_gw)
+            if d:
+                wall_upnp.update(d)
+        except Exception:
+            pass
+
+    def query_router(rip):
+        try:
+            r = ssdp_probe(rip)
+            if r:
+                router_ssdp[rip] = r
+        except Exception:
+            pass
+
+    mdns_thread = threading.Thread(target=lambda: mdns_result.extend(mdns_scan(5.5)), daemon=True)
+    tuya_thread = threading.Thread(target=lambda: tuya_result.update(tuya_scan(6.5)), daemon=True)
+    pub_thread = threading.Thread(target=query_public_ip, daemon=True)
+    pub_thread.start()
+    wall_thread = threading.Thread(target=query_wall_upnp, daemon=True)
+    wall_thread.start()
+    router_threads = []
+    for rip in [n['gateway'] for n in networks if n.get('gateway')]:
+        th = threading.Thread(target=query_router, args=(rip,), daemon=True)
+        th.start()
+        router_threads.append(th)
+    mdns_thread.start()
+    tuya_thread.start()
+    # mDNS/Tuya discovered hosts may not answer ping; add them after threads finish
+    try:
+        live_ports = asyncio.run(port_scan(sorted(live)))
+    except Exception:
+        live_ports = {ip: [] for ip in live}
+
+    mdns_thread.join(timeout=8)
+    tuya_thread.join(timeout=8)
+    pub_thread.join(timeout=6)
+    wall_thread.join(timeout=5)
+    for th in router_threads:
+        th.join(timeout=4)
+
+    for s in mdns_result:
+        for a in s.get('addrs', []):
+            if a.startswith('.'.join(my_ip.split('.')[:3]) + '.'):
+                live.add(a)
+    for ip in tuya_result:
+        live.add(ip)
+
+    # scan ports for late-discovered hosts too
+    details = {}
+    sorted_live = sorted(live, key=lambda x: tuple(int(p) for p in x.split('.')))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(sorted_live)))) as ex:
+        futs = {ip: ex.submit(scan_ip_details, ip, live_ports.get(ip, [])) for ip in sorted_live}
+        for ip, fut in futs.items():
+            try:
+                details[ip] = fut.result()
+            except Exception:
+                details[ip] = {'http': [], 'tls': [], 'titles': [], 'servers': [], 'body': ''}
+
+    missing = [ip for ip in live if ip not in live_ports]
+    if missing:
+        try:
+            extra = asyncio.run(port_scan(sorted(missing)))
+            live_ports.update(extra)
+        except Exception:
+            pass
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(missing)))) as ex:
+            futs = {ip: ex.submit(scan_ip_details, ip, live_ports.get(ip, [])) for ip in sorted(missing)}
+            for ip, fut in futs.items():
+                try:
+                    details[ip] = fut.result()
+                except Exception:
+                    details[ip] = {'http': [], 'tls': [], 'titles': [], 'servers': [], 'body': ''}
+
+    # index mDNS by IP
+    mdns_by_ip = {}
+    yandex_platforms = {}
+    for s in mdns_result:
+        stype = s.get('type', '')
+        for a in s.get('addrs', []):
+            mdns_by_ip.setdefault(a, []).append(s)
+            if stype == '_yandexio._tcp.local.':
+                props = s.get('props', {})
+                if props.get('platform'):
+                    yandex_platforms[a] = props['platform']
+
+    devices = []
+    for ip in sorted(live, key=lambda x: tuple(int(p) for p in x.split('.'))):
+        ports = live_ports.get(ip, [])
+        info = details.get(ip, {})
+        title = ''
+        subtitle = ''
+        kind = 'unknown'
+        kind_label = 'сеть'
+        mdns_list = mdns_by_ip.get(ip, [])
+        services_extra = []
+        mdns_host = ''
+        phone_flags = set()
+        for s in mdns_list:
+            if s.get('server') and not mdns_host:
+                mdns_host = s['server'].rstrip('.')
+            stype = s.get('type', '')
+            props = s.get('props', {})
+            if stype == '_home-assistant._tcp.local.':
+                loc = props.get('location_name', '')
+                ver = props.get('version', '')
+                title = 'Home Assistant'
+                subtitle = ' · '.join(x for x in ['Home Assistant', loc, ('v' + ver) if ver else ''] if x)
+                kind, kind_label = 'ha', 'HA'
+            elif stype == '_slzb-06._tcp.local.':
+                title = 'SLZB-MR3U (Zigbee)'
+                mac = props.get('mac', '')
+                fw = props.get('version', '')
+                radio = props.get('radio_type', '')
+                parts = ['Координатор Zigbee', ('MAC ' + mac) if mac else '', ('radio ' + radio) if radio else '', ('v' + fw) if fw else '']
+                subtitle = ' · '.join(p for p in parts if p)
+                kind, kind_label = 'zigbee', 'Zigbee'
+            elif stype == '_yandexio._tcp.local.':
+                platform = props.get('platform', '')
+                if platform in YANDEX_MODELS:
+                    title = YANDEX_MODELS[platform][0]
+                    subtitle = '%s · YandexIO · %s' % (YANDEX_MODELS[platform][1], platform)
+                else:
+                    title = 'Яндекс Станция'
+                    subtitle = '%s · YandexIO' % (platform or 'Яндекс')
+                kind, kind_label = 'yandex', 'Яндекс'
+            elif stype in ('_hassmic._tcp.local.', '_wyoming._tcp.local.', '_adb-tls-connect._tcp.local.'):
+                if stype == '_hassmic._tcp.local.':
+                    phone_flags.add('HassMic')
+                elif stype == '_wyoming._tcp.local.':
+                    phone_flags.add('Wyoming')
+                else:
+                    phone_flags.add('ADB')
+                if kind != 'phone':
+                    title = 'Android-телефон'
+                    kind, kind_label = 'phone', 'телефон'
+            elif stype == '_http._tcp.local.':
+                continue
+            elif '_matter._tcp.local.' in stype:
+                continue
+            else:
+                nm = s.get('name', '').replace('.' + stype, '')
+                if nm:
+                    services_extra.append(nm)
+        if kind == 'phone' and phone_flags:
+            parts = [f for f in ('HassMic', 'Wyoming', 'ADB') if f in phone_flags]
+            if mdns_host:
+                parts.append(mdns_host)
+            subtitle = ' · '.join(parts)
+
+        # own IP / gateway
+        if ip == my_ip:
+            title = 'Этот телефон'
+            subtitle = 'Сканер запущен на этом устройстве · %s · %s' % (iface, ip)
+            kind, kind_label = 'phone', 'телефон'
+        elif ip in gateway_by_ip and kind == 'unknown':
+            lvl = gateway_by_ip[ip]['level']
+            if lvl == 0:
+                title, subtitle = 'Роутер (шлюз)', 'Шлюз сети'
+            elif lvl == max_level:
+                title, subtitle = 'Роутер (верхний)', 'Верхний роутер'
+            else:
+                title, subtitle = 'Роутер (транзитный)', 'Промежуточный роутер'
+            kind, kind_label = 'router', 'роутер'
+
+        role = ''
+        if ip in gateway_by_ip:
+            lvl = gateway_by_ip[ip]['level']
+            if lvl == 0:
+                role = 'шлюз'
+            elif lvl == max_level:
+                role = 'верхний'
+            else:
+                role = 'транзитный'
+
+        # HTTP hints
+        body_low = info.get('body', '').lower()
+        titles = info.get('titles', [])
+        servers = info.get('servers', [])
+        web_title = next((t for t in titles if t and t.lower() not in ('opening...', 'loading...')), '')
+        if kind in ('router', 'unknown') and (
+            'tpencrypt' in body_low or 'tp-link' in body_low or 'tplink' in body_low
+        ):
+            if kind == 'router':
+                title = 'Роутер TP-Link (%s)' % role if role else 'Роутер TP-Link'
+            else:
+                title = 'TP-Link устройство'
+                kind, kind_label = 'router', 'роутер'
+
+        if kind == 'router' and ip in router_ssdp:
+            rinfo = router_ssdp.get(ip) or {}
+            mfr = (rinfo.get('manufacturer') or '').strip()
+            model = (rinfo.get('model') or '').strip()
+            friendly = (rinfo.get('friendly') or '').strip()
+            name = ''
+            if model:
+                name = ('Роутер %s %s' % (mfr, model)).strip()
+            elif friendly:
+                name = 'Роутер %s' % friendly
+            if name:
+                title = name + ((' (%s)' % role) if role else '')
+            parts = []
+            if role == 'шлюз':
+                parts.append('Шлюз сети')
+            elif role == 'верхний':
+                parts.append('Верхний роутер')
+            elif role == 'транзитный':
+                parts.append('Промежуточный роутер')
+            net_rec = gateway_by_ip.get(ip) or {}
+            if net_rec.get('wan_ip'):
+                parts.append('WAN ' + net_rec['wan_ip'])
+            if parts:
+                subtitle = ' · '.join(parts)
+        if kind == 'unknown' and web_title:
+            low = web_title.lower()
+            if 'home assistant' in low:
+                title, subtitle = 'Home Assistant', 'Home Assistant'
+                kind, kind_label = 'ha', 'HA'
+            elif 'ttyd' in low:
+                title, subtitle = 'Веб-терминал ttyd', web_title
+                kind, kind_label = 'service', 'сервис'
+            else:
+                title = web_title[:40]
+                subtitle = 'Веб-интерфейс'
+                kind, kind_label = 'web', 'веб'
+
+        # TLS hints
+        tls_yandex = False
+        for p, cert in info.get('tls', []):
+            txt = (cert.get('subject', '') + ' ' + cert.get('issuer', '')).lower()
+            if 'yandex' in txt:
+                tls_yandex = True
+        if kind == 'unknown' and (tls_yandex or 1961 in ports):
+            platform = yandex_platforms.get(ip, '')
+            if platform in YANDEX_MODELS:
+                title = YANDEX_MODELS[platform][0]
+                subtitle = '%s · YandexIO · TLS O=Yandex' % YANDEX_MODELS[platform][1]
+            else:
+                title = 'Яндекс Станция'
+                subtitle = 'YandexIO · TLS O=Yandex'
+            kind, kind_label = 'yandex', 'Яндекс'
+
+        # Tuya
+        tuya = tuya_result.get(ip)
+        if kind == 'unknown' and (6668 in ports or tuya):
+            t = tuya or {}
+            known = TUYA_NAMES.get(t.get('id', ''))
+            title = known or 'Tuya устройство'
+            parts = ['Tuya']
+            if t.get('version'):
+                parts.append('v' + str(t['version']))
+            if t.get('id'):
+                parts.append('ID ' + str(t['id'])[:10] + '…')
+            subtitle = ' · '.join(parts)
+            kind, kind_label = 'tuya', 'Tuya'
+
+        if kind == 'unknown':
+            if 3389 in ports:
+                title, subtitle, kind, kind_label = 'Windows-ПК (RDP)', 'Открыт RDP (3389)', 'pc', 'ПК'
+            elif 5555 in ports:
+                title, subtitle, kind, kind_label = 'Android (ADB)', 'Открыт ADB (5555)', 'phone', 'телефон'
+            elif 22 in ports:
+                title, subtitle, kind, kind_label = 'Устройство с SSH', 'Открыт SSH (22)', 'service', 'сервис'
+            elif any(p in ports for p in (80, 443, 8080, 8443, 8000)):
+                title, subtitle, kind, kind_label = 'Веб-устройство', 'Открыт веб-порт', 'web', 'веб'
+            else:
+                title, subtitle, kind, kind_label = 'Устройство в сети', '', 'unknown', 'сеть'
+
+        net_rec = None
+        for n in networks:
+            if ip.startswith(n['base']):
+                net_rec = n
+                break
+        network = 'local' if (net_rec is None or net_rec['level'] == 0) else 'upstream'
+        network_subnet = net_rec['subnet'] if net_rec else subnet
+        network_level = net_rec['level'] if net_rec else 0
+        if network == 'upstream' and kind == 'unknown' and not subtitle:
+            subtitle = 'Верхняя сеть %s' % network_subnet
+
+        # add mdns hostname into subtitle for unknown-ish devices
+        if kind in ('unknown', 'web', 'service', 'router') and mdns_host and mdns_host not in subtitle:
+            subtitle = (subtitle + ' · ' if subtitle else '') + mdns_host
+        if mdns_host and kind in ('phone',) and mdns_host not in subtitle:
+            subtitle = (subtitle + ' · ' if subtitle else '') + mdns_host
+
+        # HTTP title/server extra
+        if kind not in ('router', 'ha') and web_title and web_title not in subtitle:
+            if kind == 'web':
+                if servers:
+                    subtitle = 'Веб-интерфейс · ' + servers[0]
+            elif kind not in ('yandex', 'tuya', 'zigbee'):
+                pass
+
+        # MAC from mDNS or Tuya if present
+        mac = ''
+        for s in mdns_list:
+            if s.get('props', {}).get('mac'):
+                mac = s['props']['mac'].lower()
+                break
+        vendor = oui.get(mac.replace(':', '').lower()[:6], '') if mac else ''
+        if vendor and kind in ('unknown', 'web', 'service') and vendor not in subtitle:
+            subtitle = (subtitle + ' · ' if subtitle else '') + vendor
+
+        if services_extra:
+            extra_txt = ', '.join(services_extra[:2])
+            if extra_txt and extra_txt not in subtitle:
+                subtitle = (subtitle + ' · ' if subtitle else '') + extra_txt
+
+        if not subtitle:
+            subtitle = 'Устройство в сети'
+
+        cached = cache.get(ip) if isinstance(cache, dict) else None
+        if isinstance(cached, dict) and cached.get('title'):
+            ct = cached.get('title', '')
+            cs = cached.get('subtitle', '')
+            if title in GENERIC_TITLES and ct and ct not in GENERIC_TITLES:
+                title = ct
+                if cs:
+                    subtitle = cs
+                kind = cached.get('kind', kind)
+                kind_label = cached.get('kind_label', kind_label)
+            elif title == ct and cs and kind == 'phone' and len(cs) > len(subtitle):
+                subtitle = cs
+
+        cache_new[ip] = {
+            'kind': kind, 'kind_label': kind_label,
+            'title': title, 'subtitle': subtitle,
+            'network': network, 'subnet': network_subnet, 'level': network_level,
+        }
+        devices.append({
+            'ip': ip,
+            'title': title,
+            'kind': kind,
+            'kind_label': kind_label,
+            'subtitle': subtitle,
+            'network': network,
+            'subnet': network_subnet,
+            'level': network_level,
+            'ports': fmt_ports(ports),
+            'ports_open': ports,
+            'open_count': len(ports),
+        })
+
+    by_ip = {d['ip']: d for d in devices}
+    ordered = sorted(networks, key=lambda n: -n['level'])
+    chain = []
+    for idx, n in enumerate(ordered):
+        router_dev = by_ip.get(n['gateway'])
+        if router_dev:
+            router_dev = dict(router_dev)
+            router_dev['is_router'] = True
+        else:
+            router_dev = {
+                'ip': n['gateway'], 'title': 'Роутер', 'kind': 'router',
+                'kind_label': 'роутер', 'subtitle': '', 'network': 'local' if n['level'] == 0 else 'upstream',
+                'subnet': n['subnet'], 'level': n['level'], 'ports': '',
+                'ports_open': [], 'open_count': 0, 'is_router': True,
+            }
+        clients = [
+            d for d in devices
+            if d.get('subnet') == n['subnet'] and d['ip'] != n['gateway']
+        ]
+        if n['level'] == 0:
+            heading = 'Домашняя сеть'
+        elif n['level'] == max_level:
+            heading = 'Верхняя сеть'
+        else:
+            heading = 'Промежуточная сеть'
+        below_text = ''
+        if idx + 1 < len(ordered):
+            below = ordered[idx + 1]
+            brouter = by_ip.get(below['gateway'])
+            btitle = brouter['title'] if brouter else 'Роутер'
+            below_text = '↓ %s · %s · WAN %s' % (
+                btitle, below['gateway'], below.get('wan_ip', '') or '—'
+            )
+        chain.append({
+            'key': n['subnet'],
+            'level': n['level'],
+            'subnet': n['subnet'],
+            'gateway': n['gateway'],
+            'wan_ip': n.get('wan_ip', ''),
+            'heading': heading,
+            'router': router_dev,
+            'clients': clients,
+            'client_count': len(clients),
+            'below_text': below_text,
+            'is_local': n['level'] == 0,
+        })
+
+    cache_new['__meta__'] = {
+        'wan_ip': networks[0].get('wan_ip', '') if networks else '',
+        'upstream_subnet': networks[-1]['subnet'] if len(networks) > 1 else '',
+        'upstream_gateway': networks[-1]['gateway'] if len(networks) > 1 else '',
+        'networks': networks,
+        'router_wan': router_wan,
+        'public_ip': (public_ip_res[0] if public_ip_res else cache_meta.get('public_ip', '')),
+        'public_info': (public_info if public_info else cache_meta.get('public_info', {})),
+    }
+    save_cache(cache_new)
+
+    subnets = [n['subnet'] for n in networks]
+    subnet_display = ' + '.join(subnets)
+    top_wan = ordered[0].get('wan_ip', '') if ordered else ''
+    pub_ip = public_ip_res[0] if public_ip_res else cache_meta.get('public_ip', '')
+    if not public_info and isinstance(cache_meta.get('public_info'), dict):
+        public_info.update(cache_meta.get('public_info'))
+    nat_above = bool(pub_ip and top_wan and pub_ip != top_wan)
+    if pub_ip and top_wan:
+        if pub_ip == top_wan:
+            wall_detail = (
+                'WAN верхнего роутера совпадает с публичным IP — NAT-роутера выше нет. '
+                'Если выше есть ещё коробка (например, роутер в коридоре), она работает как мост/AP и в IP-сети не видна.'
+            )
+        else:
+            wall_detail = (
+                'Публичный IP %s отличается от WAN %s — выше есть ещё один NAT, '
+                'но его сеть изнутри не видна без доступа к нему.' % (pub_ip, top_wan)
+            )
+    elif pub_ip:
+        wall_detail = 'Публичный IP: %s. Верхний WAN не определён.' % pub_ip
+    else:
+        wall_detail = 'Не удалось узнать публичный IP (нет доступа в интернет или запрос не прошёл).'
+    top_seg = chain[0] if chain else None
+    top_router = (top_seg or {}).get('router') or {}
+    top_clients = (top_seg or {}).get('clients') or []
+    upnp_parts = []
+    if wall_upnp.get('connection_type'):
+        upnp_parts.append('тип: ' + wall_upnp['connection_type'])
+    if wall_upnp.get('uptime'):
+        upnp_parts.append('uptime: ' + wall_upnp['uptime'])
+    if wall_upnp.get('mappings') is not None:
+        maps = wall_upnp.get('mappings') or []
+        if maps:
+            map_txt = ', '.join(
+                '%s→%s:%s' % (x.get('ext', ''), x.get('client', ''), x.get('int', ''))
+                for x in maps[:4]
+            )
+            upnp_parts.append('пробросы: ' + map_txt)
+        else:
+            upnp_parts.append('пробросов: 0')
+    clients_line = ' · '.join(
+        '%s (%s)' % (c.get('title', '?'), c.get('ip', '?')) for c in top_clients
+    ) if top_clients else 'других устройств не видно'
+    if pub_ip and top_wan and pub_ip == top_wan:
+        nat_state = 'NAT выше: нет (мост)'
+    elif nat_above:
+        nat_state = 'NAT выше: есть'
+    else:
+        nat_state = 'NAT выше: не определён'
+    wall_line2_parts = []
+    if top_router.get('ports'):
+        wall_line2_parts.append('порты: ' + top_router['ports'])
+    if top_clients:
+        wall_line2_parts.append('в сети: ' + ' · '.join(
+            '%s %s' % (c.get('title', '?'), c.get('ip', '?')) for c in top_clients
+        ))
+    provider_parts = []
+    if public_info.get('isp'):
+        provider_parts.append(public_info['isp'])
+    if public_info.get('asn'):
+        provider_parts.append('AS' + str(public_info['asn']))
+    loc_parts = [x for x in (public_info.get('city'), public_info.get('region'), public_info.get('country')) if x]
+    if loc_parts:
+        provider_parts.append(', '.join(loc_parts))
+    provider_line = ' · '.join(provider_parts)
+    provider_detail_parts = []
+    if public_info.get('org') and public_info.get('org') != public_info.get('isp'):
+        provider_detail_parts.append(public_info['org'])
+    if public_info.get('domain'):
+        provider_detail_parts.append('домен: ' + public_info['domain'])
+    if public_info.get('rdns'):
+        provider_detail_parts.append('rDNS: ' + public_info['rdns'])
+    provider_detail = ' · '.join(provider_detail_parts)
+
+    top_gw = gateway_by_ip.get(top_router.get('ip', ''), {})
+    top_ssdp = router_ssdp.get(top_router.get('ip', ''), {}) or {}
+    router_meta_parts = []
+    if top_ssdp.get('model') or top_router.get('title'):
+        if top_ssdp.get('model_number'):
+            router_meta_parts.append('модель ' + str(top_ssdp.get('model', '')) + ' v' + str(top_ssdp.get('model_number', '')))
+        if top_ssdp.get('friendly'):
+            router_meta_parts.append(str(top_ssdp.get('friendly')))
+    body_top = (details.get(top_router.get('ip', ''), {}) or {}).get('body', '')
+    m_ver = re.search(r'name="version"\s+content="v?(\d{12})"', body_top or '')
+    if m_ver:
+        v = m_ver.group(1)
+        router_meta_parts.append('веб-сборка %s.%s.%s' % (v[6:8], v[4:6], v[0:4]))
+    router_meta = ' · '.join(x for x in router_meta_parts if x)
+
+    wall = {
+        'wan_ip': top_wan,
+        'public_ip': pub_ip,
+        'nat_above': nat_above,
+        'provider_line': provider_line,
+        'provider_detail': provider_detail,
+        'router_ip': top_router.get('ip', ''),
+        'router_title': top_router.get('title', ''),
+        'router_meta': router_meta,
+        'ports': top_router.get('ports', ''),
+        'upnp_line': ' · '.join(upnp_parts),
+        'clients_count': len(top_clients),
+        'clients_line': clients_line,
+        'nat_line': 'WAN %s · %s' % (top_wan or '—', nat_state),
+        'line2': ' · '.join(wall_line2_parts),
+        'line': 'WAN %s%s' % (
+            top_wan or '—',
+            (' · внешний IP ' + pub_ip) if pub_ip else '',
+        ),
+        'detail': wall_detail,
+    }
+    out = {
+        'updated': datetime.now().strftime('%H:%M'),
+        'subnet': subnet_display,
+        'subnets': subnets,
+        'upstream_subnet': networks[-1]['subnet'] if len(networks) > 1 else '',
+        'upstream_gateway': networks[-1]['gateway'] if len(networks) > 1 else '',
+        'local_ip': my_ip,
+        'gateway': local_gateway,
+        'wan_ip': wan_ip,
+        'iface': iface,
+        'count': len(devices),
+        'network_count': len(networks),
+        'internet_wan': top_wan,
+        'wall': wall,
+        'chain': chain,
+        'devices': devices,
+        'elapsed': round(time.time() - t0, 1),
+    }
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def clean_banner(data):
+    try:
+        txt = data.decode('utf-8', 'replace')
+    except Exception:
+        txt = ''
+    txt = ''.join(ch if (ch.isprintable() or ch in '\r\n\t') else ' ' for ch in txt)
+    txt = re.sub(r'\s+', ' ', txt).strip()
+    return txt[:300]
+
+
+def service_name_deep(port):
+    return FULL_SERVICE_NAMES.get(port, '?')
+
+
+def parse_http_response(data):
+    try:
+        txt = data.decode('utf-8', 'replace')
+    except Exception:
+        return None
+    if not txt.upper().startswith('HTTP/'):
+        return None
+    head, _, body = txt.partition('\r\n\r\n')
+    if not body and '\n\n' in head:
+        head, _, body = head.partition('\n\n')
+    lines = re.split(r'\r?\n', head)
+    status = lines[0].strip() if lines else ''
+    headers = {}
+    for line in lines[1:]:
+        if ':' in line:
+            k, v = line.split(':', 1)
+            headers[k.strip().lower()] = v.strip()
+    title_m = re.search(r'<title[^>]*>(.*?)</title>', body, re.I | re.S)
+    title = re.sub(r'\s+', ' ', title_m.group(1)).strip() if title_m else ''
+    plain = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', body, flags=re.I | re.S)
+    plain = re.sub(r'<[^>]+>', ' ', plain)
+    plain = re.sub(r'\s+', ' ', plain).strip()
+    return {
+        'status': status,
+        'server': headers.get('server', ''),
+        'title': title[:160],
+        'location': headers.get('location', ''),
+        'content_type': headers.get('content-type', ''),
+        'preview': plain[:200],
+    }
+
+
+def http_probe_deep(ip, port, use_tls=False, timeout=2.0):
+    try:
+        raw = socket.create_connection((ip, port), timeout=timeout)
+        raw.settimeout(timeout)
+        if use_tls:
+            ctx = ssl._create_unverified_context()
+            raw = ctx.wrap_socket(raw, server_hostname=ip)
+        req = (
+            'GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: wifi-scan\r\n'
+            'Connection: close\r\n\r\n' % ip
+        ).encode()
+        raw.sendall(req)
+        data = b''
+        while len(data) < 16384:
+            try:
+                chunk = raw.recv(4096)
+            except Exception:
+                break
+            if not chunk:
+                break
+            data += chunk
+        try:
+            raw.close()
+        except Exception:
+            pass
+        return parse_http_response(data)
+    except Exception:
+        return None
+
+
+def tls_probe_deep(ip, port, timeout=2.0):
+    try:
+        ctx = ssl._create_unverified_context()
+        raw = socket.create_connection((ip, port), timeout=timeout)
+        raw.settimeout(timeout)
+        tls = ctx.wrap_socket(raw, server_hostname=ip)
+        version = tls.version() or ''
+        cipher = tls.cipher()
+        cipher_name = cipher[0] if cipher else ''
+        der = tls.getpeercert(binary_form=True)
+        try:
+            tls.close()
+        except Exception:
+            pass
+        out = {'version': version, 'cipher': cipher_name}
+        if der:
+            try:
+                from cryptography import x509
+                from cryptography.hazmat.primitives import hashes
+                cert = x509.load_der_x509_certificate(der)
+                out['subject'] = cert.subject.rfc4514_string()
+                out['issuer'] = cert.issuer.rfc4514_string()
+                out['serial'] = str(cert.serial_number)
+                try:
+                    out['not_before'] = cert.not_valid_before_utc.strftime('%d.%m.%Y %H:%M UTC')
+                except Exception:
+                    out['not_before'] = ''
+                try:
+                    out['not_after'] = cert.not_valid_after_utc.strftime('%d.%m.%Y %H:%M UTC')
+                except Exception:
+                    out['not_after'] = ''
+                try:
+                    san_ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+                    names = []
+                    for n in san_ext.value:
+                        try:
+                            names.append(n.value if isinstance(n.value, str) else str(n.value))
+                        except Exception:
+                            pass
+                    out['san'] = ', '.join(names[:8])
+                except Exception:
+                    out['san'] = ''
+                try:
+                    out['sha256'] = cert.fingerprint(hashes.SHA256()).hex()
+                except Exception:
+                    out['sha256'] = ''
+            except Exception:
+                pass
+        return out
+    except Exception:
+        return None
+
+
+def banner_probe(ip, port, timeout=1.2):
+    try:
+        s = socket.create_connection((ip, port), timeout=timeout)
+        s.settimeout(0.6)
+        try:
+            data = s.recv(512)
+        except Exception:
+            data = b''
+        try:
+            s.close()
+        except Exception:
+            pass
+        return clean_banner(data) if data else ''
+    except Exception:
+        return ''
+
+
+def probe_one_port(ip, port):
+    name = service_name_deep(port)
+    item = {'port': port, 'service': name, 'banner': '', 'tls': None, 'http': None}
+    try:
+        item['banner'] = banner_probe(ip, port)
+    except Exception:
+        pass
+    if port not in PLAIN_ONLY_PORTS:
+        tls_res = tls_probe_deep(ip, port)
+        if tls_res:
+            item['tls'] = tls_res
+    if item['tls'] is not None:
+        h = http_probe_deep(ip, port, use_tls=True)
+        if h:
+            item['http'] = h
+    elif port not in SKIP_HTTP_PORTS:
+        h = http_probe_deep(ip, port, use_tls=False)
+        if h:
+            item['http'] = h
+    return item
+
+
+def ssdp_probe(ip, timeout=1.8):
+    try:
+        import urllib.request
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        msg = (
+            'M-SEARCH * HTTP/1.1\r\n'
+            'HOST: 239.255.255.250:1900\r\n'
+            'MAN: "ssdp:discover"\r\nMX: 1\r\n'
+            'ST: upnp:rootdevice\r\n\r\n'
+        ).encode()
+        s.sendto(msg, (ip, 1900))
+        data, _ = s.recvfrom(4096)
+        s.close()
+        txt = data.decode('utf-8', 'replace')
+        headers = {}
+        for line in txt.splitlines()[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                headers[k.strip().lower()] = v.strip()
+        out = {
+            'server': headers.get('server', ''),
+            'st': headers.get('st', ''),
+            'usn': headers.get('usn', ''),
+            'location': headers.get('location', ''),
+        }
+        loc = out['location']
+        if loc.startswith('http://'):
+            try:
+                req = urllib.request.Request(loc, headers={'User-Agent': 'wifi-scan'})
+                xml = urllib.request.urlopen(req, timeout=2.0).read(32768).decode('utf-8', 'replace')
+                for key, pat in [
+                    ('friendly', r'<friendlyName>(.*?)</friendlyName>'),
+                    ('manufacturer', r'<manufacturer>(.*?)</manufacturer>'),
+                    ('model', r'<modelName>(.*?)</modelName>'),
+                    ('model_number', r'<modelNumber>(.*?)</modelNumber>'),
+                    ('device_type', r'<deviceType>(.*?)</deviceType>'),
+                ]:
+                    m = re.search(pat, xml, re.I | re.S)
+                    if m:
+                        out[key] = re.sub(r'\s+', ' ', m.group(1)).strip()[:160]
+            except Exception:
+                pass
+        return out
+    except Exception:
+        return None
+
+
+def rdns_probe(ip):
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(socket.gethostbyaddr, ip)
+            name = fut.result(timeout=1.5)[0]
+            return name if name and name != ip else ''
+    except Exception:
+        return ''
+
+
+async def full_port_scan(ip, concurrency=600, timeout=0.35):
+    found = []
+    sem = asyncio.Semaphore(concurrency)
+
+    async def one(p):
+        async with sem:
+            try:
+                r, w = await asyncio.wait_for(asyncio.open_connection(ip, p), timeout)
+                found.append(p)
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    await asyncio.gather(*(one(p) for p in range(1, 65536)))
+    return sorted(set(found))
+
+
+def deep_scan(ip):
+    t0 = time.time()
+    cache = load_cache()
+    cached = cache.get(ip) if isinstance(cache, dict) else {}
+    if not isinstance(cached, dict):
+        cached = {}
+
+    try:
+        ports = asyncio.run(full_port_scan(ip))
+    except Exception:
+        ports = []
+    # confirm common ports with a slower pass (fast full scan can drop a busy SYN)
+    try:
+        common = asyncio.run(port_scan([ip], timeout=1.5))
+        for p in common.get(ip, []):
+            if p not in ports:
+                ports.append(p)
+        ports.sort()
+    except Exception:
+        pass
+
+    # run service discovery after the full port scan (less multicast packet loss)
+    mdns_result = []
+    tuya_result = {}
+    ssdp_result = []
+    mdns_thread = threading.Thread(target=lambda: mdns_result.extend(mdns_scan(6.0)), daemon=True)
+    tuya_thread = threading.Thread(target=lambda: tuya_result.update(tuya_scan(7.0)), daemon=True)
+    ssdp_thread = threading.Thread(target=lambda: ssdp_result.append(ssdp_probe(ip)), daemon=True)
+    mdns_thread.start()
+    tuya_thread.start()
+    ssdp_thread.start()
+
+    port_details = []
+    if ports:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ports))) as ex:
+            futs = [ex.submit(probe_one_port, ip, p) for p in ports]
+            for fut in futs:
+                try:
+                    port_details.append(fut.result())
+                except Exception:
+                    pass
+    port_details.sort(key=lambda x: x['port'])
+
+    mdns_thread.join(timeout=9)
+    tuya_thread.join(timeout=10)
+    ssdp_thread.join(timeout=3)
+
+    def build_mdns(items):
+        result = []
+        for s in items:
+            if ip not in s.get('addrs', []):
+                continue
+            stype = s.get('type', '')
+            inst = s.get('name', '')
+            suffix = '.' + stype
+            if inst.endswith(suffix):
+                inst = inst[:-len(suffix)]
+            props = s.get('props', {})
+            props_text = ' · '.join('%s=%s' % (k, v) for k, v in props.items() if k) if props else ''
+            result.append({
+                'key': '%s|%s|%s' % (stype, inst, s.get('port', '')),
+                'type': stype.replace('.local.', '').replace('._tcp', ''),
+                'instance': inst,
+                'server': (s.get('server') or '').rstrip('.'),
+                'port': s.get('port', 0),
+                'props': props_text,
+            })
+        return result
+
+    mdns_items = build_mdns(mdns_result)
+    if not mdns_items:
+        mdns_items = build_mdns(mdns_scan(4.5))
+
+    tuya = tuya_result.get(ip)
+    if not tuya and (6668 in ports or cached.get('kind_label') == 'Tuya'):
+        tuya = tuya_result.get(ip) or {}
+        retry = tuya_scan(5.0).get(ip)
+        if retry:
+            tuya = retry
+        if not tuya:
+            tuya = {'id': '', 'product': '', 'version': '', 'note': 'Туя: порт 6668 открыт (локальный ID без ключа не получить)'}
+    if not tuya and 6668 in ports:
+        tuya = {'id': '', 'product': '', 'version': '', 'note': 'Туя: порт 6668 открыт (локальный ID без ключа не получить)'}
+
+    ssdp = next((x for x in ssdp_result if x), None)
+    dns_name = rdns_probe(ip)
+
+    title = cached.get('title') or ip
+    subtitle = cached.get('subtitle') or ''
+    kind_label = cached.get('kind_label') or ''
+    if not subtitle and ports:
+        subtitle = 'Открыто портов: %d' % len(ports)
+
+    out = {
+        'ip': ip,
+        'title': title,
+        'subtitle': subtitle,
+        'kind_label': kind_label,
+        'updated': datetime.now().strftime('%H:%M'),
+        'seconds': round(time.time() - t0, 1),
+        'open_count': len(ports),
+        'ports_open': ports,
+        'ports_detail': port_details,
+        'mdns': mdns_items,
+        'tuya': tuya,
+        'ssdp': ssdp,
+        'dns_name': dns_name,
+        'note': 'Полный скан 1–65535 TCP; MAC/производитель из proot недоступны.',
+    }
+    print(json.dumps(out, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    try:
+        if '--deep' in sys.argv:
+            i = sys.argv.index('--deep')
+            target = sys.argv[i + 1] if len(sys.argv) > i + 1 else ''
+            if not re.match(r'^\d+\.\d+\.\d+\.\d+$', target):
+                print('null')
+            else:
+                deep_scan(target)
+        else:
+            main()
+    except Exception as e:
+        print(json.dumps({'error': str(e)}, ensure_ascii=False))
+        sys.exit(1)
+"""
+
+  source scan = cmd("python3 -c ${sh(scanCode)}") every 60s json timeout 30s status
+  source detail = cmd("python3 -c ${sh(scanCode)} --deep ${sh(deep_ip)}") every 10m json timeout 150s status
+
+  let data = scan != null && scan.ok ? scan.out : null
+  let devices = data != null && data.devices != null ? data.devices : []
+  let dout = detail != null && detail.ok && detail.out != null && detail.out.ip != null ? detail.out : null
+
+  title: selected == "" ? "Wi-Fi скан" : selected == "__wall__" ? "Стена · провайдер" : (dout != null && dout.title != null ? dout.title : selected)
+  back: selected != ""
+  onBack: { selected = ""; deep_ip = "" }
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#14263A"/>
+    <circle cx="103" cy="103" r="66" fill="#0E1D2E" stroke="#57D7FF" stroke-width="16"/>
+    <path d="M68 98 Q103 63 138 98" fill="none" stroke="#8EEBFF" stroke-width="13" stroke-linecap="round"/>
+    <path d="M82 116 Q103 94 124 116" fill="none" stroke="#8EEBFF" stroke-width="13" stroke-linecap="round"/>
+    <circle cx="103" cy="134" r="9" fill="#8EEBFF"/>
+    <path d="M149 149 L201 201" stroke="#FFB454" stroke-width="24" stroke-linecap="round"/>
+  </svg>"""
+
+  Column {
+    scroll: true
+    onPull: refresh()
+    padding: [12, 0, 12, 0]
+    gap: 8
+
+    if selected == "" {
+      Row {
+        align: center
+        gap: 8
+        Column {
+          gap: 1
+          weight: 1
+          Text {
+            text: data == null ? "Сканирую цепочку сетей…" : "${data.count} устройств в сети"
+            fontSize: 20
+            fontWeight: 600
+            maxLines: 2
+          }
+          Text {
+            text: data == null ? "роутеры и устройства, ~10–15 секунд" : "сетей: ${data.network_count} · обновлено ${data.updated} · ${data.iface} ${data.local_ip}"
+            style: small
+            color: muted
+            maxLines: 2
+          }
+        }
+        Button { text: "обновить"; onTap: refresh() }
+      }
+
+      Text {
+        text: "иерархия сверху вниз: интернет → главный роутер → следующий роутер → домашняя сеть. Нажми на устройство — полный скан 65535 портов"
+        style: small
+        color: muted
+        maxLines: 4
+      }
+
+      if scan != null && !scan.ok {
+        Column {
+          gap: 2
+          padding: 10
+          background: alpha(red, 0.12)
+          radius: 8 * corners
+          Text { text: "Ошибка сканера"; color: red; bold: true }
+          Text { text: scan.err ?? "команда завершилась с ошибкой"; style: small; color: muted; maxLines: 5 }
+        }
+      }
+
+      if data != null && data.chain != null {
+        if data.wall != null {
+          Column {
+            gap: 3
+            padding: [10, 8]
+            radius: 8 * corners
+            background: alpha(accent, 0.10)
+            onTap: { selected = "__wall__"; deep_ip = data.wall.router_ip }
+
+            Row {
+              gap: 8
+              align: top
+              Column {
+                gap: 1
+                weight: 1
+                Text { text: "Стена · провайдер"; fontSize: 14; bold: true; maxLines: 1 }
+                Text { text: data.wall.nat_line; style: small; color: muted; maxLines: 2 }
+              }
+              Column {
+                gap: 1
+                align: end
+                Text { text: data.wall.public_ip ?? "—"; style: small; color: muted; font: mono; maxLines: 1 }
+                Text { text: "провайдер"; style: label; color: accent }
+              }
+            }
+
+            if data.wall.line2 != null && data.wall.line2 != "" {
+              Text { text: data.wall.line2; style: small; color: muted; font: mono; maxLines: 3 }
+            }
+          }
+        }
+
+        for seg in data.chain key seg.key {
+          Column {
+            gap: 6
+            padding: [10, 8]
+            radius: 10 * corners
+            background: seg.is_local ? alpha(foreground, 0.035) : alpha(accent, 0.06)
+
+            Row {
+              gap: 6
+              align: center
+              Text {
+                text: seg.heading
+                fontSize: 14
+                bold: true
+                color: seg.is_local ? foreground : accent
+                weight: 1
+                maxLines: 1
+              }
+              Text { text: seg.subnet; style: small; color: muted; font: mono; maxLines: 1 }
+            }
+
+            Text {
+              text: seg.is_local ? "Умный дом, телефоны, Home Assistant и остальные устройства" : "Роутер ближе к провайдеру и устройства, подключённые к нему напрямую"
+              style: small
+              color: muted
+              maxLines: 2
+            }
+
+            Column {
+              gap: 3
+              padding: [10, 8]
+              radius: 8 * corners
+              background: alpha(accent, 0.10)
+              onTap: { selected = seg.router.ip; deep_ip = seg.router.ip }
+
+              Row {
+                gap: 8
+                align: top
+                Column {
+                  gap: 1
+                  weight: 1
+                  Text { text: seg.router.title; fontSize: 14; bold: true; maxLines: 2 }
+                  Text { text: seg.router.subtitle; style: small; color: muted; maxLines: 3 }
+                }
+                Column {
+                  gap: 1
+                  align: end
+                  Text { text: seg.router.ip; style: small; color: muted; font: mono }
+                  Text { text: "роутер"; style: label; color: accent }
+                }
+              }
+
+              if seg.router.ports != null && seg.router.ports != "" {
+                Text { text: "порты: ${seg.router.ports}"; style: small; color: muted; font: mono; maxLines: 3 }
+              }
+            }
+
+            Text { text: "Устройства за этим роутером · ${seg.client_count}"; style: small; color: muted }
+            if seg.client_count == 0 {
+              Text { text: "Других устройств не видно"; style: small; color: muted }
+            }
+
+            for d in seg.clients key d.ip {
+              Column {
+                gap: 3
+                padding: [10, 8]
+                radius: 8 * corners
+                background: alpha(foreground, 0.055)
+                onTap: { selected = d.ip; deep_ip = d.ip }
+
+                Row {
+                  gap: 8
+                  align: top
+                  Column {
+                    gap: 1
+                    weight: 1
+                    Text { text: d.title; fontSize: 14; bold: true; maxLines: 2 }
+                    Text { text: d.subtitle; style: small; color: muted; maxLines: 3 }
+                  }
+                  Column {
+                    gap: 1
+                    align: end
+                    Text { text: d.ip; style: small; color: muted; font: mono }
+                    Text { text: d.kind_label; style: label; color: accent }
+                  }
+                }
+
+                Text {
+                  text: "порты: ${d.ports}"
+                  style: small
+                  color: d.open_count > 0 ? foreground : muted
+                  font: mono
+                  maxLines: 4
+                }
+              }
+            }
+          }
+
+          if seg.below_text != null && seg.below_text != "" {
+            Text {
+              text: seg.below_text
+              style: small
+              color: accent
+              align: center
+              maxLines: 2
+            }
+          }
+        }
+      }
+
+      if data != null {
+        Text {
+          text: "автоскан каждые 60 с · последний занял ${data.elapsed} с"
+          style: small
+          color: muted
+          align: center
+        }
+      }
+    } else if selected == "__wall__" {
+      Row {
+        gap: 8
+        align: center
+        Button { text: "← к списку"; onTap: { selected = ""; deep_ip = "" } }
+        Button { text: "обновить"; onTap: refresh() }
+      }
+
+      if data != null && data.wall != null {
+        Column {
+          gap: 2
+          padding: [10, 8]
+          radius: 8 * corners
+          background: alpha(accent, 0.10)
+          Text { text: "Стена · провайдер"; fontSize: 18; bold: true; maxLines: 1 }
+          Text { text: data.wall.nat_line; style: small; color: muted; font: mono; maxLines: 2 }
+          if data.wall.public_ip != null && data.wall.public_ip != "" {
+            Text { text: "Публичный IP: ${data.wall.public_ip}"; style: small; color: muted; font: mono; maxLines: 1 }
+          }
+          if data.wall.provider_line != null && data.wall.provider_line != "" {
+            Text { text: "Провайдер: ${data.wall.provider_line}"; style: small; color: foreground; maxLines: 3 }
+          }
+          if data.wall.provider_detail != null && data.wall.provider_detail != "" {
+            Text { text: data.wall.provider_detail; style: small; color: muted; maxLines: 3 }
+          }
+          if data.wall.detail != null && data.wall.detail != "" {
+            Text { text: data.wall.detail; style: small; color: muted; maxLines: 4 }
+          }
+        }
+
+        Text { text: "Верхний роутер"; fontSize: 15; bold: true }
+        Column {
+          gap: 3
+          padding: [10, 8]
+          radius: 8 * corners
+          background: alpha(foreground, 0.055)
+          onTap: { selected = data.wall.router_ip; deep_ip = data.wall.router_ip }
+          Row {
+            gap: 8
+            align: top
+            Column {
+              gap: 1
+              weight: 1
+              Text { text: data.wall.router_title ?? "Роутер"; fontSize: 14; bold: true; maxLines: 2 }
+              Text { text: "нажми для полного скана 1–65535 портов"; style: small; color: muted; maxLines: 2 }
+            }
+            Column {
+              gap: 1
+              align: end
+              Text { text: data.wall.router_ip ?? "—"; style: small; color: muted; font: mono }
+              Text { text: "роутер"; style: label; color: accent }
+            }
+          }
+          if data.wall.ports != null && data.wall.ports != "" {
+            Text { text: "порты: ${data.wall.ports}"; style: small; color: muted; font: mono; maxLines: 3 }
+          }
+          if data.wall.router_meta != null && data.wall.router_meta != "" {
+            Text { text: data.wall.router_meta; style: small; color: muted; maxLines: 3 }
+          }
+        }
+
+        if data.wall.upnp_line != null && data.wall.upnp_line != "" {
+          Text { text: "UPnP верхнего роутера"; fontSize: 15; bold: true }
+          Column {
+            gap: 1
+            padding: [8, 6]
+            radius: 6 * corners
+            background: alpha(foreground, 0.04)
+            Text { text: data.wall.upnp_line; style: small; color: muted; font: mono; maxLines: 3 }
+          }
+        }
+
+        Text { text: "Что подключено в верхней сети"; fontSize: 15; bold: true }
+        Column {
+          gap: 1
+          padding: [8, 6]
+          radius: 6 * corners
+          background: alpha(foreground, 0.04)
+          Text { text: "${data.wall.clients_count} устр.: ${data.wall.clients_line}"; style: small; color: muted; maxLines: 4 }
+        }
+
+        Text { text: "Полный скан верхнего роутера (1–65535 портов)"; fontSize: 15; bold: true }
+        if detail != null && !detail.ok {
+          Column {
+            gap: 2
+            padding: 10
+            background: alpha(red, 0.12)
+            radius: 8 * corners
+            Text { text: "Ошибка полного сканирования"; color: red; bold: true }
+            Text { text: detail.err ?? "команда завершилась с ошибкой"; style: small; color: muted; maxLines: 5 }
+            Button { text: "повторить"; onTap: refresh() }
+          }
+        } else if dout != null && dout.ip == data.wall.router_ip {
+          Text { text: "открыто портов: ${dout.open_count} · скан ${dout.seconds} с · ${dout.updated}"; style: small; color: muted; maxLines: 2 }
+          if dout.open_count == 0 {
+            Text { text: "Открытых TCP-портов не найдено"; color: muted }
+          }
+          for p in dout.ports_detail ?? [] key p.port {
+            Column {
+              gap: 2
+              padding: [10, 8]
+              radius: 8 * corners
+              background: alpha(foreground, 0.04)
+              Row {
+                gap: 6
+                align: center
+                Text { text: "${p.port}"; font: mono; fontSize: 14; bold: true }
+                Text { text: p.service; style: small; color: accent; weight: 1; maxLines: 1 }
+              }
+              if p.banner != null && p.banner != "" {
+                Text { text: "баннер: ${p.banner}"; style: small; color: muted; font: mono; maxLines: 3 }
+              }
+              if p.tls != null {
+                Column {
+                  gap: 1
+                  Text { text: "TLS ${p.tls.version ?? ""} · ${p.tls.cipher ?? ""}"; style: small; color: foreground; font: mono; maxLines: 2 }
+                  if p.tls.subject != null && p.tls.subject != "" {
+                    Text { text: "сертификат: ${p.tls.subject}"; style: small; color: muted; maxLines: 2 }
+                  }
+                  if p.tls.not_after != null && p.tls.not_after != "" {
+                    Text { text: "действует до: ${p.tls.not_after}"; style: small; color: muted; maxLines: 1 }
+                  }
+                }
+              }
+              if p.http != null {
+                Column {
+                  gap: 1
+                  Text { text: "HTTP ${p.http.status ?? ""}"; style: small; color: foreground; font: mono; maxLines: 2 }
+                  if p.http.server != null && p.http.server != "" {
+                    Text { text: "Server: ${p.http.server}"; style: small; color: muted; maxLines: 2 }
+                  }
+                  if p.http.title != null && p.http.title != "" {
+                    Text { text: "Title: ${p.http.title}"; style: small; color: muted; maxLines: 2 }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          Column {
+            gap: 2
+            padding: [10, 8]
+            align: center
+            Text { text: "Полное сканирование ${data.wall.router_ip}…"; style: small; color: foreground; align: center }
+            Text { text: "проверяю все порты 1–65535, баннеры, TLS, HTTP — обычно 30–45 секунд"; style: small; color: muted; align: center; maxLines: 3 }
+          }
+        }
+
+        Text {
+          text: "Сама «стена» — не устройство с IP: сканируются верхний роутер и его сеть; то, что выше публичного IP, скрыто за NAT провайдера."
+          style: small
+          color: muted
+          maxLines: 4
+        }
+      }
+    } else if dout != null && dout.ip == selected {
+      Row {
+        gap: 8
+        align: center
+        Button { text: "← к списку"; onTap: { selected = ""; deep_ip = "" } }
+        Button { text: "пересканировать"; onTap: refresh() }
+      }
+
+      Column {
+        gap: 2
+        padding: [10, 8]
+        radius: 8 * corners
+        background: alpha(foreground, 0.055)
+        Text { text: dout.title ?? selected; fontSize: 18; bold: true; maxLines: 2 }
+        if dout.subtitle != null && dout.subtitle != "" {
+          Text { text: dout.subtitle; style: small; color: muted; maxLines: 3 }
+        }
+        Text {
+          text: "IP ${dout.ip} · открыто портов: ${dout.open_count} · скан ${dout.seconds} с · ${dout.updated}"
+          style: small
+          color: muted
+          maxLines: 2
+        }
+      }
+
+      if dout.note != null && dout.note != "" {
+        Text { text: dout.note; style: small; color: muted; maxLines: 2 }
+      }
+
+      Text { text: "Порты и службы"; fontSize: 15; bold: true }
+      if dout.open_count == 0 {
+        Text { text: "Открытых TCP-портов не найдено"; color: muted }
+      }
+
+      for p in dout.ports_detail ?? [] key p.port {
+        Column {
+          gap: 2
+          padding: [10, 8]
+          radius: 8 * corners
+          background: alpha(foreground, 0.04)
+
+          Row {
+            gap: 6
+            align: center
+            Text { text: "${p.port}"; font: mono; fontSize: 14; bold: true }
+            Text { text: p.service; style: small; color: accent; weight: 1; maxLines: 1 }
+          }
+
+          if p.banner != null && p.banner != "" {
+            Text { text: "баннер: ${p.banner}"; style: small; color: muted; font: mono; maxLines: 3 }
+          }
+
+          if p.tls != null {
+            Column {
+              gap: 1
+              Text { text: "TLS ${p.tls.version ?? ""} · ${p.tls.cipher ?? ""}"; style: small; color: foreground; font: mono; maxLines: 2 }
+              if p.tls.subject != null && p.tls.subject != "" {
+                Text { text: "сертификат: ${p.tls.subject}"; style: small; color: muted; maxLines: 2 }
+              }
+              if p.tls.issuer != null && p.tls.issuer != "" {
+                Text { text: "выдан: ${p.tls.issuer}"; style: small; color: muted; maxLines: 2 }
+              }
+              if p.tls.not_after != null && p.tls.not_after != "" {
+                Text { text: "действует до: ${p.tls.not_after}"; style: small; color: muted; maxLines: 1 }
+              }
+              if p.tls.san != null && p.tls.san != "" {
+                Text { text: "SAN: ${p.tls.san}"; style: small; color: muted; maxLines: 2 }
+              }
+            }
+          }
+
+          if p.http != null {
+            Column {
+              gap: 1
+              Text { text: "HTTP ${p.http.status ?? ""}"; style: small; color: foreground; font: mono; maxLines: 2 }
+              if p.http.server != null && p.http.server != "" {
+                Text { text: "Server: ${p.http.server}"; style: small; color: muted; maxLines: 2 }
+              }
+              if p.http.title != null && p.http.title != "" {
+                Text { text: "Title: ${p.http.title}"; style: small; color: muted; maxLines: 2 }
+              }
+              if p.http.location != null && p.http.location != "" {
+                Text { text: "Location: ${p.http.location}"; style: small; color: muted; maxLines: 2 }
+              }
+              if p.http.preview != null && p.http.preview != "" {
+                Text { text: p.http.preview; style: small; color: muted; maxLines: 2 }
+              }
+            }
+          }
+        }
+      }
+
+      if dout.mdns != null && len(dout.mdns) > 0 {
+        Text { text: "mDNS"; fontSize: 15; bold: true }
+        for m in dout.mdns key m.key {
+          Column {
+            gap: 1
+            padding: [8, 6]
+            radius: 6 * corners
+            background: alpha(foreground, 0.04)
+            Row {
+              gap: 6
+              align: center
+              Text { text: m.type; style: small; color: accent; weight: 1; maxLines: 1 }
+              Text { text: m.server; style: small; color: muted; font: mono; maxLines: 1 }
+            }
+            Text { text: "${m.instance} · порт ${m.port}"; style: small; color: foreground; maxLines: 2 }
+            if m.props != null && m.props != "" {
+              Text { text: m.props; style: small; color: muted; font: mono; maxLines: 3 }
+            }
+          }
+        }
+      }
+
+      if dout.tuya != null {
+        Text { text: "Tuya"; fontSize: 15; bold: true }
+        Column {
+          gap: 1
+          padding: [8, 6]
+          radius: 6 * corners
+          background: alpha(foreground, 0.04)
+          if dout.tuya.id != null && dout.tuya.id != "" {
+            Text { text: "Device ID: ${dout.tuya.id}"; style: small; color: muted; font: mono; maxLines: 2 }
+          }
+          if dout.tuya.product != null && dout.tuya.product != "" {
+            Text { text: "Product Key: ${dout.tuya.product}"; style: small; color: muted; font: mono; maxLines: 2 }
+          }
+          if dout.tuya.version != null && dout.tuya.version != "" {
+            Text { text: "Версия протокола: ${dout.tuya.version}"; style: small; color: muted }
+          }
+          if dout.tuya.note != null && dout.tuya.note != "" {
+            Text { text: dout.tuya.note; style: small; color: muted; maxLines: 2 }
+          }
+        }
+      }
+
+      if dout.ssdp != null {
+        Text { text: "UPnP / SSDP"; fontSize: 15; bold: true }
+        Column {
+          gap: 1
+          padding: [8, 6]
+          radius: 6 * corners
+          background: alpha(foreground, 0.04)
+          if dout.ssdp.friendly != null && dout.ssdp.friendly != "" {
+            Text { text: "Имя: ${dout.ssdp.friendly}"; style: small; color: foreground; maxLines: 2 }
+          }
+          if dout.ssdp.manufacturer != null && dout.ssdp.manufacturer != "" {
+            Text { text: "Производитель: ${dout.ssdp.manufacturer}"; style: small; color: muted; maxLines: 2 }
+          }
+          if dout.ssdp.model != null && dout.ssdp.model != "" {
+            Text { text: "Модель: ${dout.ssdp.model}"; style: small; color: muted; maxLines: 2 }
+          }
+          if dout.ssdp.server != null && dout.ssdp.server != "" {
+            Text { text: "Server: ${dout.ssdp.server}"; style: small; color: muted; font: mono; maxLines: 2 }
+          }
+          if dout.ssdp.location != null && dout.ssdp.location != "" {
+            Text { text: "Location: ${dout.ssdp.location}"; style: small; color: muted; font: mono; maxLines: 2 }
+          }
+        }
+      }
+
+      if dout.dns_name != null && dout.dns_name != "" {
+        Text { text: "DNS имя: ${dout.dns_name}"; style: small; color: muted; font: mono; maxLines: 2 }
+      }
+    } else {
+      Text { text: "← к списку"; style: small; color: muted; onTap: { selected = ""; deep_ip = "" } }
+
+      if detail != null && !detail.ok {
+        Column {
+          gap: 2
+          padding: 10
+          background: alpha(red, 0.12)
+          radius: 8 * corners
+          Text { text: "Ошибка полного сканирования"; color: red; bold: true }
+          Text { text: detail.err ?? "команда завершилась с ошибкой"; style: small; color: muted; maxLines: 5 }
+          Button { text: "повторить"; onTap: refresh() }
+        }
+      } else {
+        Column {
+          gap: 4
+          padding: [16, 12]
+          align: center
+          Text { text: "Полное сканирование ${selected}…"; fontSize: 16; bold: true; align: center; maxLines: 2 }
+          Text {
+            text: "проверяю все порты 1–65535, баннеры, TLS, HTTP, mDNS, Tuya и UPnP — обычно 35–45 секунд"
+            style: small
+            color: muted
+            align: center
+            maxLines: 4
+          }
+          Button { text: "отменить"; onTap: { selected = ""; deep_ip = "" } }
+        }
+      }
+    }
+
+    Spacer { height: 16 }
+  }
+}
