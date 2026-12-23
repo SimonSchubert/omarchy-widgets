@@ -1,0 +1,792 @@
+widget "agent sessions" {
+  page: 2
+  order: 1
+  size: 6x7
+  minSize: 4x3
+
+  meta {
+    owl: 23
+    description: "Every chat session of opencode, Claude Code, Codex and Antigravity, grouped by project; tap to resume or delete."
+    version: "1.0.0"
+    license: "MIT"
+    category: "dev"
+  }
+
+  // Only the source needs a package: it runs python and reads each agent's session files.
+  // The agent CLIs are used on a tap alone, so they aren't declared: a missing one would
+  // stop the whole tile instead of just that one session.
+  requires { pacman: ["python"] }
+
+  strings {
+    en {
+      home: "home"
+      other: "other"
+      sessions: "sessions"
+      newSessionIn: "new session in…"
+      otherFolderPath: "other folder path…"
+      noSessions: "no sessions yet"
+      notInstalled: agent => "${agent} isn't installed"
+      installToResume: agent => "this session still shows here; install ${agent} to resume it"
+      deleteFailed: "couldn't delete the session"
+      cantDelete: "can't delete this one"
+      nothingOnDisk: "nothing on disk belongs to it"
+    }
+  }
+
+  // a spinner needs frames only while a delete is being confirmed or runs
+  fps: (pending != null || deleting != null) ? 30 : 5
+
+  // Every chat session of the coding agents on this phone, newest first, grouped by project.
+  source data = cmd("""python - <<'PY'
+import json, os, re, shutil, sqlite3, glob, urllib.parse
+from datetime import datetime
+
+home = os.path.expanduser("~")
+rows = []
+
+def add(agent, sid, title, project, directory, updated, path="", cost=0.0, tokens=0, model="", store=""):
+    rows.append({
+        "id": sid,
+        "agent": agent,
+        "title": (title or "untitled").strip()[:110],
+        "project": project or "",
+        "dir": directory or "",
+        "path": path,
+        "store": store,
+        "updated": int(updated or 0),
+        "cost": round(float(cost or 0), 4),
+        "tokens": int(tokens or 0),
+        "model": model or "",
+    })
+
+def short(p):
+    p = (p or "").rstrip("/")
+    if p.startswith("-"):
+        p = p.strip("-").split("-")[-1]
+    return p.split("/")[-1] or p
+
+# opencode
+db = os.path.join(home, ".local/share/opencode/opencode.db")
+if os.path.exists(db):
+    try:
+        con = sqlite3.connect("file:" + db + "?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        for r in con.execute('''
+            select s.id, s.title, s.directory, s.time_updated, s.cost,
+                   s.tokens_input + s.tokens_output as tokens, s.model, p.worktree
+            from session_v2 s left join project p on p.id = s.project_id
+            where s.parent_id is null
+            order by s.time_updated desc limit 40
+        '''):
+            model = ""
+            try:
+                model = json.loads(r["model"] or "{}").get("id") or ""
+            except Exception:
+                pass
+            add("opencode", r["id"], r["title"], short(r["worktree"] or r["directory"]),
+                r["directory"], (r["time_updated"] or 0) / 1000, cost=r["cost"],
+                tokens=r["tokens"], model=model)
+        con.close()
+    except Exception:
+        pass
+
+# claude code
+for f in glob.glob(os.path.join(home, ".claude/projects/*/*.jsonl")):
+    try:
+        title = ""
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i > 40:
+                    break
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("type") == "summary" and o.get("summary"):
+                    title = o["summary"]
+                    break
+                if not title and o.get("type") == "user":
+                    c = (o.get("message") or {}).get("content")
+                    if isinstance(c, list):
+                        c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    if isinstance(c, str) and c.strip() and not c.startswith("<"):
+                        title = c
+        add("claude", os.path.basename(f)[:-6], title, short(os.path.basename(os.path.dirname(f))),
+            os.path.dirname(f), os.path.getmtime(f), path=f)
+    except Exception:
+        pass
+
+# codex
+for f in glob.glob(os.path.join(home, ".codex/sessions/**/rollout-*.jsonl"), recursive=True):
+    try:
+        title, cwd, sid = "", "", os.path.basename(f)[8:-6]
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i > 20:
+                    break
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                p = o.get("payload") or {}
+                if o.get("type") == "session_meta":
+                    cwd = p.get("cwd") or ""
+                    sid = p.get("id") or sid
+                if o.get("type") == "event_msg" and not title:
+                    m = (p.get("message") or "").strip()
+                    if m:
+                        title = m
+        add("codex", sid, title, short(cwd) or "codex", cwd or os.path.dirname(f),
+            os.path.getmtime(f), path=f)
+    except Exception:
+        pass
+
+# antigravity
+for agy_rel in (".gemini/antigravity-cli", ".gemini/antigravity"):
+    agy_db = os.path.join(home, agy_rel, "conversation_summaries.db")
+    if os.path.exists(agy_db):
+        try:
+            con = sqlite3.connect("file:" + agy_db + "?mode=ro", uri=True)
+            con.row_factory = sqlite3.Row
+            for r in con.execute('''
+                select conversation_id, title, preview, step_count, last_modified_time, workspace_uris
+                from conversation_summaries
+                where (parent_conversation_id is null or parent_conversation_id = '')
+                  and coalesce(killed, 0) = 0
+                order by last_modified_time desc limit 40
+            '''):
+                title = (r["title"] or r["preview"] or "").strip()
+                if not title and (r["step_count"] or 0) == 0:
+                    continue
+                ts = 0
+                ts_str = r["last_modified_time"] or ""
+                if ts_str and not ts_str.startswith("0001-"):
+                    try:
+                        ts = int(datetime.fromisoformat(re.sub(r'\.\d+', '', ts_str).replace(' ', 'T')).timestamp())
+                    except Exception:
+                        pass
+                d = ""
+                try:
+                    uris = json.loads(r["workspace_uris"] or "[]")
+                    if uris:
+                        d = urllib.parse.unquote(uris[0].removeprefix("file://"))
+                except Exception:
+                    pass
+                add("antigravity", r["conversation_id"], title, short(d) if d else "", d, ts,
+                    store=os.path.dirname(agy_db))
+            con.close()
+        except Exception:
+            pass
+
+rows.sort(key=lambda s: -s["updated"])
+shown = rows[:40]
+
+# Folders to start a new session in: recent project folders first, then other home folders.
+home_dir = os.path.expanduser("~")
+dirs, seen_dir = [], set()
+def add_dir(name, d):
+    if d and d not in seen_dir and os.path.isdir(d):
+        seen_dir.add(d)
+        dirs.append({"name": name, "dir": d})
+for s in shown:
+    if s["dir"]:
+        add_dir(short(s["dir"]) or s["dir"], s["dir"])
+add_dir("home", home_dir)
+try:
+    for n in sorted(os.listdir(home_dir), key=lambda n: -os.path.getmtime(os.path.join(home_dir, n))):
+        p = os.path.join(home_dir, n)
+        if not n.startswith(".") and not os.path.islink(p) and os.path.isdir(p):
+            add_dir(n, p)
+except Exception:
+    pass
+dirs = dirs[:12]
+
+# The program paths are resolved here so the widget never names a program it
+# doesn't have: a session of an agent whose CLI isn't installed still shows and can
+# still be deleted, it just can't be resumed. Each program is written out in full, so
+# the command works from the widget's shell whatever its PATH holds.
+programs = {"opencode": "opencode", "claude": "claude", "codex": "codex", "antigravity": "agy"}
+
+def find(p):
+    w = shutil.which(p)
+    if w:
+        return w
+    for d in (os.path.join(home, ".local/share/mise/shims"), os.path.join(home, ".local/bin"), "/usr/local/bin"):
+        c = os.path.join(d, p)
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+prog = {a: find(p) for a, p in programs.items()}
+
+# Full cleanup for claude, codex and antigravity sessions: the transcript, side
+# folders, index/history entries and sqlite rows (antigravity also removes
+# brain/<id>, which `agy conversations clean` leaves behind). opencode uses its CLI.
+CLEAN = chr(10).join([
+    "import glob, json, os, shutil, sqlite3, sys",
+    "",
+    "agent, sid, path, store = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+    'home = os.path.expanduser("~")',
+    "errors = []",
+    "",
+    "def rm(p):",
+    "    if not p:",
+    "        return",
+    "    try:",
+    "        if os.path.isdir(p) and not os.path.islink(p):",
+    "            shutil.rmtree(p)",
+    "        elif os.path.exists(p) or os.path.islink(p):",
+    "            os.remove(p)",
+    "    except Exception as e:",
+    "        errors.append(str(e))",
+    "",
+    "def clean_lines(p, keys, ids):",
+    "    if not os.path.isfile(p):",
+    "        return",
+    "    try:",
+    '        with open(p, encoding="utf-8", errors="replace") as f:',
+    "            lines = f.read().splitlines()",
+    "        keep = []",
+    "        for line in lines:",
+    "            try:",
+    "                o = json.loads(line)",
+    "            except Exception:",
+    "                keep.append(line)",
+    "                continue",
+    '            if isinstance(o, dict) and any(str(o.get(k, "")) in ids for k in keys):',
+    "                continue",
+    "            keep.append(line)",
+    "        if len(keep) != len(lines):",
+    '            tmp = p + ".tmp"',
+    '            with open(tmp, "w", encoding="utf-8") as f:',
+    '                f.write(chr(10).join(keep) + (chr(10) if keep else ""))',
+    "            os.replace(tmp, p)",
+    "    except Exception as e:",
+    "        errors.append(str(e))",
+    "",
+    "def clean_index(p, ids):",
+    "    if not os.path.isfile(p):",
+    "        return",
+    "    try:",
+    '        with open(p, encoding="utf-8") as f:',
+    "            j = json.load(f)",
+    '        if isinstance(j, dict) and isinstance(j.get("entries"), list):',
+    '            entries = [e for e in j["entries"] if not (isinstance(e, dict) and str(e.get("sessionId", "")) in ids)]',
+    '            if len(entries) != len(j["entries"]):',
+    '                j["entries"] = entries',
+    '                tmp = p + ".tmp"',
+    '                with open(tmp, "w", encoding="utf-8") as f:',
+    "                    json.dump(j, f)",
+    "                os.replace(tmp, p)",
+    "    except Exception as e:",
+    "        errors.append(str(e))",
+    "",
+    "ids = {sid}",
+    "",
+    'if agent == "claude":',
+    "    if path:",
+    "        rm(path)",
+    "        rm(os.path.splitext(path)[0])",
+    "    patterns = [",
+    '        os.path.join(home, ".claude", "projects", "*", sid),',
+    '        os.path.join(home, ".claude", "projects", "*", sid + "*.jsonl"),',
+    '        os.path.join(home, ".claude", "todos", sid + "*"),',
+    '        os.path.join(home, ".claude", "file-history", sid + "*"),',
+    '        os.path.join(home, ".claude", "tasks", sid + "*"),',
+    '        os.path.join(home, ".claude", "debug", sid + "*"),',
+    '        os.path.join(home, ".claude", "session-env", sid + "*"),',
+    "    ]",
+    "    for pat in patterns:",
+    "        for p in glob.glob(pat):",
+    "            rm(p)",
+    '    clean_lines(os.path.join(home, ".claude", "history.jsonl"), ("sessionId", "session_id"), ids)',
+    '    for p in glob.glob(os.path.join(home, ".claude", "projects", "*", "sessions-index.json")):',
+    "        clean_index(p, ids)",
+    "",
+    'elif agent == "codex":',
+    "    if path:",
+    "        rm(path)",
+    '    for base in (os.path.join(home, ".codex", "sessions"), os.path.join(home, ".codex", "archived_sessions")):',
+    '        for p in glob.glob(os.path.join(base, "**", "*" + sid + "*"), recursive=True):',
+    "            rm(p)",
+    '    clean_lines(os.path.join(home, ".codex", "history.jsonl"), ("session_id", "sessionId"), ids)',
+    '    clean_lines(os.path.join(home, ".codex", "session_index.jsonl"), ("id", "session_id"), ids)',
+    "",
+    'elif agent == "antigravity":',
+    '    db = os.path.join(store, "conversation_summaries.db")',
+    "    if os.path.exists(db):",
+    "        try:",
+    "            con = sqlite3.connect(db, timeout=10)",
+    "            try:",
+    "                todo = [sid]",
+    "                while todo:",
+    "                    cur = todo.pop()",
+    "                    if cur not in ids:",
+    "                        ids.add(cur)",
+    "                    for query in (",
+    '                        "select conversation_id from conversation_summaries where parent_conversation_id = ?",',
+    '                        "select conversation_id from conversation_parents where parent_id = ?",',
+    "                    ):",
+    "                        try:",
+    "                            for (cid,) in con.execute(query, (cur,)).fetchall():",
+    "                                if cid and str(cid) not in ids:",
+    "                                    ids.add(str(cid))",
+    "                                    todo.append(str(cid))",
+    "                        except Exception:",
+    "                            pass",
+    "                for i in ids:",
+    '                    rm(os.path.join(store, "brain", i))',
+    '                    for p in glob.glob(os.path.join(store, "conversations", i + ".db*")):',
+    "                        rm(p)",
+    '                    for sub in ("annotations", "presence", "implicit"):',
+    '                        for p in glob.glob(os.path.join(store, sub, i + "*")):',
+    "                            rm(p)",
+    '                    for t in ("conversation_summaries", "conversations_fts"):',
+    "                        try:",
+    '                            con.execute("delete from " + t + " where conversation_id = ?", (i,))',
+    "                        except Exception:",
+    "                            pass",
+    "                    try:",
+    '                        con.execute("delete from conversation_parents where conversation_id = ? or parent_id = ?", (i, i))',
+    "                    except Exception:",
+    "                        pass",
+    "                con.commit()",
+    "            finally:",
+    "                con.close()",
+    "        except Exception as e:",
+    "            errors.append(str(e))",
+    '    clean_lines(os.path.join(store, "history.jsonl"), ("conversationId",), ids)',
+    "",
+    "if errors:",
+    '    print("error: " + "; ".join(errors))',
+    "else:",
+    '    print("deleted")',
+])
+
+for s in shown:
+    s["prog"] = prog.get(s["agent"], "")
+
+groups, order = {}, []
+for s in shown:
+    k = s["project"] or "other"
+    if k not in groups:
+        groups[k] = {"name": k, "updated": 0, "sessions": []}
+        order.append(k)
+    groups[k]["sessions"].append(s)
+    groups[k]["updated"] = max(groups[k]["updated"], s["updated"])
+
+print(json.dumps({
+    "total": len(shown),
+    "new": prog.get("opencode") or "",
+    "clean": CLEAN,
+    "dirs": dirs,
+    "home": home_dir,
+    "projects": [groups[k] for k in order],
+}))
+PY""") every 30s json timeout 20s
+  source now = clock every 30s
+  source ag = android.agents
+
+  state pending = null
+  state deleting = null
+  state deleteDone = false
+  state deleteWait = 0
+  state deleted = null
+  state newMenu = false
+
+  // a delete that fails says so, instead of looking like nothing happened
+  on deleted {
+    if deleted != null {
+      let out = trim(str(deleted))
+      if contains(lower(out), "error") || contains(lower(out), "not found") || contains(lower(out), "no such") {
+        notify(str.deleteFailed, out)
+        deleting = null
+        deleteDone = false
+        deleteWait = 0
+      } else {
+        deleteDone = true
+        deleteWait = 1
+        refresh()
+      }
+      deleted = null
+    }
+  }
+
+  // Once the refreshed data no longer has the session, its spinner can go.
+  on data {
+    if deleting != null {
+      let has = any(value.projects ?? [], p => any(p.sessions ?? [], s => s.id == deleting))
+      if !has {
+        deleting = null
+        deleteDone = false
+        deleteWait = 0
+      }
+    }
+  }
+
+  // A stuck command or refresh must not leave a spinner running forever.
+  every 1s {
+    if deleteWait > 0 {
+      deleteWait = deleteWait + 1
+      if (deleteDone && deleteWait > 8) || deleteWait > 35 {
+        deleting = null
+        deleteDone = false
+        deleteWait = 0
+      }
+    }
+  }
+
+  let projects = data.projects ?? []
+  let dirs = data.dirs ?? []
+  let homeDir = data.home ?? "~"
+  let count = data.total ?? 0
+  let clean = data.clean ?? ""
+  let installed = ag.installed ?? []
+  let agentIcons = reduce(installed, (m, a) => set(m, lower(a.name), a.icon), {})
+
+  component IconFolder(s = 13, tint = muted) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      path([[3 * u, 7.5 * u], [3 * u, 19 * u], [21 * u, 19 * u], [21 * u, 9.5 * u],
+            [12 * u, 9.5 * u], [9.8 * u, 7.5 * u]], closed: true,
+           stroke: tint, width: 1.7 * u, cap: round)
+    }
+  }
+
+  component IconTrash(s = 15, tint = muted) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      line(4 * u, 6.5 * u, 20 * u, 6.5 * u, stroke: tint, width: 1.7 * u, cap: round)
+      path([[9 * u, 6.5 * u], [9 * u, 4.2 * u], [15 * u, 4.2 * u], [15 * u, 6.5 * u]],
+           stroke: tint, width: 1.7 * u, cap: round)
+      path([[6.5 * u, 6.5 * u], [7.5 * u, 20.5 * u], [16.5 * u, 20.5 * u], [17.5 * u, 6.5 * u]],
+           stroke: tint, width: 1.7 * u, cap: round)
+      line(10.2 * u, 10.5 * u, 10.6 * u, 16.5 * u, stroke: tint, width: 1.6 * u, cap: round)
+      line(13.8 * u, 10.5 * u, 13.4 * u, 16.5 * u, stroke: tint, width: 1.6 * u, cap: round)
+    }
+  }
+
+  component IconCheck(s = 15, tint = green) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      path([[4 * u, 12.5 * u], [9.5 * u, 18 * u], [20 * u, 6.5 * u]],
+           stroke: tint, width: 2.2 * u, cap: round)
+    }
+  }
+
+  component IconX(s = 15, tint = muted) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      line(6 * u, 6 * u, 18 * u, 18 * u, stroke: tint, width: 2 * u, cap: round)
+      line(18 * u, 6 * u, 6 * u, 18 * u, stroke: tint, width: 2 * u, cap: round)
+    }
+  }
+
+  component IconPlus(s = 16, tint = muted) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      line(12 * u, 5 * u, 12 * u, 19 * u, stroke: tint, width: 2 * u, cap: round)
+      line(5 * u, 12 * u, 19 * u, 12 * u, stroke: tint, width: 2 * u, cap: round)
+    }
+  }
+
+  component Spinner(s = 15, tint = accent) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      let r = 8 * u
+      circle(12 * u, 12 * u, r, stroke: alpha(tint, 0.2), width: 2.2 * u)
+      arc(12 * u, 12 * u, r, time * 300, 110, stroke: tint, width: 2.2 * u, cap: round)
+    }
+  }
+
+  component IconChat(s = 15, tint = accent) {
+    Canvas {
+      width: s
+      height: s
+      let u = s / 24
+      path([[4 * u, 5 * u], [20 * u, 5 * u], [20 * u, 15 * u], [11 * u, 15 * u],
+            [7 * u, 19.5 * u], [7 * u, 15 * u], [4 * u, 15 * u]], closed: true,
+           stroke: tint, width: 1.7 * u, cap: round)
+    }
+  }
+
+  component IconAntigravity(s = 15) {
+    Box {
+      width: s
+      height: s
+      radius: 4 * corners
+      background: alpha(foreground, 0.08)
+      align: center
+      Canvas {
+        width: s
+        height: s
+        let u = s / 24
+        path([[6.5 * u, 18.5 * u], [12 * u, 5.5 * u], [17.5 * u, 18.5 * u]],
+             stroke: alpha(foreground, 0.85), width: 2.3 * u, cap: round)
+        path([[8.5 * u, 14.5 * u], [12 * u, 12.8 * u], [15.5 * u, 14.5 * u]],
+             stroke: alpha(foreground, 0.85), width: 2.0 * u, cap: round)
+      }
+    }
+  }
+
+  component SessionRow(item, tint) {
+    Box {
+      fill: width
+      padding: [10, 3]
+      radius: 7 * corners
+      background: pending == item.id ? alpha(red, 0.12) : deleting == item.id ? alpha(accent, 0.10) : transparent
+      onTap: {
+        if deleting == null && pending == null {
+          if item.prog != "" {
+            if item.agent == "opencode" {
+              terminal("${sh(item.prog)} -s ${sh(item.id)} ${sh(item.dir)}")
+            } else if item.agent == "antigravity" {
+              if item.dir != "" {
+                terminal("cd -- ${sh(item.dir)} && ${sh(item.prog)} --resume ${sh(item.id)}")
+              } else {
+                terminal("${sh(item.prog)} --resume ${sh(item.id)}")
+              }
+            } else if item.agent == "claude" {
+              terminal("cd -- ${sh(item.dir)} && ${sh(item.prog)} --resume ${sh(item.id)}")
+            } else {
+              terminal("cd -- ${sh(item.dir)} && ${sh(item.prog)} resume ${sh(item.id)}")
+            }
+          } else {
+            notify(str.notInstalled(item.agent), str.installToResume(item.agent))
+            haptic("light")
+          }
+        }
+      }
+      Row {
+        gap: 8
+        align: center
+        Box { width: 3; height: 15; radius: 2; background: alpha(tint, 0.85) }
+        if item.agent == "antigravity" {
+          IconAntigravity { s: 15 }
+        } else if get(agentIcons, item.agent, null) {
+          Image { src: get(agentIcons, item.agent, null); width: 15; height: 15 }
+        } else {
+          Box {
+            width: 15
+            height: 15
+            radius: 4 * corners
+            align: center
+            background: alpha(tint, 0.18)
+            Text {
+              text: upper(sub(item.agent, 0, 1))
+              fontSize: 9
+              bold: true
+              color: tint
+              align: center
+            }
+          }
+        }
+        Text { text: item.title; weight: 1; maxLines: 1; style: small }
+        if deleting == item.id {
+          Box {
+            padding: 4
+            Spinner { s: 15; tint: foreground }
+          }
+        } else if pending == item.id {
+          Box {
+            padding: 4
+            radius: 6
+            onTap: { pending = null; haptic("light") }
+            IconX { s: 14; tint: muted }
+          }
+          Box {
+            padding: 4
+            radius: 6
+            onTap: {
+              if deleting == null {
+                if item.agent == "opencode" && item.prog != "" {
+                  pending = null
+                  deleting = item.id
+                  deleteDone = false
+                  deleteWait = 1
+                  deleted = run("if out=$(${sh(item.prog)} session delete ${sh(item.id)} 2>&1); then echo deleted; elif ${sh(item.prog)} session delete --standalone ${sh(item.id)} >/dev/null 2>&1; then echo deleted; else echo \"error: $out\"; fi")
+                  haptic()
+                } else if item.agent == "antigravity" && item.store != "" {
+                  pending = null
+                  deleting = item.id
+                  deleteDone = false
+                  deleteWait = 1
+                  deleted = run("python -c ${sh(clean)} antigravity ${sh(item.id)} '' ${sh(item.store)}")
+                  haptic()
+                } else if (item.agent == "claude" || item.agent == "codex") && item.path != "" {
+                  pending = null
+                  deleting = item.id
+                  deleteDone = false
+                  deleteWait = 1
+                  deleted = run("python -c ${sh(clean)} ${sh(item.agent)} ${sh(item.id)} ${sh(item.path)} ''")
+                  haptic()
+                } else if item.path != "" {
+                  pending = null
+                  deleting = item.id
+                  deleteDone = false
+                  deleteWait = 1
+                  deleted = run("rm -f ${sh(item.path)}")
+                  haptic()
+                } else {
+                  notify(str.cantDelete, str.nothingOnDisk)
+                  pending = null
+                  haptic("light")
+                }
+              }
+            }
+            IconCheck { s: 15; tint: green }
+          }
+        } else {
+          Text {
+            text: fmtAgo(item.updated, now)
+            style: small
+            color: muted
+            width: 30
+            align: end
+          }
+          Box {
+            padding: 4
+            radius: 6
+            onTap: {
+              if deleting == null {
+                pending = item.id
+                haptic("light")
+              }
+            }
+            IconTrash { s: 14; tint: alpha(muted, 0.65) }
+          }
+        }
+      }
+    }
+  }
+
+  component ProjectSection(name, items, updated) {
+    let hue = int(hash(name) * 360)
+    let tint = hsl(hue, 0.5, 0.62, 1)
+    Column {
+      gap: 1
+      Row {
+        gap: 6
+        align: center
+        padding: [10, 5, 12, 2]
+        IconFolder { s: 13; tint: tint }
+        Text {
+          text: upper(name == "" ? str.home : name == "other" ? str.other : name)
+          style: label
+          color: alpha(foreground, 0.75)
+          letterSpacing: 0.7
+        }
+        Text { text: "${len(items)}"; style: label; color: alpha(muted, 0.7) }
+        Spacer { weight: 1 }
+        Text { text: fmtAgo(updated, now); style: label; color: alpha(muted, 0.6) }
+      }
+      for s in items key s.id { SessionRow { item: s; tint: tint } }
+    }
+  }
+
+  Column {
+    gap: 0
+    Row {
+      gap: 8
+      align: center
+      padding: [4, 10, 4, 2]
+      IconChat { s: 15; tint: accent }
+      Text { text: str.sessions; style: label; color: alpha(foreground, 0.8) }
+      Text { text: "${count}"; style: label; color: muted }
+      Spacer { weight: 1 }
+      if (data.new ?? "") != "" {
+        Box {
+          padding: 7
+          radius: 7 * corners
+          onTap: { newMenu = !newMenu; haptic("light") }
+          IconPlus { s: 16; tint: newMenu ? accent : muted }
+          Popup {
+            visible: newMenu
+            onDismiss: newMenu = false
+            width: 270
+            gap: 0
+            Column {
+              gap: 0
+              Text { text: str.newSessionIn; style: label; color: muted; padding: [12, 8, 12, 4] }
+              Column {
+                gap: 0
+                scroll: true
+                height: min(max(len(dirs), 1), 4) * 62
+                for f in dirs key f.dir {
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 10
+                    padding: [12, 8]
+                    onTap: {
+                      newMenu = false
+                      haptic("light")
+                      terminal("cd -- ${sh(f.dir)} && ${sh(data.new)}")
+                    }
+                    IconFolder { s: 14; tint: alpha(muted, 0.8) }
+                    Column {
+                      gap: 0
+                      weight: 1
+                      Text { text: f.name == "home" ? str.home : f.name; maxLines: 1; style: small }
+                      Text { text: f.dir; maxLines: 1; style: label; color: muted }
+                    }
+                  }
+                }
+              }
+              Box { height: 1; fill: width; background: alpha(border, 0.6) }
+              Input {
+                text: ""
+                placeholder: str.otherFolderPath
+                clear: true
+                underline: false
+                padding: [12, 8]
+                onSubmit: {
+                  let raw = trim(value)
+                  if raw != "" {
+                    let p = raw == "~" ? homeDir : startsWith(raw, "~/") ? homeDir + sub(raw, 1, len(raw)) : raw
+                    newMenu = false
+                    haptic("light")
+                    terminal("cd -- ${sh(p)} && ${sh(data.new)}")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    Box { height: 1; fill: width; background: alpha(border, 0.55) }
+    if len(projects) == 0 {
+      Box {
+        weight: 1
+        align: center
+        Column {
+          gap: 8
+          align: center
+          IconChat { s: 28; tint: alpha(muted, 0.5) }
+          Text { text: str.noSessions; style: small; color: muted; align: center }
+        }
+      }
+    } else {
+      Column {
+        weight: 1
+        scroll: true
+        gap: 4
+        padding: [2, 0, 2, 0]
+        for p in projects { ProjectSection { name: p.name; items: p.sessions; updated: p.updated } }
+      }
+    }
+  }
+}
