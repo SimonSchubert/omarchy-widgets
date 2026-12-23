@@ -1,28 +1,26 @@
-# code chat
+# Code Chat
 
-A home-screen chat for OpenCode 2 on Omalauncher. The interface follows the device language (English and Russian). Set up a provider and a chat model in OpenCode first. Tap ↗ in an empty chat to load models; in an existing chat it opens that session in the terminal.
+Chat with OpenCode 2 from your Omalauncher home screen. The widget supports English and Russian.
 
-Tap the model name to switch models. The header updates immediately. If you send a message while the selection is being saved, it waits for confirmation. Tap ☆ beside a model to keep it at the top of the list across restarts. Tap ★ to remove it from favorites.
+Set up a provider and a chat model in OpenCode first. If the model list is empty, tap **↗** in a new chat to load it.
 
-Opening Sessions preloads recent messages from up to seven other chats. The widget keeps previews of up to eight chats in memory, with up to twelve messages each. A preview may be out of date while the selected session loads. You can start typing in a new chat immediately; sending becomes available once the widget confirms the destination.
+- Tap the **model name** to switch models. Tap **☆** to pin a favorite.
+- Tap **+** for a new chat or **Sessions** to pick up an earlier conversation. In an existing chat, **↗** opens that session in the terminal.
+- Tap **📎** to attach images from folders you’ve shared with Omalauncher (20 MB total).
 
-The widget embeds its Node.js and Python helpers. On first use it writes them to `~/.local/state/opencode/code-chat-2.mjs` and `~/.local/state/opencode/code-chat-idle-2.py`; prompts, IDs and paths are passed to them as separate arguments. The helper starts the local OpenCode service when needed, reads its credentials at runtime, and stores chat state in `~/.local/state/opencode/store-chat.json`. Messages, Markdown tables and code blocks are visible on the home screen.
+Your conversation is visible on the home screen. OpenCode sends your messages and attachments to your chosen provider. **Deleting a session here also deletes it in OpenCode.**
 
-Prompts and selected images are sent through OpenCode to the configured provider. The picker lists folders shared with Omalauncher. It copies selected images into a temporary directory and removes that directory after reading them. Deleting a session after confirmation deletes it in OpenCode too.
+## Battery use
 
-Tap the status row under the conversation to manage the service. There you can choose an idle timeout or energy-saving mode, check the idle countdown, and stop the service now after confirmation. Auto-stop stops the service when idle according to the battery state; sending a message starts it again automatically.
+Tap the status bar above the message box to choose how long OpenCode stays running when idle. Sending a message starts it again.
 
-Before stopping, the widget refreshes the selected conversation so the last reply stays visible. If the refresh fails, auto-stop waits and retries. A new task also postpones shutdown.
-
-## Battery use on Android
-
-OpenCode's file watcher can cause high battery drain on Omalauncher, even when the service is idle. On our test phone with OpenCode 2.6.6, disabling the watcher resolved the excess background load. This setting affects every client of the shared service. Finish active tasks first: changing the service configuration stops the service.
+If OpenCode drains your battery even when idle, try disabling its file watcher. This helped on our phone with OpenCode 2.6.6. **Finish any running tasks first** — changing this setting stops the service for all clients.
 
 ```bash
 opencode service set env OPENCODE_FILEWATCHER_DISABLE 1
 ```
 
-This sets `OPENCODE_FILEWATCHER_DISABLE=1` for future service starts. After editing files, you may need to reload OpenCode manually to pick up changes. To restore the default:
+You may need to reload OpenCode manually after editing files. To turn file watching back on:
 
 ```bash
 opencode service unset env OPENCODE_FILEWATCHER_DISABLE
