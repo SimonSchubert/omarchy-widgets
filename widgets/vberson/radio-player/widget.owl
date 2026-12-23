@@ -1,0 +1,534 @@
+widget "radio player" {
+  // Internet radio with a dancing cat. mpv plays in this tile's Terminal, 1 dp tall and out of
+  // sight, and keeps playing while its page is off screen; a station that drops is reconnected. Tap the cat or the station to pick one
+  // from Radio Browser (radio-browser.info) or play any stream URL.
+  //
+  // A pixel leopard cat in headphones dances while the radio plays, in the style of the station's
+  // genre (its tags and name): party (dance, house, pop…) jumps with paws up and sunglasses on,
+  // rock headbangs with horns, chill (lofi, jazz, ambient…) sways with eyes shut, anything else
+  // grooves. Paused it sits and looks; stopped it sleeps, its tail twitching now and then.
+  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.0.4"; license: "MIT"; category: "media" }
+  size: 5x2
+  minSize: 4x2
+  padding: [8, 8]
+  // The tile always reads `time` (the tail twitches now and then), so the dance starts as soon as
+  // play is pressed on the tile; 1 frame a second is enough while the cat rests.
+  fps: moving ? (modes.saver ? 6 : 12) : 1
+  requires { pacman: ["mpv", "socat", "jq"] }
+  onTap: { screen(); if !opened { opened = true; refresh() } }
+
+  strings {
+    en {
+      radio: "radio"
+      pick: "tap to pick a station"
+      asleep: "the cat is asleep · radio off"
+      connecting: "connecting…"
+      buffering: "buffering…"
+      retry: "connection lost · reconnecting…"
+      failed: "the station doesn't answer · try another"
+      paused: "paused"
+      onAir: "on air"
+      search: "search stations…"
+      top: "most liked stations"
+      found: n => n == 1 ? "1 station" : "${n} stations"
+      loading: "loading…"
+      loadFailed: "couldn't load stations, check your connection"
+      url: "or paste a stream URL and press enter"
+      custom: "my stream"
+    }
+    ru {
+      radio: "радио"
+      pick: "нажми, чтобы выбрать станцию"
+      asleep: "кот спит · радио выключено"
+      connecting: "подключаюсь…"
+      buffering: "буферизация…"
+      retry: "связь потеряна · переподключаюсь…"
+      failed: "станция не отвечает · выбери другую"
+      paused: "пауза"
+      onAir: "в эфире"
+      search: "поиск станций…"
+      top: "самые любимые станции"
+      found: n => "найдено станций: ${n}"
+      loading: "загрузка…"
+      loadFailed: "не удалось загрузить станции, проверь связь"
+      url: "или вставь адрес потока и нажми ввод"
+      custom: "мой поток"
+    }
+  }
+
+  asset icPlay = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZD0iTTggNC44djE0LjRhMS4yIDEuMiAwIDAgMCAxLjggMWwxMS4yLTcuMmExLjIgMS4yIDAgMCAwIDAtMkw5LjggMy44QTEuMiAxLjIgMCAwIDAgOCA0Ljh6IiBmaWxsPSIjZmZmZmZmIi8+PC9zdmc+"
+  asset icPause = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3QgeD0iNS41IiB5PSI0IiB3aWR0aD0iNC41IiBoZWlnaHQ9IjE2IiByeD0iMS41IiBmaWxsPSIjZmZmZmZmIi8+PHJlY3QgeD0iMTQiIHk9IjQiIHdpZHRoPSI0LjUiIGhlaWdodD0iMTYiIHJ4PSIxLjUiIGZpbGw9IiNmZmZmZmYiLz48L3N2Zz4="
+  asset icStop = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3QgeD0iNS41IiB5PSI1LjUiIHdpZHRoPSIxMyIgaGVpZ2h0PSIxMyIgcng9IjIuNSIgZmlsbD0iI2ZmZmZmZiIvPjwvc3ZnPg=="
+  asset icVol = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZD0iTTMgOS41aDMuNUwxMSA1LjV2MTNsLTQuNS00SDN6IiBmaWxsPSIjZmZmZmZmIi8+PHBhdGggZD0iTTE0LjUgOC41YTUgNSAwIDAgMSAwIDdNMTcuNSA1LjVhOS41IDkuNSAwIDAgMSAwIDEzIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PC9zdmc+"
+
+  // The engine, run by the Terminal below: mpv waits for commands on a socket. A Lua script in mpv
+  // owns the radio: it takes play, toggle and stop, and writes what it's doing to status.json as one
+  // `phase` (idle, connecting, playing, buffering, paused, retry, failed) whenever that changes.
+  // A stream that drops, stays stuck buffering or won't open is opened again, waiting longer each
+  // time: 40 tries for a station that has played, 5 for one that never did. If mpv itself dies while
+  // playing, it comes back and plays the station again; a fresh start (the phone or launcher
+  // restarted) stays quiet.
+  let engine = """
+    D="$HOME/.cache/radio-player"; S="$D/mpv.sock"; V=1.0.4; mkdir -p "$D"
+    ipc() { printf '%s\n' "$1" | socat -t 2 - "UNIX-CONNECT:$S" 2>/dev/null; }
+    # One engine at a time: wait for another tile's, but take over from another version's.
+    wait_turn() {
+      while [ -S "$S" ]; do
+        case "$(ipc '{"command":["get_property","user-data/radio/version"]}')" in
+          '') return ;;
+          *"\"$V\""*) echo "radio: another engine is playing; waiting"; sleep 10 ;;
+          *) ipc '{"command":["quit"]}' >/dev/null; sleep 1 ;;
+        esac
+      done
+    }
+    cat > "$D/radio.lua.$$" <<'LUA'
+    local utils = require 'mp.utils'
+    local dir = os.getenv("HOME") .. "/.cache/radio-player/"
+    local phase, station = "idle", nil
+    -- The playlist entry that is the station now. Events of any other entry are old news.
+    local entry
+    local played, played_at, tries = false, nil, 0
+    local written
+
+    local function put(name, text)
+      local f = io.open(dir .. name .. ".tmp", "w")
+      if not f then return end
+      f:write(text, "\n"); f:close()
+      os.rename(dir .. name .. ".tmp", dir .. name)
+    end
+    local function get(name)
+      local f = io.open(dir .. name, "r")
+      if not f then return nil end
+      local v = utils.parse_json(f:read("*a") or "")
+      f:close()
+      if type(v) == "table" then return v end
+    end
+    local function write()
+      local title = mp.get_property("metadata/by-key/icy-title", "")
+      local volume = math.floor(mp.get_property_number("volume", 70) + 0.5)
+      local text = string.format('{"phase":"%s","volume":%d,"title":%s}', phase, volume, (utils.format_json(title)))
+      if text ~= written then written = text; put("status.json", text) end
+    end
+    local function go(p) phase = p; write() end
+
+    -- The one timer: whatever is waited for next replaces what was waited for before, so nothing
+    -- left over from an earlier station, or from before a stop, can start the radio.
+    local timer
+    local function disarm() if timer then timer:kill(); timer = nil end end
+    local function arm(seconds, fn)
+      disarm()
+      timer = mp.add_timeout(seconds, function() timer = nil; fn() end)
+    end
+    local function drop() entry = nil; mp.command("stop") end
+
+    local again
+    local function open()
+      local r = mp.command_native({ "loadfile", station.url, "replace" })
+      entry = r and r.playlist_entry_id
+      mp.set_property_bool("pause", false)
+      go(played and "retry" or "connecting")
+      arm(20, function() again() end)
+    end
+    again = function()
+      drop()
+      if played_at and mp.get_time() - played_at > 60 then tries = 0 end
+      played_at = nil
+      tries = tries + 1
+      if tries >= (played and 40 or 5) then disarm(); go("failed"); return end
+      go(played and "retry" or "connecting")
+      arm(math.min(2 ^ tries, played and 30 or 8), open)
+    end
+    local function play(st)
+      if type(st) ~= "table" or type(st.url) ~= "string" or not st.url:match("^https?://") then return end
+      station, played, played_at, tries = st, false, nil, 0
+      open()
+    end
+    local function stop() disarm(); drop(); go("idle") end
+
+    local function toggle()
+      if phase == "playing" or phase == "buffering" then
+        mp.set_property_bool("pause", true)
+        go("paused")
+        -- A long pause lets the stream go, and play opens it live again.
+        arm(60, drop)
+      elseif phase == "paused" and entry then
+        disarm()
+        mp.set_property_bool("pause", false)
+        go("playing")
+      elseif phase == "connecting" or phase == "retry" then stop()
+      else play(get("station.json")) end
+    end
+
+    mp.register_event("playback-restart", function()
+      if not entry or (phase ~= "connecting" and phase ~= "retry") then return end
+      disarm()
+      played, played_at = true, mp.get_time()
+      go("playing")
+    end)
+    mp.register_event("end-file", function(e)
+      if not entry or e.playlist_entry_id ~= entry then return end
+      if e.reason ~= "eof" and e.reason ~= "error" then return end
+      if phase == "paused" then disarm(); entry = nil else again() end
+    end)
+    mp.observe_property("paused-for-cache", "bool", function(_, stuck)
+      if stuck and phase == "playing" then
+        go("buffering"); arm(15, again)
+      elseif not stuck and phase == "buffering" then
+        disarm(); go("playing")
+      end
+    end)
+    mp.observe_property("volume", "native", write)
+    mp.observe_property("metadata", "native", write)
+
+    mp.register_script_message("radio-play", function(json)
+      local st = utils.parse_json(json)
+      if type(st) == "table" then put("station.json", json); play(st) end
+    end)
+    mp.register_script_message("radio-toggle", toggle)
+    mp.register_script_message("radio-stop", stop)
+    mp.register_event("shutdown", function() disarm(); phase = "idle"; write() end)
+
+    -- A play pressed while no engine listened waits in request.json, for a minute.
+    local function request()
+      local info = utils.file_info(dir .. "request.json")
+      if not info then return end
+      local st = get("request.json")
+      os.remove(dir .. "request.json")
+      if phase ~= "idle" or not st or os.time() - info.mtime > 60 then return end
+      if st.url then put("station.json", utils.format_json(st)); play(st) else play(get("station.json")) end
+    end
+    write()
+    mp.set_property_native("user-data/radio/version", os.getenv("RADIO_VERSION"))
+    -- The socket opens only now that the messages above have someone to take them.
+    mp.set_property("input-ipc-server", dir .. "mpv.sock")
+    request()
+    mp.add_timeout(2, request)
+    LUA
+    wait_turn
+    mv "$D/radio.lua.$$" "$D/radio.lua"
+    # Nothing plays yet: don't let the tile show what played before the restart.
+    vol=$(jq -r '.volume // 70 | floor' "$D/status.json" 2>/dev/null); vol=${vol:-70}
+    printf '{"phase":"idle","volume":%d,"title":""}\n' "$vol" > "$D/status.tmp" && mv "$D/status.tmp" "$D/status.json"
+    fails=0
+    while :; do
+      started=$(date +%s)
+      rm -f "$S"
+      printf '\033[2J\033[H radio engine · tap the radio tile to choose a station\n'
+      RADIO_VERSION=$V mpv --no-config --ytdl=no --idle=yes --no-video --force-window=no --script="$D/radio.lua" \
+          --volume="$vol" --cache=yes --demuxer-max-bytes=4MiB --demuxer-readahead-secs=20 \
+          --network-timeout=20 --stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=10 \
+          --msg-level=all=error --term-osd-bar=no
+      vol=$(jq -r '.volume // 70 | floor' "$D/status.json" 2>/dev/null); vol=${vol:-70}
+      # Still playing when mpv went away (it crashed or was killed)? Then the next one plays the station
+      # again. Asked for before the wait, so a stop pressed meanwhile takes it back.
+      case "$(jq -r '.phase' "$D/status.json" 2>/dev/null)" in
+        connecting|playing|buffering|retry)
+          echo '{}' > "$D/request.tmp" && mv "$D/request.tmp" "$D/request.json"
+          printf '{"phase":"retry","volume":%d,"title":""}\n' "$vol" > "$D/status.tmp" && mv "$D/status.tmp" "$D/status.json" ;;
+      esac
+      # An mpv that dies within 10 s again and again (no audio server, broken install) is restarted
+      # ever more slowly, up to every 60 s, so it can't spin and drain the battery.
+      if [ $(( $(date +%s) - started )) -lt 10 ]; then fails=$(( fails + 1 )); else fails=0; fi
+      delay=$(( fails < 5 ? 2 * (1 << fails) : 60 )); [ "$delay" -gt 60 ] && delay=60
+      echo "radio: mpv stopped, restarting in ${delay}s"; sleep "$delay"
+      wait_turn
+      vol=$(jq -r '.volume // 70 | floor' "$D/status.json" 2>/dev/null); vol=${vol:-70}
+    done
+  """
+  // What the buttons run: `bash -c ctl radio <mpv command> [request]` sends the command to the engine.
+  // While no engine listens (it's just starting), the request waits for it in request.json instead:
+  // a station to play, `{}` for the last one, or `none` to take a waiting one back.
+  let ctl = """
+    D="$HOME/.cache/radio-player"
+    printf '%s\n' "$1" | socat -t 2 - "UNIX-CONNECT:$D/mpv.sock" 2>/dev/null | grep -q '"error":"success"' && exit 0
+    case "${2:-}" in
+      '') ;;
+      none) rm -f "$D/request.json" ;;
+      *) mkdir -p "$D"; printf '%s\n' "$2" > "$D/request.$$" && mv "$D/request.$$" "$D/request.json" ;;
+    esac
+  """
+
+  source status = file("~/.cache/radio-player/status.json") json
+  source station = file("~/.cache/radio-player/station.json") json
+  source modes = android.modes
+  // Seconds left to show a pressed play as connecting, until the engine says what it's doing.
+  state pending = 0
+  on status { pending = 0 }
+  every 1s { if pending > 0 { pending = pending - 1 } }
+  let phase = pending > 0 ? "connecting" : status.phase ?? "idle"
+  let asleep = phase == "idle" || phase == "failed"
+  let moving = phase == "playing"
+  // The volume the finger left the slider at, shown until mpv reports it back, so the slider
+  // doesn't jump back to the old value meanwhile.
+  state volPick = null
+  on status.volume { volPick = null }
+  let vol = volPick ?? status.volume ?? 70
+
+  // Stations for the screen: the most liked ones, or those whose name matches the search.
+  // They're fetched once the screen has been opened, not for a tile that only plays.
+  state opened = false
+  state query = "" persist
+  state custom = ""
+  source rb = http(!opened ? null : "https://all.api.radio-browser.info/json/stations/search?hidebroken=true&limit=60&reverse=true&order=votes&name=${enc(query)}") every 6h json timeout 20s status
+  let stations = values(groupBy((rb != null && rb.ok ? rb.out : []).filter(s => trim(s.name ?? "") != ""), s => lower(trim(s.name)))).map(g => g[0])
+    .map(s => {name: trim(s.name), url: s.url_resolved || s.url, favicon: s.favicon ?? "", genre: s.tags ?? "", info: join([s.countrycode, s.bitrate > 0 ? "${s.bitrate} kbps" : "", replace(take(s.tags ?? "", 48), ",", ", ")].filter(x => x != "" && x != null), " · ")})
+
+  // The dance follows the station's genre: its tags (from Radio Browser) and its name.
+  let g = lower("${station.genre ?? ""} ${station.name ?? ""}")
+  let style = any(["rock", "metal", "punk", "grunge", "hardcore"], k => contains(g, k)) ? "rock"
+    : any(["lofi", "lo-fi", "chill", "ambient", "jazz", "classic", "meditat", "lounge", "piano", "sleep", "relax", "calm", "smooth", "acoustic"], k => contains(g, k)) ? "chill"
+    : any(["dance", "edm", "house", "techno", "trance", "electro", "club", "disco", "drum", "dnb", "dubstep", "hardstyle", "party", "pop", "hits", "80s", "90s", "synthwave", "chiptune"], k => contains(g, k)) ? "party"
+    : "groove"
+  let bpm = style == "rock" ? 140 : style == "party" ? 124 : style == "chill" ? 70 : 100
+
+  // The leopard cat, in art pixels (o fur, s spots, w belly): a head 16 wide and 11 tall, a body 14 wide and 7 tall.
+  let headArt = """
+.oo..........oo.
+.opo........opo.
+.oppooooooooppo.
+oosoosossosoosoo
+ooosoooooooosooo
+oooooooooooooooo
+oooooooooooooooo
+oswwwooppoowwwso
+.owwwwwkkwwwwwo.
+..owwwwwwwwwwo..
+...oooooooooo...
+"""
+  let bodyArt = """
+...oosoosoo...
+..oswwwwwwso..
+..swwwwwwwws..
+..owwwwwwwwo..
+..soswwwwsos..
+..oosoooosoo..
+..www....www..
+"""
+  let noteArt = """
+..kk
+..kk
+..k.
+kkk.
+kkk.
+"""
+  let fur = {o: "#E3B35B", s: "#3B2A1C", w: "#F6EBD2", k: "#1A1B26", p: "#F7768E"}
+
+  Column {
+  gap: 0
+  Row {
+    gap: 10; align: center; weight: 1
+
+    Canvas {
+      width: 120; fill: height
+      onTap: { screen(); if !opened { opened = true; refresh() } }
+      let p = max(2, floor(min(width / 22, height / 21)))
+      let x0 = floor((width - 18 * p) / 2 / p) * p
+      let y0 = floor((height - 19 * p) / 2 / p) * p + p
+      let t = time
+      let b = t * bpm / 60
+      let beat = floor(b) % 2
+      let jump = moving && style == "party" ? -round(abs(sin(3.14159 * b)) * 2) * p
+        : moving && style == "groove" ? -beat * p : 0
+      let headDy = moving && style == "rock" ? (floor(b * 2) % 2) * 2 * p
+        : moving && style == "chill" ? round(sin(t * 1.4 + 1)) * p : 0
+      let headDx = moving && style == "chill" ? round(sin(t * 1.4)) * p
+        : moving && style == "groove" ? (beat == 0 ? -p : p) : 0
+      let bodyDx = moving && style == "chill" ? round(sin(t * 1.4) * 0.5) * p : 0
+      let leftUp = moving && (style == "party" ? beat == 0 : style == "groove" ? floor(b / 2) % 2 == 0 : false)
+      let rightUp = moving && (style == "party" ? beat == 1 : style == "rock" ? true : style == "groove" ? floor(b / 2) % 2 == 1 : false)
+      let sway = moving ? round(sin(t * (style == "chill" ? 2 : 6))) * p : (floor(t / 4) % 3 == 0 ? p : 0)
+      let hx = x0 + p + headDx
+      let hy = y0 + p + jump + headDy
+      let bx = x0 + 2 * p + bodyDx
+      let by = y0 + 12 * p + jump
+      let shut = asleep || (moving && (style == "chill" || style == "rock")) || (moving && style == "groove" && t % 4 < 0.15)
+
+      // Notes float up beside the cat while it dances.
+      if moving {
+        for k in range(2) {
+          let f = (t * (style == "chill" ? 0.35 : 0.6) + k * 0.5) % 1
+          let q = max(2, floor(p * 0.75))
+          layer(1 - f) {
+            sprite(noteArt, (k == 0 ? x0 + 18 * p : x0 - 4 * q) + round(sin(f * 6.28) * 1) * q, floor((y0 + 8 * p - f * 9 * p) / q) * q, q, palette: {k: k == 0 ? accent : magenta})
+          }
+        }
+      }
+
+      // Tail, behind the body, swishing.
+      rect(bx + 12 * p, by + 4 * p, p, p, color: "#E3B35B")
+      rect(bx + 13 * p, by + 3 * p, p, p, color: "#3B2A1C")
+      rect(bx + 13 * p + sway, by + 2 * p, p, p, color: "#E3B35B")
+      rect(bx + 13 * p + sway, by + 1 * p, p, p, color: "#3B2A1C")
+
+      sprite(bodyArt, bx, by, p, palette: fur)
+
+      sprite(headArt, hx, hy, p, palette: fur)
+
+      // Eyes: open with a glint, or shut as a line.
+      if shut {
+        rect(hx + 3 * p, hy + 6 * p, 2 * p, p, color: "#1A1B26")
+        rect(hx + 11 * p, hy + 6 * p, 2 * p, p, color: "#1A1B26")
+      } else {
+        rect(hx + 3 * p, hy + 5 * p, 2 * p, 2 * p, color: "#1A1B26")
+        rect(hx + 11 * p, hy + 5 * p, 2 * p, 2 * p, color: "#1A1B26")
+        rect(hx + 3 * p, hy + 5 * p, p, p, color: "#F6EBD2")
+        rect(hx + 11 * p, hy + 5 * p, p, p, color: "#F6EBD2")
+      }
+      // Sunglasses for a party.
+      if moving && style == "party" {
+        rect(hx + 2 * p, hy + 5 * p, 12 * p, p, color: "#111218")
+        rect(hx + 2 * p, hy + 6 * p, 4 * p, p, color: "#111218")
+        rect(hx + 10 * p, hy + 6 * p, 4 * p, p, color: "#111218")
+        rect(hx + 3 * p, hy + 5 * p, p, p, color: cyan)
+        rect(hx + 11 * p, hy + 5 * p, p, p, color: cyan)
+      }
+
+      // Headphones in the theme's color: a band over the ears, cushions at the sides.
+      rect(hx - p, hy - p, 18 * p, p, color: accent)
+      rect(hx - p, hy, p, 4 * p, color: accent)
+      rect(hx + 16 * p, hy, p, 4 * p, color: accent)
+      rect(hx - 2 * p, hy + 4 * p, 3 * p, 4 * p, radius: p / 2, color: accent)
+      rect(hx + 15 * p, hy + 4 * p, 3 * p, 4 * p, radius: p / 2, color: accent)
+      rect(hx - p, hy + 5 * p, p, 2 * p, color: alpha(background, 0.5))
+      rect(hx + 16 * p, hy + 5 * p, p, 2 * p, color: alpha(background, 0.5))
+
+      // Paws, over the headphones: down at the sides, or up holding them.
+      if leftUp {
+        rect(x0 + 2 * p, by, 2 * p, 2 * p, color: "#E3B35B")
+        rect(x0 + p, by - 2 * p, 2 * p, 2 * p, color: "#E3B35B")
+        rect(x0, by - 5 * p, 2 * p, 3 * p, color: "#E3B35B")
+        rect(x0, by - 6 * p, 2 * p, p, color: "#F6EBD2")
+        rect(x0 + p, by - 4 * p, p, p, color: "#3B2A1C")
+      } else {
+        rect(x0 + 2 * p + bodyDx, by + p, 2 * p, 4 * p, color: "#E3B35B")
+        rect(x0 + 2 * p + bodyDx, by + 5 * p, 2 * p, p, color: "#F6EBD2")
+        rect(x0 + 2 * p + bodyDx, by + 2 * p, p, p, color: "#3B2A1C")
+      }
+      if rightUp {
+        rect(x0 + 14 * p, by, 2 * p, 2 * p, color: "#E3B35B")
+        rect(x0 + 15 * p, by - 2 * p, 2 * p, 2 * p, color: "#E3B35B")
+        rect(x0 + 16 * p, by - 5 * p, 2 * p, 3 * p, color: "#E3B35B")
+        rect(x0 + 16 * p, by - 6 * p, 2 * p, p, color: "#F6EBD2")
+        rect(x0 + 16 * p, by - 4 * p, p, p, color: "#3B2A1C")
+      } else {
+        rect(x0 + 14 * p + bodyDx, by + p, 2 * p, 4 * p, color: "#E3B35B")
+        rect(x0 + 14 * p + bodyDx, by + 5 * p, 2 * p, p, color: "#F6EBD2")
+        rect(x0 + 15 * p + bodyDx, by + 3 * p, p, p, color: "#3B2A1C")
+      }
+
+      // Asleep when the radio is off.
+      if asleep {
+        text("z", hx + 17.5 * p, hy + p, size: 2.6 * p, bold: true, color: muted, align: center)
+        text("Z", hx + 19.5 * p, hy - 1.5 * p, size: 3.4 * p, bold: true, color: muted, align: center)
+      }
+    }
+
+
+    Column {
+      weight: 1; gap: 4
+      Column {
+        gap: 0
+        onTap: { screen(); if !opened { opened = true; refresh() } }
+        Text { text: station.name ?? str.radio; bold: true; maxLines: 1 }
+        Text {
+          style: small; color: moving ? accent : muted; maxLines: 2
+          text: station == null || station.url == null ? str.pick
+            : phase == "idle" ? str.asleep
+            : phase == "connecting" ? str.connecting
+            : phase == "retry" ? str.retry
+            : phase == "failed" ? str.failed
+            : phase == "buffering" ? str.buffering
+            : phase == "paused" ? str.paused
+            : (status.title ?? "") != "" ? status.title : str.onAir
+        }
+      }
+      Spacer { weight: 1 }
+      Row {
+        gap: 8; align: center
+        Box {
+          width: 40; height: 40; radius: 20; background: accent; align: center
+          onTap: {
+            if asleep && station != null && station.url != null { pending = 5 }
+            run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-toggle"]}))} '{}'")
+          }
+          Image { src: asleep || phase == "paused" ? icPlay : icPause; tint: background; width: 22; height: 22 }
+        }
+        if !asleep {
+          Box {
+            width: 34; height: 34; radius: 17; background: surface; align: center
+            onTap: { pending = 0; run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-stop"]}))} none") }
+            Image { src: icStop; tint: muted; width: 16; height: 16 }
+          }
+        }
+        Spacer { weight: 1 }
+        if station != null && station.url != null && (asleep || (tileWidth ?? 999) >= 300) {
+          Box {
+            width: 34; height: 34; radius: 10; background: surface; align: center
+            onTap: { screen(); if !opened { opened = true; refresh() } }
+            // The letter lies under the logo, so a logo that won't load leaves the letter showing.
+            Text { text: upper(take(station.name ?? "", 1)); bold: true; color: accent; align: center }
+            if startsWith(station.favicon ?? "", "https://") {
+              Image { src: station.favicon; width: 34; height: 34; radius: 10; fit: cover }
+            }
+          }
+        }
+      }
+      Row {
+        gap: 6; align: center
+        Image { src: icVol; tint: muted; width: 16; height: 16 }
+        Slider { value: vol; min: 0; max: 100; step: 5; weight: 1; height: 26; color: accent; onChange: { volPick = int(value); run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["set_property", "volume", int(value)]}))}") } }
+        Text { text: "${vol}%"; style: small; color: muted; width: 36; align: end }
+      }
+    }
+  }
+
+  // The engine: mpv runs here, out of sight.
+  Terminal { command: "bash -c ${sh(engine)}"; fontSize: 6; fill: width; height: 1 }
+  }
+
+  screen {
+    title: station.name ?? str.radio
+    Column {
+      gap: 8
+      Input { text: query; placeholder: str.search; onSubmit: { query = trim(value); refresh() } }
+      Text {
+        style: small; color: rb != null && !rb.ok ? red : muted
+        text: rb == null ? str.loading : !rb.ok ? str.loadFailed : query == "" ? str.top : str.found(len(stations))
+      }
+      Column {
+        lazy: true; weight: 1; gap: 2
+        for s in stations {
+          Row {
+            gap: 10; align: center; padding: [6, 6]; radius: 12
+            background: station != null && s.url == station.url ? surface : null
+            onTap: {
+              pending = 5
+              let st = toJson({url: s.url, name: s.name, favicon: s.favicon, genre: s.genre})
+              run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-play", st]}))} ${sh(st)}")
+            }
+            Box {
+              width: 44; height: 44; radius: 10; background: surface; align: center
+              Text { text: upper(take(s.name, 1)); bold: true; color: accent; align: center }
+              if startsWith(s.favicon, "https://") {
+                Image { src: s.favicon; width: 44; height: 44; radius: 10; fit: cover }
+              }
+            }
+            Column {
+              weight: 1; gap: 0
+              Text { text: s.name; maxLines: 1; bold: true; color: station != null && s.url == station.url ? accent : foreground }
+              Text { text: s.info; style: small; color: muted; maxLines: 1 }
+            }
+          }
+        }
+      }
+      Input {
+        text: custom; placeholder: str.url; clear: true
+        onSubmit: if startsWith(trim(value), "http") {
+          pending = 5
+          let st = toJson({url: trim(value), name: str.custom, favicon: "", genre: ""})
+          run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-play", st]}))} ${sh(st)}")
+        }
+      }
+    }
+  }
+}

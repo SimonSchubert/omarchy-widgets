@@ -1,0 +1,347 @@
+face "AI usage" {
+  meta { owl: 27 }
+  statusBar: false
+  padding: 0
+  requires { pacman: ["jq", "curl", "python"] }
+
+  source now = clock every 1m
+  source agents = android.agents
+  source phoneApps = android.apps
+  let grokApp = find(phoneApps ?? [],a => lower(a.name) == "grok" || a.package == "ai.x.grok")
+  let grokAgent = find(agents.installed ?? [],a => lower(a.bin) == "grok")
+
+  source usage = cmd("""
+python3 - <<'PY'
+import datetime as dt, json, sqlite3, os
+from pathlib import Path
+home=Path.home()
+today=dt.date.today()
+week=today-dt.timedelta(days=today.weekday())
+month=today.replace(day=1)
+nextmonth=(month+dt.timedelta(days=32)).replace(day=1)
+rows={}
+def add(key,stamp,n):
+    day=(dt.datetime.fromtimestamp(stamp/1000) if isinstance(stamp,int) else dt.datetime.fromisoformat(stamp).astimezone()).date()
+    if n<=0 or day>today:return
+    r=rows.setdefault(key,dict(name=key,week=0,month=0,total=0,start=str(day),days=[0]*14))
+    r['start']=min(str(day),r['start'])
+    r['total']+=n
+    if day>=week:r['week']+=n
+    if day>=month:r['month']+=n
+    ago=(today-day).days
+    if ago<14:r['days'][13-ago]+=n
+def lines(path,field):
+    with path.open('rb') as f:
+        for line in f:
+            if field not in line:continue
+            try:yield json.loads(line)
+            except ValueError:continue
+root=Path(os.getenv('CODEX_HOME',home/'.codex'))
+seen=set()
+for folder in ('sessions','archived_sessions'):
+    for f in (root/folder).rglob('*.jsonl'):
+        if f.name in seen:continue
+        seen.add(f.name)
+        prev=0
+        for e in lines(f,b'token_count'):
+            p=e.get('payload') or {}
+            if e.get('type')!='event_msg' or p.get('type')!='token_count':continue
+            n=((p.get('info') or {}).get('total_token_usage') or {}).get('total_tokens')
+            if n is None:continue
+            add('Codex',e['timestamp'],n-prev)
+            prev=n
+for f in (home/'.gemini/antigravity-cli/brain').glob('*/.system_generated/logs/transcript_full.jsonl'):
+    steps=set()
+    for e in lines(f,b'_tokens'):
+        if not e.get('created_at') or 'input_tokens' not in e:continue
+        k=e.get('step_index'),e['created_at']
+        if k in steps:continue
+        steps.add(k)
+        model=(e.get('model') or '').lower()
+        label='Gemini' if 'gemini' in model else 'AGY '+(model.split('-')[0] or 'outros')
+        add(label,e['created_at'],sum(e.get(x) or 0 for x in ['input_tokens','output_tokens','cache_read_tokens','cache_write_tokens']))
+ids=set()
+for f in (home/'.claude/projects').rglob('*.jsonl'):
+    for e in lines(f,b'"usage"'):
+        m=e.get('message') or {}
+        u=m.get('usage')
+        if not u or not e.get('timestamp') or e.get('type')!='assistant':continue
+        k=m.get('id') or e.get('uuid')
+        if k and k in ids:continue
+        ids.add(k)
+        add('Claude',e['timestamp'],sum(u.get(x) or 0 for x in ['input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens']))
+db=home/'.local/share/opencode/opencode.db'
+providers=set()
+try:
+    con=sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=2)
+    for ts,prov,model,raw in con.execute("select time_created,json_extract(data,'$.model.providerID'),json_extract(data,'$.model.id'),json_extract(data,'$.tokens') from session_message where type='assistant'"):
+        if not raw:continue
+        t=json.loads(raw)
+        n=sum(t.get(x) or 0 for x in ['input','output','reasoning'])+sum((t.get('cache') or {}).get(x) or 0 for x in ['read','write'])
+        key=prov or 'desconhecido'
+        providers.add(key)
+        is_grok='grok' in (model or '').lower() or (prov or '').lower() in ('xai','x-ai')
+        add('Grok' if is_grok else 'OpenCode',ts,n)
+        add('OC / '+key,ts,n)
+except sqlite3.Error:pass
+names=['Codex','Gemini','OpenCode','Claude','Grok']
+def midnight(d):return int(dt.datetime.combine(d,dt.time()).timestamp())
+print(json.dumps(dict(rows=[rows.get(k,dict(name=k)) for k in names]+[v for k,v in rows.items() if k not in names and not k.startswith('OC / ')],oc=[rows['OC / '+k] for k in sorted(providers) if 'OC / '+k in rows],week=midnight(week+dt.timedelta(days=7)),month=midnight(nextmonth),stamp=int(dt.datetime.now().timestamp()))))
+
+PY
+""") every 5m json timeout 20s optional
+  source gemini = cmd("""
+    agy=$(command -v agy || printf '%s' "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")
+    out=$(timeout 15s "$agy" usage --json 2>/dev/null | jq -c '
+      [ select(.status == "SUCCESS") | .command.data.groups[]? |
+        .name as $group | .buckets[]? |
+        select((.remaining_fraction | type) == "number") |
+        {name: $group, paused: (.disabled // false), window: (.window // ""),
+         used: ((1 - .remaining_fraction) * 100),
+         reset: (try (.reset_time | fromdateiso8601) catch null)} ]
+    ' 2>/dev/null)
+    printf '%s' "${out:-[]}"
+  """) every 30m json timeout 25s optional
+
+  // Codex, from the live usage the ChatGPT account behind `codex login` reports: both windows, fresh.
+  // The request follows hermes-os/glasshaus (MIT).
+  // The last good answer stays in ~/.cache, so a failed fetch shows the old numbers rather than nothing.
+  source codex = cmd("""
+    a=$(tr -d '\n' 2>/dev/null < "${CODEX_HOME:-$HOME/.codex}/auth.json")
+    c=~/.cache/grafite-bruto-codex-usage.json
+    mkdir -p ~/.cache
+    t=$(printf '%s' "$a" | grep -o '"access_token" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    u=$(printf '%s' "$a" | grep -o '"account_id" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    if [ -z "$t" ]; then printf '%s' '{"error":"sem login","windows":[]}'; exit 0; fi
+    code=$(printf 'Authorization: Bearer %s\nChatGPT-Account-Id: %s\n' "$t" "$u" | curl -s -m 15 -o "$c.new" -w '%{http_code}' -A 'omalauncher-widget' -H @- -H 'Accept: application/json' https://chatgpt.com/backend-api/wham/usage)
+    [ "$code" = 200 ] && mv "$c.new" "$c"
+    rm -f "$c.new"
+    if [ -s "$c" ]; then
+      jq -c --arg status "$code" '{cached: ($status != "200"), plan: (.plan_type // null), error: null,
+        windows: [ .rate_limit.primary_window, .rate_limit.secondary_window ] |
+          map(select(. != null) |
+              {minutes: (if .limit_window_seconds == null then null else (.limit_window_seconds / 60) end),
+               used: .used_percent,
+               reset: (.reset_at // null)})}' "$c"
+    else
+      printf '%s' '{"error":"offline","windows":[]}'
+    fi
+  """) every 30m json timeout 30s optional
+
+  let cx = codex.windows ?? []
+  let cxWeek = find(cx,w => w.minutes == 10080)
+  let gm = find(gemini ?? [],g => g.window == "weekly" && contains(g.name,"Gemini"))
+  let records = usage.rows ?? []
+  let ink = "#B9B9B2"
+  let hot = "#E66B38"
+  state chosen = 13
+  let tones = ["#F4783D","#6EBEB7","#DAB467","#B89BDA","#91BFFF"]
+  let known = filter(records,r => r.total != null)
+  let amount = sum(known,r => r.total)
+  let scaleMax = max(1,last(sort(map(known,r => r.total))) ?? 1)
+  let sums = [sum(known,r => r.week),sum(known,r => r.month),amount]
+  let days = map(range(14),j => sum(records,r => r.days[j] ?? 0))
+  let peak = max(1,last(sort(days)) ?? 1)
+  component Quota(label, used, reset) {
+    Column { fill: width; gap: 4
+      let valid = used != null && (reset == null || reset > now)
+      Row { fill: width; align: center; gap: 6
+        Text { text: label; font: sans; fontSize: 15; bold: true; color: ink }
+        Text { text: reset == null ? "Sem data" : reset <= now ? "Atualize ↻" : "Renova ${fmtTime(reset,'dd/MM HH:mm')}"; weight: 1; fontSize: 10; color: ink; maxLines: 1 }
+        Text { text: valid ? "${round(used,1)}%" : "Sem leitura"; color: "#EAE7DB"; bold: true; fontSize: 15 }
+      }
+      Canvas { fill: width; height: 12
+        for k in range(40) {
+          line((k+0.5)*width/40,0,(k+0.5)*width/40,height,stroke: valid && k < (used > 0 ? max(1,round(used*0.4)) : 0) ? "#E67541" : "#363839",width: width/40-2)
+        }
+      }
+    }
+  }
+
+  let paper = "#101112"
+  component Band(title, sub) {
+    Row { fill: width; background: "#292B2D"; padding: [9,7]; align: center; gap: 7
+      Box { width: 5; height: 14; background: hot }
+      Text { text: title; color: "#DBDAD1"; bold: true; fontSize: 13; weight: 1 }
+      Text { text: sub; color: ink; fontSize: 11; maxLines: 1 }
+    }
+  }
+  component Counts(n, compact) {
+    Row { fill: width; gap: 2; padding: [0,3]
+      for z in [n.week,n.month,n.total] {
+        Text { text: z == null ? "—" : compact ? (z >= 1000000 ? fmtNum(z/1000000,2)+"M" : fmtNum(z,{compact:true})) : fmtNum(z); weight: 1; align: end; fontSize: compact ? 12 : 13; color: "#EAE7DB"; bold: true; maxLines: 1 }
+      }
+    }
+  }
+  component Detail(n) {
+    Column { fill: width; gap: 4; padding: 9; background: "#202224"
+      Row { fill: width; align: center
+        Text { text: n.name; fontSize: 15; color: hot; weight: 1; bold: true; maxLines: 1 }
+        Text { text: n.start != null ? "Desde ${n.start}" : "Sem histórico local"; fontSize: 11; color: ink }
+      }
+      if n.total != null {
+        Row { fill: width
+          for label in ["SEMANA","MÊS","TOTAL"] {
+            Text { text: label; weight: 1; align: end; color: ink; fontSize: 10 }
+          }
+        }
+        Counts { n: n; compact: false }
+      }
+    }
+  }
+  Column {
+    fill: true
+    background: paper
+    padding: 14
+    gap: 6
+    Row { fill: width; align: center; gap: 8
+      Text { text: "GRAFITE"; color: hot; bold: true; letterSpacing: 2; fontSize: 12 }
+      Canvas { weight: 1; height: 12
+        for j in range(34) { line(j*width/34,12,j*width/34+6,0,stroke:"#966044",width:2) }
+      }
+      Text { text: "02 / 04"; color: ink; bold: true; fontSize: 12 }
+    }
+    Row { fill: width; align: center; background: hot; padding: [12,5]
+      Text { text: "IA"; font: mono; letterSpacing: -2; fontSize: 48; bold: true; color: "#0C0D0D"; weight: 1; maxLines: 1 }
+      Column { align: end
+        Text { text: len(known) == 0 ? "—" : fmtNum(amount); fontSize: 22; bold: true; color: paper; maxLines: 1 }
+        Text { text: "TOTAL DE TOKENS LOCAIS ↗"; fontSize: 10; bold: true; color: paper }
+      }
+
+      onTap: screen()
+    }
+
+    Column { fill: width; gap: 7; onTap: screen()
+      Band { title: "COTAS SEMANAIS ↗"; sub: codex.cached ? "CODEX EM CACHE" : "USADO" }
+      Quota { label: "Codex"; used: cxWeek.used; reset: cxWeek.reset }
+      Quota { label: "Gemini"; used: gm.paused ? null : gm.used; reset: gm.reset }
+    }
+    Column { fill: width; gap: 6; onTap: screen()
+      Row { fill: width; gap: 7; padding: [5,6]; background: "#292B2D"
+        Text { text: "TOKENS"; width: 72; color: ink; fontSize: 11; bold: true }
+        for label in ["SEMANA","MÊS","TOTAL"] {
+          Text { text: label; weight: 1; align: end; color: hot; bold: true; fontSize: 12 }
+        }
+      }
+      for j in range(min(5,len(records))) {
+        Row { fill: width; gap: 7; align: center; padding: [5,0]
+          let item = records[j]
+          Text { text: item.name; color: tones[j]; bold: true; fontSize: 13; width: 72 }
+          for v in [item.week,item.month,item.total] {
+            Column { weight: 1; gap: 3
+              Text { text: v == null ? "—" : v >= 1000000 ? fmtNum(v/1000000,2)+"M" : fmtNum(v,{compact:true}); fill: width; align: end; bold: true; fontSize: 13; color: "#EAE7DB"; maxLines: 1 }
+              Canvas { fill: width; height: 5
+                rect(0,0,width,height,fill:"#303234")
+                if v != null && v > 0 { rect(0,0,width*v/scaleMax,height,fill:tones[j]) }
+              }
+            }
+          }
+        }
+      }
+      Row { fill: width; gap: 7; align: center; padding: [5,6]; background: "#292B2D"
+        Text { text: "SOMA"; width: 72; fontSize: 12; bold: true; color: ink }
+        for v in sums {
+          Text { text: len(known) == 0 ? "—" : v >= 1000000 ? fmtNum(v/1000000,2)+"M" : fmtNum(v,{compact:true}); weight: 1; align: end; fontSize: 13; bold: true; color: hot; maxLines: 1 }
+        }
+      }
+    }
+    Row { fill: width; gap: 6
+      Text { text: "HISTÓRICO E COTAS ↗"; weight: 1; color: paper; background: hot; bold: true; padding: 9; fontSize: 12; align: center; onTap: screen() }
+      Text { text: "ATUALIZAR ↻"; color: ink; background: "#292B2D"; padding: 9; fontSize: 12; onTap: refresh() }
+    }
+    Band { title: "AGENTES"; sub: "ABRIR SESSÃO ↗" }
+    Grid { columns: 3; gap: 4
+      Row { align: center; gap: 4; padding: 6; border: 2; borderColor: "#91BFFF"
+        onTap: { if grokApp != null { androidApp(grokApp.key) } else if grokAgent != null { open(grokAgent.key) } else { url("https://grok.com/") } }
+        Text { text: "GROK ↗"; color: "#91BFFF"; bold: true; fontSize: 13; weight: 1; align: center }
+      }
+      for a in take(filter(agents.installed ?? [],a => lower(a.bin) != "grok"),5) key a.key {
+        Row { align: center; gap: 4; padding: 6; border: 2; borderColor: "#505255"; onTap: open(a.key)
+          Image { src: replace(a.icon, "icon:", "mask:"); size: 16; tint: ink; label: a.name }
+          Text { text: upper(a.bin); weight: 1; fontSize: 11; bold: true; color: ink; maxLines: 1 }
+        }
+      }
+    }
+    Row { fill: width; gap: 5
+      Text { text: "AGENTES +"; weight: 1; background: hot; color: "#0C0D0D"; padding: 10; align: center; bold: true; onTap: launcher("agents") }
+      Text { text: ">_ TERMINAL"; weight: 1; background: "#292B2D"; color: ink; padding: 10; align: center; bold: true; onTap: terminal("bash -l") }
+    }
+
+    Spacer { weight: 1 }
+    Row { fill: width; gap: 4
+      Text { text: "01 HOJE"; weight: 1; align: center; padding: [0,10]; bold: true; fontSize: 12; color: ink; background: "#292B2D" }
+      Text { text: "02 IA"; weight: 1; align: center; padding: [0,10]; bold: true; fontSize: 12; color: "#0C0D0D"; background: hot }
+      Text { text: "03 APPS"; weight: 1; align: center; padding: [0,10]; bold: true; fontSize: 12; color: ink; background: "#292B2D" }
+      Text { text: "04 TERM"; weight: 1; align: center; padding: [0,10]; bold: true; fontSize: 12; color: ink; background: "#292B2D" }
+    }
+    Spacer { height: screenInset }
+  }
+
+  screen {
+    title: "GRAFITE / CONSUMO DE IA"
+    Column { fill: true; scroll: true; gap: 10; padding: 10; background: paper
+      Band { title: "TOKENS POR DIA"; sub: "14 DIAS · TOQUE NAS BARRAS" }
+      if len(records) > 0 {
+        Row { fill: width; align: center
+          Text { text: fmtTime(usage.stamp-(13-chosen)*86400,"EEE dd/MM"); color: ink; fontSize: 14; weight: 1 }
+          Text { text: fmtNum(days[chosen]); color: "#EAE7DB"; bold: true; fontSize: 24 }
+        }
+        Row { fill: width; gap: 2
+          for j in range(14) {
+            Column { weight: 1; gap: 3; onTap: chosen = j
+              Canvas { fill: width; height: 100
+                rect(0,0,width,height,fill: j == chosen ? "#353638" : "#1C1E20")
+                for k in range(len(records)) {
+                  let base = sum(take(records,k),r => r.days[j] ?? 0)
+                  let value = records[k].days[j] ?? 0
+                  if value > 0 {
+                    rect(1,height*(1-(base+value)/peak),width-2,height*value/peak,fill:tones[k] ?? "#979898")
+                  }
+                }
+              }
+              Text { text: fmtTime(usage.stamp-(13-j)*86400,"dd"); fill: width; align: center; fontSize: 10; padding: [0,4]; color: j == chosen ? paper : ink; background: j == chosen ? hot : "#202224" }
+            }
+          }
+        }
+        Grid { columns: 2; gap: 4
+          for j in range(len(records)) {
+            Row { align: center; gap: 4; padding: 4; background: "#202224"
+              Box { width: 5; height: 13; background: tones[j] ?? "#979898" }
+              Text { text: records[j].name; fontSize: 11; color: ink; weight: 1; maxLines: 1 }
+              Text { text: records[j].days[chosen] == null ? "—" : fmtNum(records[j].days[chosen]); fontSize: 11; color: "#EAE7DB"; bold: true }
+            }
+          }
+        }
+      }
+      Band { title: "COTAS DA CONTA"; sub: "HORA LOCAL" }
+      for w in cx {
+        Quota { label: w.minutes == 10080 ? "Codex · 7 dias" : "Codex · ${round(w.minutes/60,1)} h"; used: w.used; reset: w.reset }
+      }
+      if len(cx) == 0 || codex.cached {
+        Text { text: codex.cached ? "Codex · última leitura salva" : "Codex · sem leitura"; color: hot; fontSize: 12 }
+      }
+      for g in gemini ?? [] {
+        let titleText = (contains(g.name,"Gemini") ? "Gemini" : "AGY Claude/GPT") + (g.window == "weekly" ? " · 7 dias" : " · ${g.window}")
+        if g.paused || (g.window == "5h" && contains(g.name,"Gemini") && gm.used >= 100 && g.reset == null) {
+          Text { text: "${titleText} · suspensa"; color: hot; fontSize: 13; bold: true }
+        } else {
+          Quota { label: titleText; used: g.used; reset: g.reset }
+        }
+      }
+      if len(gemini ?? []) == 0 { Text { text: "Antigravity · sem leitura"; color: ink } }
+      Text { text: "AGY é o Antigravity. A cota Claude/GPT é compartilhada dentro dele. Claude Code e OpenCode Go não informaram renovação."; color: ink; font: sans; fontSize: 13 }
+      Text { text: "Grok · sem cota ou renovação disponível. Os tokens de modelos Grok usados pelo OpenCode aparecem na linha Grok. O app e o site não enviam histórico a este painel."; fontSize: 13; color: "#91BFFF"; font: sans }
+      Band { title: "TOKENS LOCAIS"; sub: usage.stamp != null ? fmtTime(usage.stamp,"dd/MM HH:mm") : "SEM LEITURA" }
+      if usage.week != null {
+        Text { text: "Semana ↻ ${fmtTime(usage.week,'dd/MM HH:mm')}   Mês ↻ ${fmtTime(usage.month,'dd/MM HH:mm')}"; color: hot; fontSize: 12; bold: true }
+      }
+      for r in records { Detail { n: r } }
+      if len(usage.oc ?? []) > 0 {
+        Band { title: "PROVEDORES OPENCODE"; sub: "JÁ INCLUÍDOS" }
+        for r in usage.oc { Detail { n: r } }
+      }
+      Text { text: "Semana desde segunda e mês desde o dia 1. O total inclui o cache e todo o histórico local disponível, sem reset automático. Não inclui registros apagados ou de outros aparelhos."; color: ink; font: sans; fontSize: 13 }
+      Text { text: "ATUALIZAR ↻"; align: center; color: paper; background: hot; padding: 12; fill: width; bold: true; onTap: refresh() }
+    }
+  }
+}

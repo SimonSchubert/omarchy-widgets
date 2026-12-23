@@ -54,13 +54,14 @@ same() {
     const [a, b] = process.argv.slice(1).map(f => JSON.parse(fs.readFileSync(f, "utf8")))
     const close = (x, y) => Math.abs(x - y) <= 1e-9 * Math.max(1, Math.abs(x), Math.abs(y))
     // Strings too, since points and paths arrive as text: the same words, the numbers close.
+    // Equal text comes first: 6E429 in a base64 image is infinite as a number, and never close to itself.
     const parts = s => s.split(/(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)/)
     const eq = (x, y) => {
       if (typeof x === "number" && typeof y === "number") return close(x, y)
       if (typeof x === "string" && typeof y === "string") {
         if (x === y) return true
         const p = parts(x), q = parts(y)
-        return p.length === q.length && p.every((s, i) => i % 2 ? close(+s, +q[i]) : s === q[i])
+        return p.length === q.length && p.every((s, i) => s === q[i] || (i % 2 === 1 && close(+s, +q[i])))
       }
       if (Array.isArray(x) && Array.isArray(y)) return x.length === y.length && x.every((v, i) => eq(v, y[i]))
       if (x && y && typeof x === "object" && typeof y === "object") {

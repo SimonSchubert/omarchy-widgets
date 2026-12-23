@@ -6,12 +6,13 @@ face "agent-workspace" {
   // keeps it alive in the background, and Stop ends it. Sans carries the
   // structure, mono only the data.
 
-    meta { owl: 29; description: "An opencode workspace: service, sessions, plugins, agents, skills, models, usage and config files, with live session status, service start and stop, plugin and skill management, and a default model"; version: "1.4.1"; license: "MIT"; category: "dev" }
+    meta { owl: 29; description: "An opencode workspace: service, sessions, plugins, agents, skills, models, usage and config files, with service start and stop, plugin and skill management, and a session one tap away."; version: "1.4.6"; license: "MIT"; category: "dev" }
+
 
   requires { pacman: ["opencode", "python", "findutils"] }
 
 
-  statusBar: !showStatusBar
+  statusBar: !hideStatusBar
   page: 0
   padding: 0
   background: frosted ? radial(0.85, 0.0, 1.2, [mix(background, accent, 0.10), alpha(background, 0.6)]) : radial(0.85, 0.0, 1.2, [mix(background, accent, 0.14), mix(background, surface, 0.35), background])
@@ -29,6 +30,7 @@ face "agent-workspace" {
   state tab = startTab
   state q = ""
   state sq = ""
+  state sActiveOnly = false
   state pressed = false
   state navDown = ""
   state hdrDown = ""
@@ -73,7 +75,7 @@ face "agent-workspace" {
   state secUsage = true persist
   state secActions = true persist
   state showCounts = true persist
-  state showStatusBar = false persist
+  state hideStatusBar = false persist
 
   let workspacePy = """
   '''Everything the opencode config workspace shows, as one small JSON object.
@@ -86,11 +88,13 @@ face "agent-workspace" {
   down.
   '''
 
+  import base64
   import json
   import os
   import re
   import subprocess
   import time
+  import urllib.request
 
   HOME = os.path.expanduser("~")
   CFG = os.path.join(HOME, ".config", "opencode")
@@ -136,16 +140,106 @@ face "agent-workspace" {
               return {}
 
 
-  def version():
-      out = run("opencode --version").strip()
-      out = out.replace("opencode", "").strip()
-      return out.lstrip("v").strip()
+  CACHE_DIR = os.path.expanduser(
+      os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+  )
+  CACHE = os.path.join(CACHE_DIR, "omalauncher", "face-opencode-cache.json")
+
+
+  def state_file():
+      state = os.path.expanduser(
+          os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+      )
+      return os.path.join(state, "opencode", "service.json")
+
+
+  def service_ready(svc):
+      '''True when the service answers HTTP 200 on /api/info.
+
+      A CLI call during shutdown would wake a fresh service, so a live pid is
+      not enough: the server must still answer.
+      '''
+      url = str(svc.get("url", "") or "").strip().rstrip("/")
+      if not url:
+          return False
+      auth = base64.b64encode(
+          ("opencode:" + str(svc.get("password", "") or "")).encode()
+      ).decode()
+      req = urllib.request.Request(
+          url + "/api/info", headers={"Authorization": "Basic " + auth}
+      )
+      try:
+          with urllib.request.urlopen(req, timeout=1.5) as resp:
+              return resp.status == 200
+      except Exception:
+          return False
 
 
   def service():
-      out = run("opencode service status").strip()
-      match = re.search(r"https?://\S+", out)
-      return match.group(0) if match else ""
+      svc = read_json(state_file())
+      url = str(svc.get("url", "") or "").strip()
+      pid = svc.get("pid")
+      if not url or not isinstance(pid, int) or pid <= 1:
+          return ""
+      try:
+          os.kill(pid, 0)
+          with open("/proc/%d/cmdline" % pid, "rb") as f:
+              cmdline = f.read()
+          if b"serve" in cmdline and b"--service" in cmdline:
+              return url if service_ready(svc) else ""
+      except Exception:
+          pass
+      return ""
+
+
+  def put_cache(key, out):
+      data = read_json(CACHE)
+      data[key] = {"t": int(time.time()), "out": out}
+      try:
+          os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+          tmp = CACHE + ".tmp"
+          with open(tmp, "w", encoding="utf-8") as f:
+              json.dump(data, f)
+          os.replace(tmp, CACHE)
+      except Exception:
+          pass
+
+
+  def cached(key, cmd, ttl, timeout=8):
+      '''Run an opencode CLI command at most once per ttl seconds across refreshes.
+
+      opencode CLI calls can wake the shared service, so while the service is
+      stopped return the last cached answer (or nothing) without spawning it.
+      '''
+      now = time.time()
+      data = read_json(CACHE)
+      entry = data.get(key)
+      has_entry = isinstance(entry, dict) and isinstance(entry.get("out"), str)
+      if has_entry and now - float(entry.get("t", 0)) < ttl:
+          return entry["out"]
+      if not service():
+          return entry["out"] if has_entry else ""
+      out = run(cmd, timeout)
+      put_cache(key, out)
+      return out
+
+
+  def version():
+      svc = read_json(state_file())
+      ver = str(svc.get("version", "") or "").strip().lstrip("v")
+      if ver:
+          put_cache("version", ver)
+          return ver
+      entry = read_json(CACHE).get("version")
+      if isinstance(entry, dict) and isinstance(entry.get("out"), str) and entry["out"]:
+          return entry["out"].strip()
+      pkg = run("pacman -Q opencode 2>/dev/null", 3).strip()
+      if pkg:
+          ver = pkg.split()[-1].rsplit("-", 1)[0].lstrip("v")
+          if ver:
+              put_cache("version", ver)
+              return ver
+      return ""
 
 
   def package_base(spec):
@@ -159,14 +253,31 @@ face "agent-workspace" {
       return name
 
 
-  def match_spec(plugin_id, specs):
+  def match_spec(plugin_id, specs, source=""):
+      candidates = [plugin_id]
+      if source:
+          candidates.extend([source, package_base(source)])
       for spec in specs:
           base = package_base(spec)
-          if plugin_id == spec or plugin_id == base:
-              return spec
-          if plugin_id.endswith("." + base):
-              return spec
+          for cand in candidates:
+              if cand and (
+                  cand == spec
+                  or cand == base
+                  or cand.endswith("." + base)
+                  or package_base(cand) == base
+              ):
+                  return spec
       return ""
+
+
+  def plugin_specs():
+      rows = []
+      for name in ("opencode.json", "cli.json"):
+          data = read_json(os.path.join(CFG, name))
+          items = data.get("plugins", []) if isinstance(data, dict) else []
+          if isinstance(items, list):
+              rows.extend(str(item) for item in items if isinstance(item, str))
+      return rows
 
 
   def plugin_note(plugin_id):
@@ -191,10 +302,9 @@ face "agent-workspace" {
 
 
   def plugins():
-      specs = read_json(os.path.join(CFG, "opencode.json")).get("plugins", []) or []
-      specs = [str(spec) for spec in specs if isinstance(spec, str)]
+      specs = plugin_specs()
       active = {}
-      lines = run("opencode plugin list", timeout=8).splitlines()
+      lines = cached("plugins", "opencode plugin list", 60, 8).splitlines()
       for line in lines[1:]:
           line = line.rstrip()
           if not line.strip():
@@ -205,8 +315,10 @@ face "agent-workspace" {
           plugin_id = parts[0].strip()
           version = parts[1].strip()
           source = parts[2].strip() if len(parts) > 2 else ""
+          if plugin_id in ("", "-") and source:
+              plugin_id = package_base(source)
           note, config = plugin_note(plugin_id)
-          spec = match_spec(plugin_id, specs)
+          spec = match_spec(plugin_id, specs, source)
           plugin = {
               "id": plugin_id,
               "version": version,
@@ -251,7 +363,7 @@ face "agent-workspace" {
 
   def agents():
       try:
-          items = json.loads(run("opencode debug agents", timeout=8) or "[]")
+          items = json.loads(cached("agents", "opencode debug agents", 120, 8) or "[]")
       except Exception:
           items = []
       rows = []
@@ -316,7 +428,7 @@ face "agent-workspace" {
 
   def models():
       rows = []
-      for line in run("opencode models", timeout=8).splitlines():
+      for line in cached("models", "opencode models", 300, 8).splitlines():
           model = line.strip()
           if not model or "/" not in model:
               continue
@@ -329,7 +441,7 @@ face "agent-workspace" {
   def usage(days=7):
       '''The last days as opencode counts them; None when the CLI can't answer.'''
       try:
-          data = json.loads(run(f"opencode stats --json --days {days}", timeout=6) or "{}")
+          data = json.loads(cached(f"usage:{days}", f"opencode stats --json --days {days}", 300, 6) or "{}")
       except Exception:
           return None
       if not isinstance(data, dict) or not data:
@@ -491,6 +603,7 @@ face "agent-workspace" {
   HOME = os.path.expanduser("~")
   CFG = os.path.join(HOME, ".config", "opencode")
   CONFIG = os.path.join(CFG, "opencode.json")
+  CLI_CONFIG = os.path.join(CFG, "cli.json")
   PLUGINS = os.path.join(CFG, "plugins")
   DISABLED = os.path.join(CFG, "plugins.disabled")
   REGISTRY = os.path.join(CFG, "plugins.disabled.json")
@@ -544,6 +657,14 @@ face "agent-workspace" {
       write_json(CONFIG, config)
 
 
+  def save_cli_config(config):
+      try:
+          shutil.copy2(CLI_CONFIG, CLI_CONFIG + ".agent-workspace.bak")
+      except Exception:
+          pass
+      write_json(CLI_CONFIG, config)
+
+
   def load_config():
       '''opencode.json as a map, or stop rather than rewrite a file that won't read.'''
       config = read_json(CONFIG, None)
@@ -552,10 +673,49 @@ face "agent-workspace" {
       return config
 
 
+  def load_cli_config():
+      '''cli.json as a map; an absent or unreadable one is left alone.'''
+      config = read_json(CLI_CONFIG, None)
+      return config if isinstance(config, dict) else None
+
+
   def config_specs():
       config = load_config()
       items = config.get("plugins", []) if isinstance(config, dict) else []
       return [str(item) for item in items if isinstance(item, str)]
+
+
+  def cli_specs():
+      config = load_cli_config()
+      items = config.get("plugins", []) if isinstance(config, dict) else []
+      if not isinstance(items, list):
+          return []
+      return [str(item) for item in items if isinstance(item, str)]
+
+
+  def all_specs():
+      return config_specs() + cli_specs()
+
+
+  def remove_spec(spec):
+      removed = []
+      for path, loader, saver in (
+          (CONFIG, load_config, save_config),
+          (CLI_CONFIG, load_cli_config, save_cli_config),
+      ):
+          config = loader()
+          if not isinstance(config, dict):
+              continue
+          items = config.get("plugins", [])
+          if not isinstance(items, list):
+              continue
+          specs = [str(item) for item in items if isinstance(item, str)]
+          if spec not in specs:
+              continue
+          config["plugins"] = [item for item in specs if item != spec]
+          saver(config)
+          removed.append(os.path.basename(path))
+      return removed
 
 
   def package_base(spec):
@@ -569,13 +729,20 @@ face "agent-workspace" {
       return name
 
 
-  def match_spec(plugin_id, specs):
+  def match_spec(plugin_id, specs, source=""):
+      candidates = [plugin_id]
+      if source:
+          candidates.extend([source, package_base(source)])
       for spec in specs:
           base = package_base(spec)
-          if plugin_id == spec or plugin_id == base:
-              return spec
-          if plugin_id.endswith("." + base):
-              return spec
+          for cand in candidates:
+              if cand and (
+                  cand == spec
+                  or cand == base
+                  or cand.endswith("." + base)
+                  or package_base(cand) == base
+              ):
+                  return spec
       return ""
 
 
@@ -602,6 +769,17 @@ face "agent-workspace" {
       return rows
 
 
+  def active_plugin(plugin_id):
+      rows = plugin_list()
+      if plugin_id in rows:
+          return rows[plugin_id]
+      for row in rows.values():
+          source = str(row.get("source", ""))
+          if plugin_id and plugin_id in (source, package_base(source)):
+              return row
+      return {}
+
+
   def local_dirs():
       try:
           names = sorted(os.listdir(PLUGINS))
@@ -614,7 +792,7 @@ face "agent-workspace" {
       for name in local_dirs():
           if name == plugin_id:
               return os.path.join(PLUGINS, name)
-      listed = plugin_list().get(plugin_id, {})
+      listed = active_plugin(plugin_id)
       source = listed.get("source", "")
       if source and os.path.isdir(source) and os.path.dirname(source) == PLUGINS:
           return source
@@ -684,15 +862,13 @@ face "agent-workspace" {
       plugin_id = plugin_id.strip()
       if not plugin_id:
           fail("No plugin id.")
-      active = plugin_list().get(plugin_id, {})
-      specs = config_specs()
-      spec = match_spec(plugin_id, specs)
+      active = active_plugin(plugin_id)
+      specs = all_specs()
+      spec = match_spec(plugin_id, specs, str(active.get("source", "")))
       note, config = note_for(plugin_id)
 
       if spec:
-          config_data = load_config()
-          config_data["plugins"] = [item for item in specs if item != spec]
-          save_config(config_data)
+          remove_spec(spec)
           registry_put(
               {
                   "id": plugin_id,
@@ -741,7 +917,7 @@ face "agent-workspace" {
       plugin_id = plugin_id.strip()
       entry = registry_get(plugin_id)
       if not entry:
-          if plugin_id in plugin_list():
+          if active_plugin(plugin_id):
               print(f"{plugin_id} is already active.")
               return
           fail(f"No deactivated plugin named {plugin_id}.")
@@ -751,9 +927,9 @@ face "agent-workspace" {
           spec = str(entry.get("spec", ""))
           if not spec:
               fail(f"{plugin_id} has no package spec to restore.")
-          config_data = load_config()
-          specs = config_specs()
-          if spec not in specs:
+          if spec not in all_specs():
+              config_data = load_config()
+              specs = config_specs()
               specs.append(spec)
               config_data["plugins"] = specs
               save_config(config_data)
@@ -783,10 +959,8 @@ face "agent-workspace" {
           fail("No package given.")
       if spec.startswith("-") or not re.fullmatch(r"[A-Za-z0-9@/._:+~^#-]+", spec):
           fail("That does not look like an npm package.")
-      existing = load_config()
-      existing_specs = existing.get("plugins", []) if isinstance(existing, dict) else []
-      if spec in existing_specs:
-          print(f"{spec} is already in opencode.json.")
+      if spec in all_specs():
+          print(f"{spec} is already configured.")
           return
       try:
           result = subprocess.run(
@@ -818,9 +992,9 @@ face "agent-workspace" {
   def plugin_remove(plugin_id):
       plugin_id = plugin_id.strip()
       reject_dotdot(plugin_id, "That plugin id goes outside the opencode config folder.")
-      active = plugin_list().get(plugin_id, {})
-      specs = config_specs()
-      spec = match_spec(plugin_id, specs)
+      active = active_plugin(plugin_id)
+      specs = all_specs()
+      spec = match_spec(plugin_id, specs, str(active.get("source", "")))
       entry = next((row for row in registry_read() if row["id"] == plugin_id), None)
 
       if entry and entry.get("kind") == "local":
@@ -835,18 +1009,15 @@ face "agent-workspace" {
       if not spec:
           fail(f"No removable package plugin named {plugin_id}.")
 
-      in_config = spec in specs
-      if in_config:
-          config_data = load_config()
-          config_data["plugins"] = [item for item in specs if item != spec]
-          save_config(config_data)
+      removed_from = remove_spec(spec)
       if entry:
           registry_pop(plugin_id)
-      if in_config:
+      if removed_from:
           reload_opencode()
-          print(f"Removed {plugin_id} from opencode.json. Its package files are left alone.")
+          where = " and ".join(removed_from)
+          print(f"Removed {plugin_id} from {where}. Its package files are left alone.")
       else:
-          print(f"Forgot {plugin_id}, which was already out of opencode.json. Its package files are left alone.")
+          print(f"Forgot {plugin_id}, which was already out of the config. Its package files are left alone.")
 
 
   def model_set(model_id):
@@ -965,6 +1136,13 @@ face "agent-workspace" {
 
 
   def main():
+      try:
+          cache_dir = os.path.expanduser(
+              os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+          )
+          os.remove(os.path.join(cache_dir, "omalauncher", "face-opencode-cache.json"))
+      except Exception:
+          pass
       args = sys.argv[1:]
       usage = (
           "usage: plugin-disable ID | plugin-enable ID | plugin-add SPEC\n"
@@ -1148,28 +1326,239 @@ face "agent-workspace" {
   // the service only when its process is up, so a stopped service stays
   // stopped instead of being woken by a poll.
   let activePy = """
-  import json, subprocess
+  import base64, json, os, urllib.request
 
-  def run(cmd, timeout=6):
+  state = os.path.expanduser(
+      os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+  )
+  svcfile = os.path.join(state, "opencode", "service.json")
+
+  def service():
+      # Returns the state record only while the service process is alive and
+      # has not started shutting down: /api/info must still answer 200.
       try:
-          return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout).stdout
+          with open(svcfile, encoding="utf-8") as f:
+              svc = json.load(f)
+          pid = svc.get("pid")
+          url = str(svc.get("url", "") or "").strip()
+          if not url or not isinstance(pid, int) or pid <= 1:
+              return None
+          os.kill(pid, 0)
+          with open("/proc/%d/cmdline" % pid, "rb") as f:
+              cmdline = f.read()
+          if b"serve" not in cmdline or b"--service" not in cmdline:
+              return None
+          return svc
       except Exception:
-          return ""
+          return None
+
+  def get(svc, path):
+      # Direct HTTP, never the opencode CLI: a CLI call would wake a stopped
+      # service, and during shutdown this poll must not start a new one.
+      auth = base64.b64encode(
+          ("opencode:" + str(svc.get("password", "") or "")).encode()
+      ).decode()
+      req = urllib.request.Request(
+          svc["url"].strip().rstrip("/") + path,
+          headers={"Authorization": "Basic " + auth},
+      )
+      with urllib.request.urlopen(req, timeout=4) as resp:
+          return json.loads(resp.read().decode("utf-8"))
 
   out = {"ok": False, "ids": [], "count": 0}
-  if "serve --service" in run("pgrep -af 'opencode serve --service' || true", 4):
+  svc = service()
+  if svc:
       try:
-          data = json.loads(run("opencode api GET /api/session/active", 6) or "{}")
+          info = get(svc, "/api/info")
       except Exception:
-          data = {}
-      ids = sorted((data.get("data") or {}).keys()) if isinstance(data, dict) else []
-      out = {"ok": True, "ids": ids, "count": len(ids)}
+          info = None
+      if isinstance(info, dict):
+          try:
+              data = get(svc, "/api/session/active")
+          except Exception:
+              data = None
+          if isinstance(data, dict):
+              ids = sorted((data.get("data") or {}).keys())
+              out = {"ok": True, "ids": ids, "count": len(ids)}
   print(json.dumps(out))
+  """
+  // Cached session list: same file as the workspace cache, so a managed
+  // change or a session delete clears it and the next refresh reads fresh.
+  let sessPy = """
+  import base64, json, os, subprocess, sys, time, urllib.request
+
+  home = os.path.expanduser("~")
+  cache_dir = os.path.expanduser(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"))
+  cache = os.path.join(cache_dir, "omalauncher", "face-opencode-cache.json")
+  now = time.time()
+
+  def read_cache():
+      try:
+          with open(cache, encoding="utf-8") as f:
+              data = json.load(f)
+          return data if isinstance(data, dict) else {}
+      except Exception:
+          return {}
+
+  state = os.path.expanduser(
+      os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+  )
+  svcfile = os.path.join(state, "opencode", "service.json")
+
+  def service_up():
+      # A live pid is not enough: during shutdown the service still has a pid
+      # for a moment, and a CLI call then would wake a fresh one. Require
+      # /api/info to answer 200 first.
+      try:
+          with open(svcfile, encoding="utf-8") as f:
+              svc = json.load(f)
+          pid = svc.get("pid")
+          url = str(svc.get("url", "") or "").strip().rstrip("/")
+          if not url or not isinstance(pid, int) or pid <= 1:
+              return False
+          os.kill(pid, 0)
+          with open("/proc/%d/cmdline" % pid, "rb") as f:
+              cmdline = f.read()
+          if b"serve" not in cmdline or b"--service" not in cmdline:
+              return False
+          auth = base64.b64encode(
+              ("opencode:" + str(svc.get("password", "") or "")).encode()
+          ).decode()
+          req = urllib.request.Request(
+              url + "/api/info", headers={"Authorization": "Basic " + auth}
+          )
+          with urllib.request.urlopen(req, timeout=1.5) as resp:
+              return resp.status == 200
+      except Exception:
+          return False
+
+  data = read_cache()
+  entry = data.get("sessions")
+  fresh = isinstance(entry, dict) and now - float(entry.get("t", 0)) < 60 and isinstance(entry.get("out"), str)
+  if fresh or not service_up():
+      sys.stdout.write(entry["out"] if isinstance(entry, dict) and isinstance(entry.get("out"), str) else "")
+      raise SystemExit
+
+  try:
+      out = subprocess.run(
+          ["opencode", "session", "list", "-n", "250", "--format", "json"],
+          text=True, capture_output=True, timeout=25,
+      ).stdout
+  except Exception:
+      out = ""
+  data["sessions"] = {"t": int(now), "out": out}
+  try:
+      os.makedirs(os.path.dirname(cache), exist_ok=True)
+      tmp = cache + ".tmp"
+      with open(tmp, "w", encoding="utf-8") as f:
+          json.dump(data, f)
+      os.replace(tmp, cache)
+  except Exception:
+      pass
+  sys.stdout.write(out)
+  """
+  // Stop, start or restart the shared service and wait until it has really
+  // changed state, so the UI never refreshes while the service is still up.
+  let serviceOpsPy = """
+  import json, os, subprocess, sys, time
+
+  action = sys.argv[1] if len(sys.argv) > 1 else ""
+  if action not in ("start", "stop", "restart"):
+      print("Unknown service action")
+      raise SystemExit
+
+  state = os.path.expanduser(
+      os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+  )
+  svcfile = os.path.join(state, "opencode", "service.json")
+
+  def read_svc():
+      try:
+          with open(svcfile, encoding="utf-8") as f:
+              data = json.load(f)
+          return data if isinstance(data, dict) else {}
+      except Exception:
+          return {}
+
+  def alive(pid):
+      if not isinstance(pid, int) or pid <= 1:
+          return False
+      try:
+          os.kill(pid, 0)
+          with open("/proc/%d/cmdline" % pid, "rb") as f:
+              cmd = f.read()
+          return b"serve" in cmd and b"--service" in cmd
+      except Exception:
+          return False
+
+  before = read_svc()
+  old_pid = before.get("pid")
+
+  if action == "stop":
+      proc = subprocess.Popen(
+          ["opencode", "service", "stop"],
+          text=True,
+          stdout=subprocess.PIPE,
+          stderr=subprocess.STDOUT,
+      )
+      deadline = time.time() + 8
+      while time.time() < deadline and alive(old_pid):
+          time.sleep(0.2)
+      if alive(old_pid):
+          try:
+              os.kill(old_pid, 15)
+          except Exception:
+              pass
+          deadline = time.time() + 2
+          while time.time() < deadline and alive(old_pid):
+              time.sleep(0.1)
+      if alive(old_pid):
+          try:
+              os.kill(old_pid, 9)
+          except Exception:
+              pass
+          deadline = time.time() + 2
+          while time.time() < deadline and alive(old_pid):
+              time.sleep(0.1)
+      try:
+          out = (proc.communicate(timeout=2)[0] or "").strip()
+      except Exception:
+          try:
+              proc.kill()
+          except Exception:
+              pass
+          out = ""
+      if alive(old_pid):
+          print("Service is still stopping")
+      else:
+          after = read_svc()
+          if after.get("url"):
+              print("Service was restarted by a running opencode session")
+          else:
+              print("Service stopped")
+      raise SystemExit
+
+  try:
+      proc = subprocess.run(
+          ["opencode", "service", action],
+          text=True,
+          capture_output=True,
+          timeout=25,
+      )
+  except Exception as e:
+      print(("Service %s failed: %s" % (action, e))[:160])
+      raise SystemExit
+
+  out = (proc.stdout + proc.stderr).strip()
+  if proc.returncode != 0:
+      print((out or ("Service %s failed" % action)).splitlines()[-1][:160])
+  else:
+      print("Service started" if action == "start" else "Service restarted")
   """
   source now = clock every 1m
   source modes = android.modes
   source ws = cmd("python3 -c ${sh(workspacePy)}") every 30m json timeout 30s
-  source sess = cmd("opencode session list -n 250 --format json 2>/dev/null") every 30m json timeout 30s
+  source sess = cmd("python3 -c ${sh(sessPy)}") every 30m json timeout 30s
   source ocbin = cmd("command -v opencode >/dev/null 2>&1 && echo yes || true") every 30m
   source projDirs = cmd("find ${sh(projBrowse)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' 2>/dev/null | sort") every 15m
 
@@ -1215,10 +1604,14 @@ face "agent-workspace" {
   let projSuggestions = unique(sessions.map(s => s.directory ?? "")).filter(d => d != "" && !contains(projects, d)).take(3)
   let serviceUp = svc != ""
   // Asked only while the service is up (see activePy), so nothing runs while it's down.
-  source active = cmd(serviceUp ? "python3 -c ${sh(activePy)}" : null) every 25s json timeout 20s
+  source active = cmd(serviceUp ? "python3 -c ${sh(activePy)}" : null) every 60s json timeout 20s
+  let activeIds = active.ids ?? []
+  let activeCount = active.count ?? 0
+  let activeSessions = sessions.filter(s => indexOf(activeIds, s.id) >= 0)
   let refreshed = (D.generated ?? 0) > 0 ? fmtAgo(D.generated, now) : "—"
   let found = q == "" ? skills : skills.filter(s => contains(lower(s.name), lower(q)) || contains(lower(s.description), lower(q)))
-  let foundSessions = sq == "" ? sessions : sessions.filter(s => contains(lower(s.title ?? ""), lower(sq)) || contains(lower(s.directory ?? ""), lower(sq)))
+  let sqSessions = sq == "" ? sessions : sessions.filter(s => contains(lower(s.title ?? ""), lower(sq)) || contains(lower(s.directory ?? ""), lower(sq)))
+  let foundSessions = sActiveOnly ? sqSessions.filter(s => indexOf(activeIds, s.id) >= 0) : sqSessions
   let foundModels = mq == "" ? models : models.filter(m => contains(lower(m.id), lower(mq)))
   let foundModelProviders = unique(foundModels.map(m => m.provider))
   let primaryAgents = agents.filter(a => a.mode == "primary" && !a.hidden)
@@ -1294,6 +1687,7 @@ face "agent-workspace" {
         tab = tabName
         q = ""
         sq = ""
+        sActiveOnly = false
         mq = ""
         fq = ""
         sessionMenu = ""
@@ -1362,6 +1756,7 @@ face "agent-workspace" {
         tab = tabName
         q = ""
         sq = ""
+        sActiveOnly = false
         mq = ""
         fq = ""
         sessionMenu = ""
@@ -1603,7 +1998,7 @@ face "agent-workspace" {
           }
         }
           Text { text: p.note; font: sans; fontSize: 10; color: dim; maxLines: 1 }
-          if p.source != "" {
+          if p.source != "" && p.source != p.id {
             Text { text: p.source; font: mono; fontSize: 9; color: faint; maxLines: 1 }
           }
         }
@@ -2043,6 +2438,110 @@ face "agent-workspace" {
     }
   }
 
+  component ServiceAction(action, stretch = false) {
+    let isStop = action == "stop"
+    let isRestart = action == "restart"
+    Text {
+      text: isStop ? "Stop" : isRestart ? "Restart" : "Start"
+      font: sans
+      fontSize: 11
+      fontWeight: 600
+      align: center
+      weight: stretch ? 1 : 0
+      color: isStop ? red : isRestart ? dim : accent
+      padding: [12, 12]
+      radius: 8 * corners
+      background: isStop ? alpha(red, 0.14) : isRestart ? chip : accentSoft
+      border: 1
+      borderColor: isStop ? alpha(red, 0.32) : isRestart ? hair : accentLine
+      maxLines: 1
+      onTap: {
+        if isStop {
+          serviceAsk = "stop"
+        } else if isRestart {
+          serviceAsk = "restart"
+        } else {
+          serviceMsg = "Starting the service…"
+          serviceMsg = run("python3 -c ${sh(serviceOpsPy)} start 2>&1")
+        }
+        haptic("light")
+      }
+    }
+  }
+
+  component ServiceConfirm() {
+    Popup {
+      visible: serviceAsk != ""
+      scale: serviceAsk != "" ? 1 : 0.96
+      animate scale: spring(1, 420)
+      onDismiss: serviceAsk = ""
+      background: surface
+      border: 1
+      borderColor: alpha(ink, 0.22)
+      radius: 10 * corners
+      padding: 12
+      Column {
+        gap: 9
+        width: 286
+        Text { text: serviceAsk == "stop" ? "Stop the service?" : "Restart the service?"; font: sans; fontSize: 13; fontWeight: 600; color: ink; maxLines: 1 }
+        Text { text: serviceAsk == "stop" ? "This stops opencode's shared background service and the session opened from this workspace, so nothing starts the service again. Start it here when you need it." : "This restarts opencode's shared background service, not your TUI. A turn in progress may pause; configuration is reloaded on the way back."; font: sans; fontSize: 10; color: dim; maxLines: 5 }
+        Row {
+          gap: 8
+          align: center
+          Text {
+            text: "Cancel"
+            font: sans
+            fontSize: 11
+            color: dim
+            padding: [11, 12]
+            radius: 7 * corners
+            background: chip
+            border: 1
+            borderColor: hair
+            weight: 1
+            maxLines: 1
+            onTap: {
+              serviceAsk = ""
+              haptic("light")
+            }
+          }
+          Text {
+            text: serviceAsk == "stop" ? "Stop" : "Restart"
+            font: sans
+            fontSize: 11
+            fontWeight: 600
+            color: serviceAsk == "stop" ? red : accent
+            padding: [11, 12]
+            radius: 7 * corners
+            background: serviceAsk == "stop" ? alpha(red, 0.1) : accentSoft
+            weight: 1
+            maxLines: 1
+            onTap: {
+              let act = serviceAsk
+              let gen = generation
+              serviceAsk = ""
+              if act == "stop" {
+                serviceMsg = "Stopping the service…"
+                serviceMsg = run("AGENT_WORKSPACE_GEN=${int(gen)} sh -c ${sh(stopSh)} >/dev/null 2>&1; python3 -c ${sh(serviceOpsPy)} stop 2>&1")
+                started = false
+                running = false
+                chosen = ""
+                dir = ""
+                continueLast = false
+                generation = generation + 1
+                sessionBarOpen = false
+              } else {
+                serviceMsg = act == "restart" ? "Restarting the service…" : "Starting the service…"
+                serviceMsg = run("python3 -c ${sh(serviceOpsPy)} ${sh(act)} 2>&1")
+              }
+              haptic("medium")
+            }
+          }
+        }
+      }
+    }
+  }
+
   component ServicePanel() {
     let modelParts = split(modelDefault, "/")
     let modelProvider = modelDefault == "" ? "" : len(modelParts) > 1 ? modelParts[0] : "opencode"
@@ -2058,7 +2557,7 @@ face "agent-workspace" {
         fill: width
         align: center
         gap: 10
-        padding: [14, 12, 14, 10]
+        padding: wide ? [14, 12, 14, 10] : [14, 12, 14, 12]
         Row {
           align: center
           gap: 7
@@ -2070,100 +2569,38 @@ face "agent-workspace" {
           Box { width: 7; height: 7; radius: 4; background: serviceUp ? accent : red }
           Text { text: serviceUp ? "Service running" : "Service stopped"; font: sans; fontSize: 12; fontWeight: 600; color: ink; maxLines: 1 }
         }
-        Text { text: svc == "" ? "no service" : replace(svc, "http://", ""); font: mono; fontSize: 9; color: faint; weight: 1; maxLines: 1 ; onTap: { if serviceUp { copy(svc); haptic("light") } } }
         Text {
-          text: serviceUp ? "Stop" : "Start"
-          font: sans
+          text: serviceUp ? replace(svc, "http://", "") : "tap Start to launch"
+          font: mono
           fontSize: 10
-          color: serviceUp ? red : accent
-          padding: [8, 11]
-          radius: 6 * corners
-          background: serviceUp ? alpha(red, 0.14) : accentSoft
-          border: 1
-          borderColor: serviceUp ? alpha(red, 0.32) : accentLine
-          fontWeight: 500
+          color: serviceUp ? dim : faint
+          weight: 1
           maxLines: 1
           onTap: {
             if serviceUp {
-              serviceAsk = "stop"
-            } else {
-              serviceMsg = run("opencode service start 2>&1")
-              refresh()
-            }
-            haptic("light")
-          }
-        }
-        Text {
-          text: "Restart"
-          font: sans
-          fontSize: 10
-          color: accent
-          padding: [8, 11]
-          radius: 6 * corners
-          background: accentSoft
-          maxLines: 1
-          onTap: {
-            serviceAsk = "restart"
-            haptic("light")
-          }
-        }
-        if serviceAsk != "" {
-        Popup {
-          visible: serviceAsk != ""
-          scale: serviceAsk != "" ? 1 : 0.96
-          animate scale: spring(1, 420)
-          onDismiss: serviceAsk = ""
-          background: surface
-          border: 1
-          borderColor: alpha(ink, 0.22)
-          radius: 10 * corners
-          padding: 12
-          Column {
-            gap: 9
-            width: 286
-            Text { text: serviceAsk == "stop" ? "Stop the service?" : "Restart the service?"; font: sans; fontSize: 13; fontWeight: 600; color: ink; maxLines: 1 }
-            Text { text: serviceAsk == "stop" ? "This stops opencode's shared background service. Sessions you left open keep running, but they cannot answer until the service is started again." : "This restarts opencode's shared background service, not your TUI. A turn in progress may pause; configuration is reloaded on the way back."; font: sans; fontSize: 10; color: dim; maxLines: 5 }
-            Row {
-              gap: 8
-              align: center
-              Text {
-                text: "Cancel"
-                font: sans
-                fontSize: 11
-                color: dim
-                padding: [9, 12]
-                radius: 7 * corners
-                background: chip
-                border: 1
-                borderColor: hair
-                weight: 1
-                maxLines: 1
-                onTap: {
-                  serviceAsk = ""
-                  haptic("light")
-                }
-              }
-              Text {
-                text: serviceAsk == "stop" ? "Stop" : "Restart"
-                font: sans
-                fontSize: 11
-                fontWeight: 500
-                color: serviceAsk == "stop" ? red : accent
-                padding: [9, 12]
-                radius: 7 * corners
-                background: serviceAsk == "stop" ? alpha(red, 0.1) : accentSoft
-                weight: 1
-                maxLines: 1
-                onTap: {
-                  serviceMsg = run("opencode service ${sh(serviceAsk)} 2>&1")
-                  refresh()
-                  serviceAsk = ""
-                  haptic("medium")
-                }
-              }
+              copy(svc)
+              haptic("light")
             }
           }
         }
+        if wide {
+          ServiceAction { action: serviceUp ? "stop" : "start" }
+          if serviceUp {
+            ServiceAction { action: "restart" }
+          }
+        }
+        ServiceConfirm { }
+      }
+      if !wide {
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          padding: [14, 0, 14, 12]
+          ServiceAction { action: serviceUp ? "stop" : "start"; stretch: true }
+          if serviceUp {
+            ServiceAction { action: "restart"; stretch: true }
+          }
         }
       }
       if serviceMsg != "" {
@@ -2254,7 +2691,6 @@ face "agent-workspace" {
         align: center
         gap: 8
         padding: [14, 12, 14, 2]
-        Box { width: 3; height: 14; radius: 2; background: accent }
         Text { text: "Usage"; font: sans; fontSize: 13; fontWeight: 600; color: ink; letterSpacing: 0.2; maxLines: 1 }
         Text { text: "last ${usage.days ?? 7} days · updated ${refreshed}"; font: mono; fontSize: 9; color: faint; weight: 1; maxLines: 1 }
       }
@@ -2277,18 +2713,12 @@ face "agent-workspace" {
           gap: 6
           padding: [4, 14, 16, 14]
           Sparkline { values: usage.activity; min: 0; area: true; color: accent; fill: width; height: 44 }
-          Row {
-            fill: width
-            align: center
-            gap: 6
-            Text {
-              text: (usage.activeDays ?? 0) > 0 ? (usage.streak ?? 0) > 0 ? "steps per day · ${usage.streak}-day streak · ${usage.activeDays} active" : "steps per day · ${usage.activeDays} active days" : "steps per day"
-              font: mono
-              fontSize: 9
-              color: (usage.streak ?? 0) > 0 ? accent : faint
-              weight: 1
-              maxLines: 1
-            }
+          Text {
+            text: (usage.activeDays ?? 0) > 0 ? (usage.streak ?? 0) > 0 ? "steps per day · ${usage.streak}-day streak · ${usage.activeDays} active" : "steps per day · ${usage.activeDays} active days" : "steps per day"
+            font: mono
+            fontSize: 9
+            color: (usage.streak ?? 0) > 0 ? accent : faint
+            maxLines: 1
           }
         }
       }
@@ -2314,6 +2744,8 @@ face "agent-workspace" {
             maxLines: 1
             onTap: {
               tab = "sessions"
+              sq = ""
+              sActiveOnly = false
               haptic("light")
             }
           }
@@ -2328,11 +2760,7 @@ face "agent-workspace" {
         border: 1
         borderColor: hair
         if len(sessions) == 0 {
-          Column {
-            gap: 3
-            padding: [0, 16]
-            Text { text: "No sessions yet — start one from the button above."; font: sans; fontSize: 11; color: dim; maxLines: 2 }
-          }
+          Text { text: "No sessions yet — start one from the button above."; font: sans; fontSize: 11; color: dim; padding: [0, 16]; maxLines: 2 }
         } else {
           for s in sessions.take(wide ? 4 : 3) key s.id {
             Box { fill: width; height: 1; background: hair }
@@ -2519,7 +2947,7 @@ face "agent-workspace" {
                 weight: 1
                 maxLines: 1
                 onTap: {
-                  sessionMsg = run("opencode session delete ${sh(item.id)} 2>&1")
+                  sessionMsg = run("opencode session delete ${sh(item.id)} 2>&1; rm -f \"$HOME/.cache/omalauncher/face-opencode-cache.json\"")
                   refresh()
                   sessionAsk = ""
                   sessionMenu = ""
@@ -2578,12 +3006,24 @@ face "agent-workspace" {
           }
         }
       }
-      Row {
-        fill: width
-        align: center
-        gap: 8
-        Text { text: "${len(foundSessions)} of ${sessionsLabel} sessions"; font: sans; fontSize: 10; color: dim; weight: 1; maxLines: 1 }
-        Text { text: wide ? "Tap a session to resume it" : "Tap to resume"; font: sans; fontSize: 9; color: faint; maxLines: 1 }
+      Text {
+        text: sActiveOnly ? "Working ${activeCount} · show all ${sessionsLabel}" : activeCount > 0 ? "All ${sessionsLabel} · ${activeCount} working" : "All ${sessionsLabel}"
+        font: sans
+        fontSize: 10
+        fontWeight: 500
+        color: sActiveOnly ? ink : dim
+        padding: [9, 7]
+        radius: 12 * corners
+        background: sActiveOnly ? accentSoft : alpha(ink, 0.04)
+        border: 1
+        borderColor: sActiveOnly ? accentLine : hair
+        maxLines: 1
+        onTap: {
+          if activeCount > 0 {
+            sActiveOnly = !sActiveOnly
+            haptic("light")
+          }
+        }
       }
       if sessionMsg != "" {
         Row {
@@ -2630,8 +3070,8 @@ face "agent-workspace" {
             Column {
               gap: 3
               padding: [0, 16]
-              Text { text: sq == "" ? "No sessions yet" : "No sessions match"; font: sans; fontSize: 12; fontWeight: 500; color: ink; maxLines: 1 }
-              Text { text: sq == "" ? "Start one from the button above; it will show up here." : "Clear the search to see the whole history again."; font: sans; fontSize: 10; color: dim; maxLines: 2 }
+              Text { text: sq == "" ? sActiveOnly ? "Nothing running now" : "No sessions yet" : "No sessions match"; font: sans; fontSize: 12; fontWeight: 500; color: ink; maxLines: 1 }
+              Text { text: sq == "" ? sActiveOnly ? "Tap All to see the saved history." : "Start one from the button above; it will show up here." : "Clear the search to see the whole history again."; font: sans; fontSize: 10; color: dim; maxLines: 2 }
             }
           } else {
             for s in foundSessions key s.id {
@@ -2901,7 +3341,7 @@ face "agent-workspace" {
         else if key == "usage" { secUsage = !secUsage }
         else if key == "actions" { secActions = !secActions }
         else if key == "counts" { showCounts = !showCounts }
-        else if key == "statusbar" { showStatusBar = !showStatusBar }
+        else if key == "statusbar" { hideStatusBar = !hideStatusBar }
         else if key == "frost" { frosted = !frosted }
         haptic("light")
       }
@@ -2924,7 +3364,7 @@ face "agent-workspace" {
       Column {
         gap: 9
         width: 292
-        Text { text: "Face cockpit"; font: sans; fontSize: 13; fontWeight: 600; color: ink; padding: [2, 4, 2, 4]; maxLines: 1 }
+        Text { text: "Customize face"; font: sans; fontSize: 13; fontWeight: 600; color: ink; padding: [2, 4, 2, 4]; maxLines: 1 }
         Text { text: "Overview sections and appearance. Saved on this phone."; font: sans; fontSize: 9; color: dim; padding: [0, 4, 4, 4]; maxLines: 1 }
         Column {
           fill: width
@@ -2939,7 +3379,7 @@ face "agent-workspace" {
         CockpitRow { label: "Usage"; key: "usage"; on: secUsage }
         CockpitRow { label: "Actions & settings"; key: "actions"; on: secActions }
         CockpitRow { label: "Tab counts"; key: "counts"; on: showCounts }
-        CockpitRow { label: "Status bar"; key: "statusbar"; on: showStatusBar }
+        CockpitRow { label: "Status bar"; key: "statusbar"; on: !hideStatusBar }
         Box { fill: width; height: 1; background: hair }
         Text { text: "APPEARANCE"; font: mono; fontSize: 9; color: faint; padding: [8, 4, 2, 4]; maxLines: 1 }
         CockpitRow { label: "Frosted glass"; key: "frost"; on: frosted }
@@ -3060,7 +3500,7 @@ face "agent-workspace" {
           maxLines: 1
           onTap: {
             tab = "files"
-            q = ""
+            fq = ""
             haptic("light")
           }
         }
@@ -3156,6 +3596,26 @@ face "agent-workspace" {
       onPull: refresh()
       gap: 20
       padding: [0, 0, 0, 24]
+
+      if activeCount > 0 {
+        Text {
+          spans: [{text: "${activeCount} session${activeCount == 1 ? "" : "s"} working now", fontSize: 12, fontWeight: 600, color: ink}, {text: "  ·  view sessions", fontSize: 11, color: accent}]
+          font: sans
+          fill: width
+          padding: [12, 12]
+          radius: 12 * corners
+          background: alpha(accent, 0.08)
+          border: 1
+          borderColor: alpha(accent, 0.28)
+          maxLines: 1
+          onTap: {
+            tab = "sessions"
+            sq = ""
+            sActiveOnly = true
+            haptic("light")
+          }
+        }
+      }
 
       if started && !running {
         Row {
@@ -4254,6 +4714,7 @@ face "agent-workspace" {
         Row {
           align: center
           gap: 11
+          padding: [0, 0, 0, 24]
           LogoMark { size: 38 }
           Column {
             gap: 1
@@ -4261,7 +4722,6 @@ face "agent-workspace" {
             Text { text: "OPENCODE CONFIG"; font: mono; fontSize: 9; color: faint; letterSpacing: 1; maxLines: 1 }
           }
         }
-        Spacer { height: 24 }
 
         Nav { tabName: "overview"; label: "Overview" }
         Nav { tabName: "sessions"; label: "Sessions"; count: showCounts ? sessionsLabel : "" }
@@ -4275,23 +4735,21 @@ face "agent-workspace" {
         Spacer { weight: 1 }
         Box { fill: width; height: 1; background: hair }
         Spacer { height: 12 }
-        Row {
-          align: center
-          gap: 7
+        Text {
+          spans: [{text: "●  ", fontSize: 9, color: serviceUp ? accent : red}, {text: serviceUp ? "Service running" : "Service stopped", fontSize: 11, fontWeight: 600, color: ink}]
+          font: sans
           padding: [9, 6]
           radius: 20 * corners
           background: serviceUp ? accentSoft : alpha(red, 0.1)
           border: 1
           borderColor: serviceUp ? accentLine : alpha(red, 0.3)
-          Box { width: 7; height: 7; radius: 4; background: serviceUp ? accent : red }
-          Text { text: serviceUp ? "Service running" : "Service stopped"; font: sans; fontSize: 11; fontWeight: 600; color: ink; maxLines: 1 }
+          maxLines: 1
         }
-        Spacer { height: 4 }
-        Text { text: svc == "" ? "no service" : replace(svc, "http://", ""); font: mono; fontSize: 9; color: faint; maxLines: 1 ; onTap: { if serviceUp { copy(svc); haptic("light") } } }
+        Text { text: svc == "" ? "no service" : replace(svc, "http://", ""); font: mono; fontSize: 9; color: faint; padding: [0, 4, 0, 0]; maxLines: 1 ; onTap: { if serviceUp { copy(svc); haptic("light") } } }
         Text { text: "v${ver == "" ? "—" : ver} · updated ${refreshed}"; font: mono; fontSize: 9; color: faint; maxLines: 2 }
         Spacer { height: 10 }
         Text {
-          text: "Cockpit"
+          text: "Customize"
           font: sans
           fontSize: 10
           color: dim
@@ -4453,11 +4911,10 @@ face "agent-workspace" {
           weight: 1
           gap: 1
           Text { text: "agent workspace"; font: sans; fontSize: 15; fontWeight: 700; color: ink; letterSpacing: -0.2; maxLines: 1 }
-          Row {
-            align: center
-            gap: 5
-            Box { width: 6; height: 6; radius: 3; background: serviceUp ? accent : red }
-            Text { text: "${serviceUp ? "service up" : "service down"} · v${ver == "" ? "—" : ver}"; font: mono; fontSize: 9; color: faint; maxLines: 1 }
+          Text {
+            spans: [{text: "● ", fontSize: 7, color: serviceUp ? accent : red}, {text: "${serviceUp ? "service up" : "service down"} · v${ver == "" ? "—" : ver}", fontSize: 9, color: faint}]
+            font: mono
+            maxLines: 1
           }
         }
         Text {
@@ -4522,7 +4979,7 @@ face "agent-workspace" {
           Text { text: tabNote; font: sans; fontSize: 11; color: dim; maxLines: 2 }
         }
         Text {
-          text: "Cockpit"
+          text: "Customize"
           font: sans
           fontSize: 10
           color: dim

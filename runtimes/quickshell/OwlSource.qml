@@ -271,7 +271,12 @@ Item {
   readonly property var noLocation: ({ granted: false, available: false, lat: null, lon: null, accuracy: null, time: null })
   readonly property var noCalendar: ({ granted: false, events: [] })
   // A desktop has no gyroscope or accelerometer: what the launcher gives on a phone without either.
-  readonly property var noMotion: ({ available: false, x: 0, y: 0, z: 0, pitch: 0, roll: 0 })
+  readonly property var noMotion: ({ available: false, x: 0, y: 0, z: 0, pitch: 0, roll: 0, spin: 0 })
+  // Nor the phone's other sensors (owl 33): no shakes, compass, step counter, barometer or thermometer.
+  readonly property var noAcceleration: ({ available: false, x: 0, y: 0, z: 0, force: 0, shakes: 0 })
+  readonly property var noEnvironment: ({ pressure: null, altitude: null, light: null, temp: null, humidity: null })
+  readonly property var noCompass: ({ available: false, heading: null, accuracy: "unreliable", field: null })
+  readonly property var noSteps: ({ granted: false, available: false, today: 0, since: null })
   readonly property var noAirpods: ({ supported: false, granted: false, connected: false, name: null, model: null, modelNumber: null,
     left: null, right: null, "case": null, headset: null, mode: null, modes: [], adaptiveLevel: null, conversation: null, speaking: null,
     oneBud: null, earDetection: null })
@@ -297,6 +302,10 @@ Item {
     if (root.kind === "android.calendar") root.widget.sourceObject(root.spec.slot, root.noCalendar)
     if (root.kind === "android.airpods") root.widget.sourceObject(root.spec.slot, root.noAirpods)
     if (root.kind === "android.motion") root.widget.sourceObject(root.spec.slot, root.noMotion)
+    if (root.kind === "android.acceleration") root.widget.sourceObject(root.spec.slot, root.noAcceleration)
+    if (root.kind === "android.environment") root.widget.sourceObject(root.spec.slot, root.noEnvironment)
+    if (root.kind === "android.compass") root.widget.sourceObject(root.spec.slot, root.noCompass)
+    if (root.kind === "android.steps") root.widget.sourceObject(root.spec.slot, root.noSteps)
     if (root.kind === "android.strip") root.widget.sourceObject(root.spec.slot, root.noStrip)
     if (root.kind === "android.media") root.widget.sourceObject(root.spec.slot, root.media)
   }

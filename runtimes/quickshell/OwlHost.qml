@@ -153,6 +153,8 @@ QtObject {
     // Nothing here to ask for, and no AirPods link; what a widget reads stays not allowed, so asking says why.
     case "location":
       return widget.report("location(\"request\") asks for the phone's location, which this shell does not have")
+    case "steps":
+      return widget.report("steps(\"request\") asks to count the steps walked with the phone, which this shell does not have")
     case "calendar":
       return widget.report("calendar(\"" + s(0) + "\") " + (s(0) === "open" ? "opens the phone's calendar app" : "asks to read the phone's calendars") + ", which this shell does not have")
     case "airpods":

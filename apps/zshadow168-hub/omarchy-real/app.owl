@@ -1,5 +1,5 @@
 app "Omarchy Real" {
-  meta { owl: 16; description: "Sets up and controls a nested Omarchy session: installs its own scripts, then launches and stops only that session"; version: "1.4.1"; license: "MIT"; category: "system" }
+  meta { owl: 16; description: "Sets up and controls a nested Omarchy session: installs its own scripts, then launches and stops only that session"; version: "1.5.1"; license: "MIT"; category: "system" }
   title: str.appTitle
   icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
     <rect width="256" height="256" rx="56" fill="#1A1B26"/>
@@ -31,6 +31,8 @@ app "Omarchy Real" {
       checking: "checking…"
       setup: "install / refresh default scripts"
       setupHint: "Writes session.sh, screensaver.sh, input-refresh.sh and hyprland.lua into ~/.local/share/omarchy-real/ and uses them by default."
+      omarchyVersion: "Omarchy version"
+      versionHint: "4.6 uses /opt/omarchy-real; 4.0 uses ~/.local/share/omarchy-real. Launch and screensaver use the choice."
       launch: "launch / restart Omarchy"
       startSaver: "start landscape screensaver"
       closeSaver: "close screensaver"
@@ -42,14 +44,35 @@ app "Omarchy Real" {
     }
   }
 
-  requires { pacman: ["util-linux", "socat"] }
+  requires { pacman: ["util-linux", "socat", "coreutils", "bash", "grep", "sed", "hyprland", "foot", "xdg-terminal-exec"] }
 
   // Everything the app runs is written out here. The setup button installs
   // these exact files under ~/.local/share/omarchy-real/; no values are typed
   // in and no personal paths ship in this file.
   let setupCmd = """
     APP="$HOME/.local/share/omarchy-real"
-    mkdir -p "$APP/etc/hypr"
+    mkdir -p "$APP/etc/hypr" "$APP/share/applications" "$APP/share/xdg-terminal-exec"
+    # The launcher's own foot.desktop (in ~/.local/share/applications) has no
+    # Categories=TerminalEmulator, so it shadows the system entry and
+    # xdg-terminal-exec finds no terminal. Ship a hidden (NoDisplay) copy the
+    # nested session finds first via XDG_DATA_DIRS; nothing outside $APP changes.
+    cat > "$APP/share/applications/omarchy-real-foot.desktop" <<'OMARCHY_REAL_FOOT_EOF'
+[Desktop Entry]
+Type=Application
+Name=Foot
+GenericName=Terminal
+Comment=A wayland native terminal emulator
+Exec=foot
+Icon=foot
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;
+NoDisplay=true
+OMARCHY_REAL_FOOT_EOF
+    cat > "$APP/share/xdg-terminal-exec/xdg-terminals.list" <<'OMARCHY_REAL_TERMINALS_EOF'
+omarchy-real-foot.desktop
+/execarg_default:omarchy-real-foot.desktop:--
+OMARCHY_REAL_TERMINALS_EOF
     cat > "$APP/session.sh" <<'OMARCHY_REAL_SESSION_EOF'
 #!/bin/bash
 # Nested Omarchy session, written by the Omarchy Real app.
@@ -110,6 +133,11 @@ export XDG_SESSION_DESKTOP=Hyprland
 export QT_QPA_PLATFORM=wayland
 export QT_QUICK_BACKEND=software
 export QSG_RENDER_LOOP=basic
+# The launcher exports its own Mesa (zink-only) overrides; with llvmpipe
+# there is no zink_dri.so in its driver path and EGL init fails. Unset them
+# so the system Mesa's llvmpipe is used.
+unset MESA_LOADER_DRIVER_OVERRIDE LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES
+export XDG_DATA_DIRS="$APP/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
 export HYPRLAND_EGL_SURFACELESS=1
@@ -283,8 +311,24 @@ if [ ! -d "$OMARCHY_PATH" ] && [ -d "$APP/share/omarchy" ]; then
   export OMARCHY_PATH="$APP/share/omarchy"
 fi
 export PATH="$PREFIX/bin:$OMARCHY_PATH/bin:$PATH"
+export XDG_DATA_DIRS="$APP/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
 export QT_QPA_PLATFORM=wayland
 export QT_QUICK_BACKEND=software
+# A launcher-created ~/.config/omarchy may have no branding/ dir; the
+# screensaver loops on the missing file. Copy the stock logo only if missing.
+if [ ! -s "$HOME/.config/omarchy/branding/screensaver.txt" ]; then
+  mkdir -p "$HOME/.config/omarchy/branding"
+  if [ -f "$OMARCHY_PATH/logo.txt" ]; then
+    cp "$OMARCHY_PATH/logo.txt" "$HOME/.config/omarchy/branding/screensaver.txt"
+  fi
+fi
+# The foot window belongs to Hyprland, not to this process group, so the
+# group SIGTERM from closeSaverCmd never reaches it. Close it ourselves.
+close_screensaver_window() {
+  hyprctl dispatch closewindow "class:^(org\\.omarchy\\.screensaver)$" >/dev/null 2>&1 \
+    || hyprctl dispatch closewindow class:org.omarchy.screensaver >/dev/null 2>&1 || true
+}
+trap 'close_screensaver_window; exit 0' TERM INT
 omarchy-launch-screensaver force
 
 # The stock launcher exits once it has opened the foot window. Stay alive as
@@ -403,9 +447,13 @@ OMARCHY_REAL_HYPR_EOF
     A="$HOME/.local/share/omarchy-real"
     [ -x "$A/session.sh" ] && [ -x "$A/screensaver.sh" ] && printf yes || printf no
   """) every 10s
-  source compositor = cmd("""
-    [ -x "${OMARCHY_REAL_PREFIX:-$HOME/.local/share/omarchy-real}/bin/Hyprland" ] && printf yes || printf no
-  """) every 10s
+  // "" until the user picks: then whichever version is installed.
+  state pickedVersion = "" persist
+
+  source compositor46 = cmd("[ -x /opt/omarchy-real/bin/Hyprland ] && printf yes || printf no") every 10s
+  source compositor40 = cmd("[ -x \"$HOME/.local/share/omarchy-real/bin/Hyprland\" ] && printf yes || printf no") every 10s
+  let omarchyVersion = pickedVersion != "" ? pickedVersion : compositor46 == "yes" ? "4.6" : "4.0"
+  let compositor = omarchyVersion == "4.6" ? compositor46 : compositor40
 
   state confirm = ""
 
@@ -452,6 +500,33 @@ OMARCHY_REAL_HYPR_EOF
         background: surface
         Text { text: str.setupHint; fontSize: 10; color: muted; maxLines: 3 }
       }
+      Column {
+        gap: 6
+        padding: [12, 16]
+        radius: 8 * corners
+        background: surface
+        Text { text: str.omarchyVersion; fontSize: 12; color: foreground }
+        Row {
+          gap: 8
+          Box {
+            padding: [10, 12]
+            radius: 6 * corners
+            background: omarchyVersion == "4.6" ? accent : alpha(border, 0.5)
+            weight: 1
+            onTap: pickedVersion = "4.6"
+            Text { text: "Omarchy 4.6"; fontSize: 13; fontWeight: 600; color: omarchyVersion == "4.6" ? background : foreground }
+          }
+          Box {
+            padding: [10, 12]
+            radius: 6 * corners
+            background: omarchyVersion == "4.0" ? accent : alpha(border, 0.5)
+            weight: 1
+            onTap: pickedVersion = "4.0"
+            Text { text: "Omarchy 4.0"; fontSize: 13; fontWeight: 600; color: omarchyVersion == "4.0" ? background : foreground }
+          }
+        }
+        Text { text: str.versionHint; fontSize: 10; color: muted }
+      }
       Box {
         padding: [14, 16]
         radius: 8 * corners
@@ -471,7 +546,7 @@ OMARCHY_REAL_HYPR_EOF
         padding: [14, 16]
         radius: 8 * corners
         background: accent
-        onTap: run("\"$HOME/.local/share/omarchy-real/session.sh\"")
+        onTap: run(omarchyVersion == "4.6" ? "OMARCHY_REAL_PREFIX=/opt/omarchy-real \"$HOME/.local/share/omarchy-real/session.sh\"" : "\"$HOME/.local/share/omarchy-real/session.sh\"")
         Row {
           gap: 8
           align: center
@@ -485,7 +560,7 @@ OMARCHY_REAL_HYPR_EOF
         background: surface
         border: 1
         borderColor: border
-        onTap: run("\"$HOME/.local/share/omarchy-real/screensaver.sh\"")
+        onTap: run(omarchyVersion == "4.6" ? "OMARCHY_REAL_PREFIX=/opt/omarchy-real \"$HOME/.local/share/omarchy-real/screensaver.sh\"" : "\"$HOME/.local/share/omarchy-real/screensaver.sh\"")
         Row {
           gap: 8
           align: center

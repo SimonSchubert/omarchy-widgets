@@ -1,0 +1,276 @@
+widget "immich memories" {
+  meta {
+    owl: 29
+    description: "Your Immich photos: today's memories, else random ones. Tap for the next. Needs Linux (curl) and an API key; opening a photo in the app needs Immich 1.136+."
+    version: "1.0.0"
+    license: "MIT"
+    category: "media"
+  }
+  size: 3x3
+  minSize: 2x2
+  padding: 0
+
+  requires { pacman: ["curl", "jq"] }
+
+  // The server and API key live in ~/.config/immich-widget/config (written by the setup
+  // terminal, readable by root only), never in this file or the widget's state. Thumbnails
+  // need the key in a header, which Image can't send, so curl fetches them into a cache.
+  state n = floor(random() * 1000)
+  source p = cmd("N=${int(n)}\n" + """
+    c=~/.config/immich-widget/config
+    [ -r "$c" ] || { echo '{"state":"setup"}'; exit 0; }
+    . "$c"
+    export IMMICH_KEY IMMICH_INSECURE u=${IMMICH_URL%/} d=~/.cache/immich-widget
+    export m="$d/memories-$(date +%F).json" q="$d/queue.jsonl"
+    mkdir -p "$d/img"
+    api() { curl -sf ${IMMICH_INSECURE:+-k} --max-time 20 -H "x-api-key: $IMMICH_KEY" "$@"; }
+    slim() { jq -c "$1 | {id, date: (.localDateTime // .fileCreatedAt), city: .exifInfo.city, country: .exifInfo.country}"; }
+    img() {
+      local f="$d/img/$1.jpg"
+      [ -s "$f" ] && { touch "$f"; return 0; }
+      api -o "$f.tmp" "$u/api/assets/$1/thumbnail?size=preview" && mv "$f.tmp" "$f" || { rm -f "$f.tmp"; return 1; }
+    }
+    # in the background, so a tap never waits on the network: every memory of today
+    # downloaded, and otherwise 4 random photos kept ready in the queue
+    refill() {
+      exec 9>"$d/lock"; flock -n 9 || exit 0
+      if [ "$(jq length "$m" 2>/dev/null || echo 0)" -gt 0 ]; then
+        jq -r '.[].id' "$m" | while read -r id; do img "$id"; done
+      else
+        have=$(grep -c . "$q" 2>/dev/null || echo 0)
+        [ "$have" -lt 4 ] || exit 0
+        api -X POST -H 'Content-Type: application/json' -d "{\"size\":$((4 - have)),\"type\":\"IMAGE\",\"withExif\":true}" "$u/api/search/random" \
+          | slim '.[]?' | while read -r a; do img "$(jq -r .id <<<"$a")" && echo "$a" >> "$q"; done
+      fi
+      find "$d/img" -type f -mmin +2880 -delete
+    }
+    if [ ! -s "$m" ]; then
+      rm -f "$d"/memories-*.json
+      if api "$u/api/memories?for=$(date +%F)T12:00:00.000Z" | slim '[.[]? | select(.type == "on_this_day") | .assets[]? | select(.type == "IMAGE")] | .[]' | jq -sc . > "$m.tmp" 2>/dev/null; then
+        mv "$m.tmp" "$m"
+      else
+        rm -f "$m.tmp"
+        api -o /dev/null "$u/api/server/ping" || { echo '{"state":"offline"}'; exit 0; }
+        echo '[]' > "$m"
+      fi
+    fi
+    cnt=$(jq length "$m" 2>/dev/null || echo 0)
+    a=
+    if [ "${cnt:-0}" -gt 0 ]; then
+      kind=memory
+      a=$(jq -c ".[$(( N % cnt ))]" "$m")
+      img "$(jq -r .id <<<"$a")" || { echo '{"state":"offline"}'; exit 0; }
+    else
+      kind=random
+      if [ -s "$q" ]; then a=$(head -n 1 "$q"); sed -i 1d "$q"; fi
+      if [ -z "$a" ] || [ ! -s "$d/img/$(jq -r .id <<<"$a").jpg" ]; then
+        a=$(api -X POST -H 'Content-Type: application/json' -d '{"size":1,"type":"IMAGE","withExif":true}' "$u/api/search/random" | slim '.[0] // empty')
+        [ -n "$a" ] && img "$(jq -r .id <<<"$a")" || { echo '{"state":"offline"}'; exit 0; }
+      fi
+    fi
+    setsid -f bash -c "$(declare -f api slim img refill); refill" >/dev/null 2>&1 </dev/null
+    id=$(jq -r .id <<<"$a")
+    f="$d/img/$id.jpg"
+    touch "$f"
+    day=$(jq -r '.date[0:10]' <<<"$a")
+    jq -nc --argjson a "$a" --arg kind "$kind" --arg path "$f" --arg url "$u/photos/$id" \
+      --argjson total "${cnt:-0}" --arg label "$(date -d "$day" '+%-d %b %Y' 2>/dev/null)" \
+      --argjson ago "$(( $(date +%Y) - 10#${day:0:4} ))" \
+      '$a + {state: "ok", kind: $kind, path: $path, url: $url, total: $total, label: $label, ago: $ago}'
+  """) every 30m json timeout 60s
+
+  source apps = android.apps
+  let immich = (apps ?? []).filter(a => a.package == "app.alextran.immich")
+  let ok = p != null && p.state == "ok"
+  let place = ok ? join([p.city, p.country].filter(x => x != null && x != ""), ", ") : ""
+  let small = (tileWidth ?? 999) < 200 || (tileHeight ?? 999) < 185
+  let heading = !ok ? "" : p.kind == "memory" ? (p.ago == 0 ? "today" : p.ago == 1 ? "1 year ago" : "${p.ago} years ago") : "from your library"
+
+  // setup: the server address is a plain setting; the key goes straight from the form into a
+  // root-only file in Linux (Image can't send it in a header), and the form forgets it at once
+  state server = "" persist
+  state draft = ""
+  state status = ""
+  state insecure = false persist
+  let connect = """
+    u=${u//[[:space:]]/}
+    u=${u%/}
+    case "$u" in http://*|https://*) ;; *) u="https://$u" ;; esac
+    c() { curl -s ${ins:+-k} --max-time 15 "$@"; }
+    c -o /dev/null "$u/api/server/ping"
+    [ $? -eq 60 ] && { echo cert; exit 0; }
+    c "$u/api/server/ping" | grep -q pong || { echo unreachable; exit 0; }
+    code=$(c -o /dev/null -w '%{http_code}' -H "x-api-key: $k" "$u/api/memories")
+    case "$code" in
+      200)
+        mkdir -p ~/.config/immich-widget
+        (umask 077; printf 'IMMICH_URL=%q\nIMMICH_KEY=%q\nIMMICH_INSECURE=%q\n' "$u" "$k" "$ins" > ~/.config/immich-widget/config)
+        rm -rf ~/.cache/immich-widget
+        echo ok ;;
+      401) echo badkey ;;
+      403) echo perms ;;
+      *) echo "error $code" ;;
+    esac
+  """
+  let statusText = status == "" ? "" : status == "checking" ? "Checking…" : status == "ok" ? "Connected! Your photos are loading." : status == "unreachable" ? "Can't find an Immich server at that address. Check it, and that the phone can reach it." : status == "cert" ? "This phone doesn't trust your server's certificate (a self-signed one?). If it's your own server, tick the box below and connect again." : status == "badkey" ? "The server doesn't accept that API key." : status == "perms" ? "The key is missing a permission: give it asset.read, asset.view and memory.read." : "Something went wrong (${status})."
+  let trimmed = endsWith(server, "/") ? sub(server, 0, len(server) - 1) : server
+  let base = startsWith(server, "http") ? trimmed : "https://${trimmed}"
+
+  on status { if status == "ok" { n = n + 1; draft = "" } }
+  // the settings went away (disconnected, or deleted outside the widget): forget the old "connected"
+  on p { if p != null && p.state == "setup" && status == "ok" { status = "" } }
+
+  // a new photo every 10 minutes
+  every 10m { n = n + 1 }
+
+  onTap: if ok { n = n + 1 } else { screen() }
+
+  Box {
+    fill: true
+    background: surface
+    if ok {
+      Image { src: p.path; fit: cover; fill: true }
+      Column {
+        fill: true
+        Spacer { weight: 1 }
+        Column {
+          fill: width
+          gap: 0
+          padding: small ? [8, 14, 8, 6] : [10, 22, 10, 8]
+          background: linear(0, 0, 0, 1, [alpha(background, 0), alpha(background, 0.85)])
+          Text { text: p.kind == "memory" ? heading : p.label; style: small ? "small" : "body"; fontWeight: 700; color: foreground; maxLines: 1 }
+          if !small && place != "" { Text { text: place; style: small; color: foreground; maxLines: 1 } }
+          if !small && p.kind == "memory" { Text { text: p.label; style: small; color: foreground; maxLines: 1 } }
+        }
+      }
+      Box {
+        fill: true
+        align: topEnd
+        padding: small ? 6 : 8
+        Row {
+          gap: small ? 4 : 6
+          Box {
+            width: small ? 28 : 34
+            height: small ? 26 : 30
+            align: center
+            radius: 8 * corners
+            background: alpha(background, 0.6)
+            onTap: screen()
+            Text { text: "⚙"; style: body; color: foreground; align: center }
+          }
+          Box {
+            width: small ? 28 : 34
+            height: small ? 26 : 30
+            align: center
+            radius: 8 * corners
+            background: alpha(background, 0.6)
+            onTap: if len(immich) > 0 { url("immich://asset?id=${enc(p.id)}") } else { url(p.url) }
+            Text { text: "↗"; style: body; color: foreground; align: center }
+          }
+        }
+      }
+    } else {
+      Column {
+        fill: true
+        padding: 12
+        gap: 4
+        Text { text: "immich"; style: muted }
+        Spacer { weight: 1 }
+        Text {
+          text: p == null ? "loading…" : p.state == "setup" ? "tap to connect your server" : "can't reach the server"
+          style: body
+          color: p != null && p.state == "offline" ? red : foreground
+        }
+        Text {
+          text: p != null && p.state == "offline" ? "tap to check the settings" : len(immich) > 0 ? "Immich app found on this phone" : ""
+          style: small
+          color: muted
+        }
+      }
+    }
+  }
+
+  screen {
+    title: "immich"
+    Column {
+      scroll: true
+      padding: 20
+      gap: 14
+      if p != null && (p.state == "ok" || p.state == "offline") && status != "checking" {
+        Text { text: ok ? "Connected" : "Connected, but the server can't be reached"; style: title; color: ok ? green : red }
+        Text { text: ok ? (p.total > 0 ? "Showing today's memories (${p.total} ${p.total == 1 ? "photo" : "photos"})." : "No memories today, so you'll see random photos.") : "Check that the server is running and that the phone is on a network that can reach it."; style: body; color: muted }
+        if ok {
+          Box {
+            fill: width
+            height: (screenWidth ?? 360) - 40
+            radius: 12 * corners
+            clip: true
+            background: surface
+            onTap: n = n + 1
+            Image { src: p.path; fit: cover; fill: true }
+          }
+          Column {
+            gap: 0
+            Text { text: p.kind == "memory" ? "${heading} · ${p.label}" : p.label; style: body; fontWeight: 700 }
+            if place != "" { Text { text: place; style: small; color: muted } }
+          }
+          Row {
+            gap: 10
+            Button { text: "Next photo"; onTap: n = n + 1 }
+            if len(immich) > 0 { Button { text: "Open in Immich"; onTap: url("immich://asset?id=${enc(p.id)}") } }
+            if len(immich) == 0 { Button { text: "Open in browser"; onTap: url(p.url) } }
+          }
+        }
+        Spacer { height: 12 }
+        Text { text: "Use another server or key"; style: muted }
+        Button { text: "Disconnect"; color: red; onTap: { status = ""; run("rm -rf ~/.config/immich-widget ~/.cache/immich-widget") } }
+      } else {
+        Text { text: "Connect to Immich"; style: title }
+        Text { text: "Show today's memories and random photos from your own Immich server on your home screen."; style: body; color: muted }
+
+        Text { text: "1 · Server address"; style: body; fontWeight: 700 }
+        Text { text: "The address you open Immich at in a browser."; style: small; color: muted }
+        // the field can't ask for Android's URL keyboard, which doesn't add a space after a dot,
+        // so spaces are taken out as they're typed (an address never has one)
+        Input { text: server; placeholder: "https://photos.example.com"; onChange: server = replace(replace(value, " ", ""), "\n", "") }
+        Box { onTap: { server = paste(); server = replace(replace(server, " ", ""), "\n", "") }; Text { text: "Paste address"; style: small; color: accent } }
+
+        Text { text: "2 · API key"; style: body; fontWeight: 700 }
+        Text { text: "In Immich: your profile picture › Account Settings › API Keys › New API Key. Tick asset.read, asset.view and memory.read (or all), create it, copy it, then paste it here."; style: small; color: muted }
+        if server != "" {
+          Box { onTap: url("${base}/user-settings?isOpen=api-keys"); Text { text: "Open API keys in the browser ↗"; style: small; color: accent } }
+        }
+        Input {
+          text: draft
+          placeholder: "API key"
+          password: true
+          onChange: draft = value
+          onSubmit: { status = "checking"; status = run("u=${sh(server)}; ins=${insecure ? "1" : ""}; k=${sh(value)}\n" + connect) }
+        }
+        Row {
+          gap: 10
+          Button { text: "Paste key"; onTap: draft = paste() }
+          Spacer { weight: 1 }
+          Button {
+            text: status == "checking" ? "Connecting…" : "Connect"
+            color: server != "" && draft != "" ? accent : muted
+            onTap: if server != "" && draft != "" && status != "checking" { status = "checking"; status = run("u=${sh(server)}; ins=${insecure ? "1" : ""}; k=${sh(draft)}\n" + connect) }
+          }
+        }
+        if statusText != "" {
+          Text { text: statusText; style: body; color: status == "ok" ? green : status == "checking" ? muted : red }
+        }
+        if status == "cert" || insecure {
+          Row {
+            gap: 8
+            onTap: insecure = !insecure
+            Text { text: insecure ? "☑" : "☐"; style: body; color: accent }
+            Text { text: "Trust my server's certificate (self-signed)"; style: small; weight: 1 }
+          }
+        }
+        Spacer { height: 8 }
+        Text { text: "The key is saved only on this phone, in Linux, readable by nobody but you, and is sent only to your server."; style: small; color: muted }
+      }
+    }
+  }
+}

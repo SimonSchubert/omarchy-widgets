@@ -1140,7 +1140,7 @@ var ACTIONS = {
   notification: [1, 3], screen: [0, 0], close: [0, 0], torch: [1, 1], dnd: [1, 1], share: [1, 1], haptic: [0, 1], sound: [1, 1],
   open: [1, 1], ask: [1, 2], appAction: [2, 2], workApps: [1, 1], shortcuts: [1, 1], send: [2, 2],
   pressKey: [1, 1], typeText: [1, 1], latch: [1, 2], settings: [1, 1], pickImages: [0, 0], pickImage: [0, 0], speech: [1, 1],
-  web: [1, 1], location: [1, 1], airpods: [1, 2], calendar: [1, 2], calls: [1, 2], paste: [0, 0], sms: [1, 3]
+  web: [1, 1], location: [1, 1], steps: [1, 1], airpods: [1, 2], calendar: [1, 2], calls: [1, 2], paste: [0, 0], sms: [1, 3]
 }
 
 function Args(args, host) {
@@ -3790,7 +3790,7 @@ for (var hx = 0; hx < 256; hx++) HEX.push((hx < 16 ? "0" : "") + hx.toString(16)
 
 // ---------------------------------------------------------------- compiler
 
-var LEVEL = 32
+var LEVEL = 33
 var MAX_NODES = 500
 var MAX_SCREEN_NODES = 1000
 var MAX_ASSET_BYTES = 2097152
@@ -4000,6 +4000,10 @@ var STORE_APP = "launcher:store"
 var STORE_ACTION = "appAction(…, \"" + STORE_APP + "\")"
 var WALLPAPER_FILE = "wallpaper \"…\" { }"
 ;[STORE_ACTION, WALLPAPER_FILE].forEach(function(k) { SINCE[k] = 32 })
+// owl 33: the phone's sensors, which a desktop has none of: how it's moved and shaken, what surrounds it, which way
+// it points, the steps walked today, and how fast it turns.
+;["android.acceleration", "android.environment", "android.compass", "android.steps", "steps", "android.motion.spin"]
+  .forEach(function(k) { SINCE[k] = 33 })
 // Traditional Chinese, as strings { } sets name it; a file without a zht set shows its zh one (owl 32).
 var TRADITIONAL_CHINESE = "zht"
 // The handlers where reading the clipboard, placing a call, sending a text or deleting calls can come from.
@@ -4043,10 +4047,11 @@ var HANDLER_KINDS = { onChange: ["Slider", "Input"], onSubmit: ["Input"], onDism
   onNavigate: ["Browser"], onTitle: ["Browser"], onProgress: ["Browser"] }
 var TRIGGER_PARAMS = { on: ["value", "old"] }
 var ANDROID = ["battery", "device", "media", "notifications", "volume", "system", "network", "power", "sim", "alarm", "modes",
-  "apps", "agents", "recent", "drawer", "modifiers", "speech", "location", "airpods", "calendar", "motion", "strip", "calls", "sms"]
+  "apps", "agents", "recent", "drawer", "modifiers", "speech", "location", "airpods", "calendar", "motion", "strip", "calls", "sms",
+  "acceleration", "environment", "compass", "steps"]
 // The android sources a widget asks Android's permission for, each with x("request") from a tap: never a press,
 // before the finger lifts, or a trigger, so a widget can't ask on its own.
-var ASKS = ["location", "calendar", "airpods", "volume", "calls", "sms"]
+var ASKS = ["location", "calendar", "airpods", "volume", "calls", "sms", "steps"]
 // What the store's review lists for a widget that reads or changes AirPods, from the source or airpods(...).
 var AIRPODS_COMMAND = "read and change the AirPods connected to the phone over Bluetooth, once you allow it"
 // AirPods' listening modes, as android.airpods' `mode` and `modes` name them.
@@ -4101,6 +4106,7 @@ var ACTION_WORDS = {
   speech: words(["start", "stop", "toggle", "cancel"], "speech takes start, stop, toggle, cancel; what's heard is in source x = android.speech"),
   latch: words(LATCHES, "latch takes ctrl, alt, shift, and optionally once, locked or off"),
   location: words(["request"], "location takes request; where the phone is is in source x = android.location"),
+  steps: words(["request"], "steps takes request; the steps are in source x = android.steps"),
   calendar: words(["request", "open"], "calendar takes request or open; the events are in source x = android.calendar", false, {
     request: [1, 1, "calendar(\"request\")"],
     open: [1, 2, "calendar(\"open\"), or calendar(\"open\", event)"]
@@ -4800,6 +4806,10 @@ Compiler.prototype = {
       if (e.name === "sms") this.commands.push(SMS_COMMAND)
       if (e.name === "airpods") this.commands.push(AIRPODS_COMMAND)
       if (e.name === "motion") this.commands.push("read how the phone is tilted while it shows")
+      if (e.name === "acceleration") this.commands.push("read how the phone is moved and shaken while it shows")
+      if (e.name === "compass") this.commands.push("read which way the phone points while it shows")
+      if (e.name === "steps") this.commands.push("read how many steps you walked today, once you allow it")
+      if (e.name === "environment") this.commands.push("read the phone's air pressure, light, temperature and humidity sensors while it shows")
       src.kind = "android." + e.name
       src.every = Math.max(every === null ? 60 : every, 1)
       src.timeout = 0
@@ -4953,10 +4963,17 @@ Compiler.prototype = {
     }
     var dictation = d.trigger === "on" && d.expr.k === "member" && d.expr.name === "final" && d.expr.e.k === "name"
       && this.speechSources().indexOf(d.expr.e.name) >= 0
+    this.watched = d.trigger === "on" ? this.androidSource(d.expr, this.root) : null
+    var action
+    try {
+      action = this.handler({ name: d.trigger, stmts: d.stmts, pos: d.pos }, this.root, TRIGGER_PARAMS[d.trigger] || [])
+    } finally {
+      this.watched = null
+    }
     return {
       kind: d.trigger,
       expr: expr,
-      action: this.handler({ name: d.trigger, stmts: d.stmts, pos: d.pos }, this.root, TRIGGER_PARAMS[d.trigger] || []),
+      action: action,
       pos: d.pos,
       // `on x first`: also for x's first value, with `old` null.
       first: !!d.first,
@@ -5580,6 +5597,18 @@ Compiler.prototype = {
     return this.speechNames
   },
 
+  // The android source e names, like android.motion, or null: also `value` and `old` in an `on` over one.
+  androidSource: function(e, scope) {
+    if (e.k !== "name") return null
+    for (var s = scope; s !== null; s = s.parent) {
+      if (s.names.slice(0, s.visible).indexOf(e.name) < 0) continue
+      var on = s.parent === this.root && s.names[0] === TRIGGER_PARAMS.on[0] && s.names[1] === TRIGGER_PARAMS.on[1]
+      return on ? this.watched || null : null
+    }
+    var d = this.ast.body.decls.filter(function(x) { return x.kind === "source" && x.name === e.name })[0]
+    return d && d.expr.k === "member" && d.expr.e.k === "name" && d.expr.e.name === "android" ? "android." + d.expr.name : null
+  },
+
   // The names of the sources that read android.<name>.
   androidSources: function(name) {
     return this.ast.body.decls.filter(function(d) {
@@ -5886,6 +5915,8 @@ Compiler.prototype = {
         var tn = this.text(e.name, e.pos).params.length
         this.fail("str." + e.name + " takes " + tn + " value" + (tn === 1 ? "" : "s") + ": str." + e.name + "(…)", e.pos)
       }
+      var android = this.androidSource(e.e, s)
+      if (android !== null) this.since(android + "." + e.name, e.pos)
       var o = this.ex(e.e, s)
       var name = e.name
       return this.fold([o], function(env) { return member(run(o, env), name) })

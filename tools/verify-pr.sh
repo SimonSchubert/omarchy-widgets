@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks a pull request's widgets, faces, apps and panels with this checkout's tools/owl.jar and
+# Checks a pull request's widgets, faces, apps, panels and wallpapers with this checkout's tools/owl.jar and
 # the levels in owl.txt. Nothing from the pull request is checked out or run: its
 # folders are read out of git as data into a scratch folder, and the checkers read
 # them there.
@@ -37,12 +37,12 @@ levels=$(sed 's/#.*//' owl.txt | awk 'NF >= 2')
 newest=$(echo "$levels" | sort -n | tail -1)
 oldest=$(echo "$levels" | awk '$2 == "supported" { print $1 }' | sort -n | head -1)
 
-# Every file the pull request touches, not only those under widgets/, faces/, apps/ and panels/.
+# Every file the pull request touches, not only those under widgets/, faces/, apps/, panels/ and wallpapers/.
 folders=""
 while read -r f; do
   case "$f" in
-    widgets/*/*/* | faces/*/*/* | apps/*/*/* | panels/*/*/*) ;;
-    *) trusted || fail "$f" "a pull request only changes files under widgets/<you>/<name>/, faces/<you>/<name>/, apps/<you>/<name>/ or panels/<you>/<name>/"; continue ;;
+    widgets/*/*/* | faces/*/*/* | apps/*/*/* | panels/*/*/* | wallpapers/*/*/*) ;;
+    *) trusted || fail "$f" "a pull request only changes files under widgets/<you>/<name>/, faces/<you>/<name>/, apps/<you>/<name>/, panels/<you>/<name>/ or wallpapers/<you>/<name>/"; continue ;;
   esac
   top=$(echo "$f" | cut -d/ -f1)
   author=$(echo "$f" | cut -d/ -f2)
@@ -52,7 +52,7 @@ while read -r f; do
   folders="$folders $(echo "$f" | cut -d/ -f1-3)"
 done < <(git diff --name-only --no-renames "$base" "$head")
 
-# The whole folder of each widget, face, app or panel it touches, as it would be after the merge.
+# The whole folder of each widget, face, app, panel or wallpaper it touches, as it would be after the merge.
 owls=""
 apps=""
 for dir in $(echo "$folders" | tr ' ' '\n' | sort -u); do
@@ -67,6 +67,8 @@ for dir in $(echo "$folders" | tr ' ' '\n' | sort -u); do
     faces/*) kind=face ;;
     # A panel is installed as market-panel-<author>-<name>.owl too.
     panels/*) kind=panel ;;
+    # And a wallpaper as market-wallpaper-<author>-<name>.owl.
+    wallpapers/*) kind=wallpaper ;;
     *) kind=widget ;;
   esac
   while read -r mode type _ path; do
@@ -74,11 +76,13 @@ for dir in $(echo "$folders" | tr ' ' '\n' | sort -u); do
       */$kind.owl|*/preview.png|*/README.md|*/previews/*.webp) ;;
       # An app's, a face's or a widget's other screens: what to draw, and their pictures in each theme.
       */screens.txt|*/screens/[0-9]*/*.webp) ;;
+      # What it goes with: the store offers to install them together.
+      */with.txt) ;;
       # A face's other pages.
       faces/*/page-[2-9].owl|faces/*/page-[1-9][0-9].owl) ;;
-      faces/*) fail "$path" "a face folder holds only face.owl, page-2.owl, page-3.owl, ..., preview.png, README.md, previews/<theme>.webp, screens.txt and screens/<n>/<theme>.webp"; continue ;;
-      apps/*) fail "$path" "an app folder holds only app.owl, preview.png, README.md, previews/<theme>.webp, screens.txt and screens/<n>/<theme>.webp"; continue ;;
-      *) fail "$path" "a $kind folder holds only $kind.owl, preview.png, README.md, previews/<theme>.webp, screens.txt and screens/<n>/<theme>.webp"; continue ;;
+      faces/*) fail "$path" "a face folder holds only face.owl, page-2.owl, page-3.owl, ..., preview.png, README.md, previews/<theme>.webp, screens.txt, screens/<n>/<theme>.webp and with.txt"; continue ;;
+      apps/*) fail "$path" "an app folder holds only app.owl, preview.png, README.md, previews/<theme>.webp, screens.txt, screens/<n>/<theme>.webp and with.txt"; continue ;;
+      *) fail "$path" "a $kind folder holds only $kind.owl, preview.png, README.md, previews/<theme>.webp, screens.txt, screens/<n>/<theme>.webp and with.txt"; continue ;;
     esac
     # Symlinks and submodules would publish whatever they point at.
     if [ "$type" != blob ] || [ "$mode" != 100644 ]; then
@@ -96,7 +100,7 @@ for dir in $(echo "$folders" | tr ' ' '\n' | sort -u); do
       *.webp)
         [ "$size" -le 102400 ] || fail "$path" "a themed preview is over 100 KB"
         case "$magic" in RIFF*WEBP) ;; *) fail "$path" "$(basename "$path") isn't a WebP image" ;; esac ;;
-      */widget.owl | */face.owl | */app.owl | */panel.owl | faces/*/page-*.owl)
+      */widget.owl | */face.owl | */app.owl | */panel.owl | */wallpaper.owl | faces/*/page-*.owl)
         case "$path" in apps/*) apps="$apps $path" ;; *) owls="$owls $path" ;; esac
         if git cat-file -e "$base:$path" 2>/dev/null; then
           mkdir -p "$out/base/$(dirname "$path")"

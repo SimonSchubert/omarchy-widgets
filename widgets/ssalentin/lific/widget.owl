@@ -1,0 +1,501 @@
+widget "Lific" {
+  meta { owl: 29; description: "German agenda for self-hosted Lific. Plan, search and complete tasks. Replace the server hostname in the file before connecting."; version: "1.0.0"; license: "MIT"; category: "productivity" }
+  // Replace every lific.example.invalid with your Lific hostname (no scheme or path).
+  // OWL binds encrypted credentials to literal HTTPS hosts. Never paste the key here.
+  // Local edits to the hostname must be reapplied after a store update.
+  size: 6x7
+  minSize: 4x3
+  padding: 10
+  state token = null secret
+  state account = "me" persist
+  let host = "lific.example.invalid"
+  let configured = !endsWith(host,".invalid")
+  state settings = false
+  state selected = ""
+  state tab = "Offen"
+  state project = "Alle"
+  state query = ""
+  state sorting = "Termin"
+  state pending = null
+  state reply = 0
+  state undo = null
+  state message = ""
+
+  source now = clock every 1m
+  source todos = http(token == null ? null : "https://lific.example.invalid/api/issues?assignee=${enc(account)}&status=todo&limit=500", {Authorization: "Bearer ${token}"}) every 2m json status
+  source activeList = http(token == null ? null : "https://lific.example.invalid/api/issues?assignee=${enc(account)}&status=active&limit=500", {Authorization: "Bearer ${token}"}) every 2m json status
+  source backlog = http(token == null ? null : "https://lific.example.invalid/api/issues?assignee=${enc(account)}&status=backlog&limit=500", {Authorization: "Bearer ${token}"}) every 2m json status
+  source completed = http(token == null || tab != "Erledigt" ? null : "https://lific.example.invalid/api/issues?assignee=${enc(account)}&status=done&order_by=updated&order=desc&limit=100", {Authorization: "Bearer ${token}"}) every 2m json status
+  state stars = [] persist
+  state mode = "Agenda"
+  state day = ""
+  state editing = false
+  state original = null
+  state draft = ""
+  state notes = ""
+  state chosenProject = ""
+  state deadline = ""
+  state priority = "none"
+  state phase = "todo"
+  state week = 0
+  state lastGood = []
+  state lastSync = null
+  source directory = http(token == null ? null : "https://lific.example.invalid/api/projects", {Authorization: "Bearer ${token}"}) every 15m json status
+  let offline = token == null
+  let ready = !offline && todos.ok && activeList.ok && backlog.ok
+  let problem = [todos,activeList,backlog].find(x => x.ok == false)
+  let info = !configured ? "Einrichten" : offline ? "Verbinden" : ready ? "↻" : problem == null ? "Lädt …" : problem.code == 401 ? "Schlüssel prüfen" : "Offline"
+  let today = parseTime(fmtTime(now,"yyyy-MM-dd"),"yyyy-MM-dd")
+  // Start at noon so daylight saving changes cannot shift a calendar day.
+  on today { day = "" }
+  let dates = range(7).map(i => fmtTime(today + 43200 + i * 86400,"yyyy-MM-dd"))
+  let calendar = range(7).map(i => fmtTime(today + 43200 + (week * 7 + i) * 86400,"yyyy-MM-dd"))
+  let levels = ["urgent","high","medium","low","none"]
+  let names = ["Dringend","Hoch","Mittel","Niedrig","Keine"]
+  let phases = {todo:"Offen",active:"In Arbeit",backlog:"Backlog",done:"Erledigt"}
+  let live = ready ? activeList.out + todos.out + backlog.out : []
+  on live first { if ready { lastGood = value; lastSync = now } }
+  // A read-only local example until the owner sets a host. No API credentials or requests.
+  let demo = [
+    {identifier:"PLAN-8",title:"Entwurf für die Ausstellung prüfen",status:"active",priority:"high",target_date:dates[0]},
+    {identifier:"HOME-3",title:"Fahrrad zur Inspektion bringen",status:"todo",priority:"medium",target_date:dates[0]},
+    {identifier:"PLAN-9",title:"Farben für das Plakat auswählen",status:"todo",priority:"low",target_date:dates[1]},
+    {identifier:"HOME-5",title:"Bücher zurückgeben",status:"todo",priority:"none",target_date:dates[1]},
+    {identifier:"TRIP-2",title:"Zugverbindung prüfen",status:"todo",priority:"high",target_date:dates[4]}
+  ]
+  let pool = !configured ? demo : offline ? [] : ready ? live : problem.code == 401 || problem.code == 403 ? [] : lastGood
+  let raw = tab == "Erledigt" && ready && completed.ok ? pool + completed.out : pool
+  let tasks = raw.map(t => {item:t,key:t.identifier,group:split(t.identifier,"-")[0],due:parseTime(t.target_date,"yyyy-MM-dd") ?? 9999999999,rank:indexOf(levels,t.priority),star:contains(stars,t.identifier)})
+  let openTasks = tasks.filter(t => t.item.status != "done").sortBy(t => t.due + t.rank * 60)
+  let due = openTasks.filter(t => t.due <= today)
+  let focus = openTasks.filter(t => t.star)
+  let urgent = openTasks.filter(t => t.rank <= 1).sortBy(t => t.rank * 10000000000 + t.due)
+  let agenda = day != "" ? openTasks.filter(t => t.item.target_date == day) : mode == "Fokus" ? focus : mode == "Wichtig" ? urgent : openTasks
+  let projects = ["Alle"] + unique(tasks.map(t => t.group)).sort()
+  let choices = directory.ok && !offline ? directory.out.filter(p => p.identifier && p.id) : []
+  let current = choices.find(p => p.identifier == chosenProject)
+  let needle = lower(trim(query))
+  let searched = tasks.filter(t => (project == "Alle" || t.group == project) && (needle == "" || words(needle).all(w => contains(lower(t.key + " " + t.item.title + " " + (t.item.description ?? "")),w))))
+  let shown = searched.filter(t => tab == "Erledigt" ? t.item.status == "done" : t.item.status != "done" && (tab == "Offen" || (tab == "Heute" && t.due <= today) || (tab == "Fokus" && t.star) || (tab == "Wichtig" && t.rank <= 1) || (tab == "Geplant" && t.due > today && t.item.target_date) || (tab == "Ohne Termin" && !t.item.target_date) || (tab == "In Arbeit" && t.item.status == "active") || (tab == "Backlog" && t.item.status == "backlog")))
+  let results = tab == "Erledigt" ? shown : shown.sortBy(t => sorting == "Termin" ? t.due + t.rank * 60 : t.rank * 10000000000 + t.due)
+  let detail = tasks.find(t => t.key == selected)
+  let subtle = mix(foreground,background,0.32)
+  let validDate = deadline == "" || fmtTime(parseTime(deadline,"yyyy-MM-dd"),"yyyy-MM-dd") == deadline
+  let canSave = ready && pending == null && trim(draft) != "" && validDate && (original != null || current != null)
+  source comments = http(!editing && token != null && ready && detail.item.id != null && !settings ? "https://lific.example.invalid/api/issues/${int(detail.item.id)}/comments?order=desc&limit=50" : null, {Authorization: "Bearer ${token}"}) every 2m json status
+
+  // Keep the original revision for edits even if a refresh arrives while typing.
+  when pending != null && configured && token != null {
+    reply = 0
+    if pending.kind == "new" {
+      reply = post("https://lific.example.invalid/api/issues",pending.body,{Authorization: "Bearer ${token}"})
+    } else {
+      let fields = pending.kind == "edit" ? pending.body : {status:pending.next}
+      reply = post("https://lific.example.invalid/api/issues/${int(pending.id)}",merge(fields,{expected_seq:pending.seq}),{Authorization: "Bearer ${token}"},method:"PUT")
+    }
+  }
+  on reply {
+    if value.code != null && pending != null {
+      undo = null
+      if value.ok && value.out.id != null && (pending.kind != null || value.out.status == pending.next) {
+        if pending.kind != null {
+          message = value.out.identifier + (pending.kind == "new" ? " angelegt" : " gespeichert")
+          editing = false
+          draft = ""
+          notes = ""
+          original = null
+        } else {
+          message = pending.key + (pending.next == "done" ? " erledigt" : " wieder offen")
+          if pending.next == "done" && value.out.seq != null {
+            undo = {id:pending.id,key:pending.key,seq:value.out.seq,next:pending.before,before:"done"}
+          }
+        }
+        if selected == pending.key { selected = "" }
+        haptic("light")
+      } else {
+        message = value.code == 409 ? "Geändert – bitte neu öffnen" : value.code == 403 ? "Schreibrecht fehlt" : value.code == 400 || value.code == 422 ? "Eingaben prüfen" : "Status unklar – Liste prüfen"
+        refresh()
+      }
+      pending = null
+    }
+  }
+  component Notice() {
+    Row {
+      fill: width
+      background: alpha(accent,0.12)
+      radius: 12
+      padding: [10,8]
+      Text { text: pending != null ? "Speichere …" : message; font: sans; fontSize: 13; weight: 1 }
+      if pending == null {
+        if undo != null && ready {
+          Text { text: "Rückgängig"; color: accent; bold: true; font: sans; onTap: { if ready { pending = undo } } }
+        }
+        Text { text: "×"; fontSize: 19; onTap: { message = ""; undo = null } }
+      }
+    }
+  }
+
+  component Add(home = false) {
+    Text {
+      text: "+"; font: sans; fontSize: 26; bold: true; color: background
+      background: accent; radius: 15; width: 42; padding: [0,4]; align: center
+      onTap: {
+        if !ready { settings = true }
+        else if pending == null {
+          settings = false
+          selected = ""
+          editing = true
+          original = null
+          draft = ""
+          notes = ""
+          week = 0
+          deadline = home && day != "" ? day : dates[0]
+          phase = "todo"
+          priority = "none"
+          chosenProject = !home && project != "Alle" ? project : ""
+        }
+        if home { screen() }
+      }
+    }
+  }
+  component Week(picker = false) {
+    Row {
+      gap: 4
+      for d in (picker ? calendar : dates) {
+        let stamp = parseTime(d,"yyyy-MM-dd")
+        let active = picker ? deadline == d : day == d
+        let amount = openTasks.count(t => t.item.target_date == d)
+        Column {
+          weight: 1
+          align: center
+          padding: [0,6]
+          gap: 3
+          radius: 13
+          background: active ? accent : d == dates[0] ? alpha(accent,0.16) : surface
+          onTap: {
+            if picker { deadline = d }
+            else { day = day == d ? "" : d; mode = "Agenda" }
+            haptic("light")
+          }
+          Text { text: fmtTime(stamp,"EE").take(2); align: center; font: sans; fontSize: 11; color: active ? background : d == dates[0] ? accent : subtle }
+          Text { text: fmtTime(stamp,"d"); align: center; font: sans; fontSize: 18; bold: true; color: active ? background : d == dates[0] ? accent : foreground }
+          Row {
+            gap: 2
+            justify: center
+            height: 5
+            for dot in range(min(amount,4)) { Box { width: 4; height: 4; radius: 2; background: active ? background : accent } }
+          }
+        }
+      }
+    }
+  }
+
+  component Task(entry,compact = false,heading = false,byRank = false) {
+    let issue = entry.item
+    let tint = entry.rank == 0 ? red : entry.rank == 1 ? orange : entry.rank == 2 ? blue : mix(muted,foreground,0.35)
+    let finished = issue.status == "done"
+    let late = entry.due < today && !finished
+    let dateLabel = !issue.target_date ? "Ohne Termin" : issue.target_date == dates[0] ? "Heute" : issue.target_date == dates[1] ? "Morgen" : fmtTime(entry.due,"EEE, d. MMM")
+    let hue = entry.group == projects[1] ? mix(cyan,foreground,0.24) : entry.group == projects[2] ? mix(green,foreground,0.24) : entry.group == projects[3] ? mix(blue,foreground,0.24) : accent
+    Column {
+      gap: 0
+      if heading {
+        Row {
+          padding: [4,10,4,4]
+          Text { text: byRank ? (["Dringend","Hohe Priorität","Mittlere Priorität","Niedrige Priorität","Ohne Priorität"][entry.rank]) : late ? "Überfällig" : dateLabel; font: sans; fontSize: 15; bold: true; color: byRank ? tint : late ? red : entry.due == today ? accent : foreground }
+          Box { height: 1; weight: 1; background: alpha(foreground,0.16) }
+          if !byRank && issue.target_date && !late && entry.due <= today + 90000 { Text { text: fmtTime(entry.due,"dd.MM.yy"); font: sans; fontSize: 12; color: subtle } }
+        }
+      }
+      Row {
+        gap: 2
+        align: center
+        fill: width
+        Box {
+          width: 42; height: 48; align: center
+          onTap: {
+            if !ready { settings = true; if compact { screen() } }
+            else if pending == null && issue.id != null {
+              pending = {id:issue.id,seq:issue.seq,key:entry.key,before:issue.status,next:finished ? "todo" : "done"}
+            }
+          }
+          Box {
+            width: 22; height: 22; radius: 11; border: 2
+            borderColor: finished ? green : tint
+            background: alpha(finished ? green : tint,0.09)
+            Text { text: pending.key == entry.key ? "…" : finished ? "✓" : ""; color: green; align: center; fontSize: 14 }
+          }
+        }
+        Column {
+          weight: 1; padding: [0,8]; gap: 4
+          onTap: { selected = entry.key; editing = false; settings = false; if compact { screen() } }
+          Text { text: issue.title; font: sans; fontSize: compact ? 15 : 17; fontWeight: 500; maxLines: compact ? 2 : 5 }
+          Row {
+            gap: 7
+            Text { text: entry.key; font: sans; fontSize: 11; bold: true; color: hue; padding: [5,1]; background: alpha(hue,0.11); radius: 4 }
+            if issue.status == "active" || issue.status == "backlog" { Text { text: phases[issue.status]; font: sans; fontSize: 12; color: subtle } }
+            if !byRank && entry.rank < 2 { Text { text: names[entry.rank]; font: sans; color: tint; fontSize: 12 } }
+            if late || byRank || finished { Text { text: dateLabel; color: late ? red : subtle; font: sans; fontSize: 12; maxLines: 1; weight: 1 } }
+          }
+        }
+        if !finished {
+          Text {
+            text: entry.star ? "★" : "☆"; color: entry.star ? accent : alpha(subtle,0.72); fontSize: 21; font: sans
+            padding: [8,11]
+            onTap: { stars = entry.star ? stars.filter(k => k != entry.key) : stars + [entry.key]; haptic("light") }
+          }
+        }
+      }
+    }
+  }
+  onTap: { selected = ""; settings = false; editing = false; screen() }
+  Column {
+    gap: 5
+    Row {
+      gap: 6
+      Column {
+        weight: 1; gap: 1
+        Text { text: "LIFIC   /   " + upper(fmtTime(now,"MMMM yyyy")); font: sans; bold: true; letterSpacing: 1.3; fontSize: 11; color: accent; maxLines: 1 }
+        Text { text: "Meine Aufgaben"; font: sans; fontSize: tileWidth < 320 ? 18 : 23; bold: true; maxLines: 1 }
+      }
+      Text { text: info; color: ready ? subtle : accent; font: sans; fontSize: ready ? 24 : 12; padding: [7,6]; onTap: { if ready { refresh(); haptic("light") } else { settings = true; screen() } } }
+      Add { home: true }
+    }
+    if !ready { Text { text: !configured ? "Demo · Server einrichten, um eigene Aufgaben zu sehen" : offline ? "Konto verbinden" : lastSync != null ? "Offline · Stand " + fmtTime(lastSync,"dd.MM. HH:mm") : info; font: sans; fontSize: 12; color: subtle } }
+    if tileHeight > 350 && tileWidth > 295 { Week {} }
+    Row {
+      scroll: true; gap: 5
+      for m in ["Agenda","Fokus","Wichtig"] {
+        let picked = mode == m && day == ""
+        Text {
+          text: m + "  " + (m == "Agenda" ? len(openTasks) : m == "Fokus" ? len(focus) : len(urgent))
+          background: picked ? alpha(accent,0.16) : transparent; color: picked ? accent : subtle
+          font: sans; fontSize: 13; bold: true; radius: 10; padding: [10,8]
+          onTap: { mode = m; day = "" }
+        }
+      }
+    }
+    Column {
+      weight: 1; lazy: true; gap: 0; onPull: refresh()
+      for t,i in agenda key t.key {
+        Task { entry: t; compact: true; heading: i == 0 || (mode == "Wichtig" ? agenda[i-1].rank != t.rank : max(today,agenda[i-1].due) != max(today,t.due)); byRank: mode == "Wichtig" }
+      }
+      if !len(agenda) { Text { text: !ready && !len(openTasks) ? info : day != "" ? "An diesem Tag ist nichts fällig." : mode == "Fokus" ? "Tippe auf ☆, um Aufgaben hier zu sammeln." : mode == "Wichtig" ? "Keine hohe oder dringende Priorität." : "Alles erledigt!"; font: sans; padding: 12; color: subtle } }
+    }
+    if pending != null || message != "" { Notice {} } else {
+      Row {
+        background: surface; radius: 12; padding: [10,9]
+        Text { text: "${len(due)} bis heute"; font: sans; color: accent; bold: true; fontSize: 14; weight: 1; onTap: { selected = ""; editing = false; settings = false; tab = "Heute"; query = ""; project = "Alle"; screen() } }
+        Text { text: "Alle durchsuchen  →"; font: sans; fontSize: 14; color: foreground; bold: true; onTap: { selected = ""; editing = false; settings = false; tab = "Offen"; query = ""; project = "Alle"; screen() } }
+      }
+    }
+  }
+
+  component Editor() {
+    Column {
+      scroll: true; weight: 1; gap: 12
+      Row {
+        Text { text: original == null ? "Neue Aufgabe" : original.identifier; font: sans; fontSize: 23; bold: true; weight: 1 }
+        Text { text: "Abbrechen"; font: sans; color: subtle; padding: 8; onTap: { if pending == null { editing = false; original = null; draft = ""; notes = "" } } }
+      }
+      Input { text: draft; placeholder: "Was ist zu tun?"; lines: 3; font: sans; fontSize: 19; focus: true; onChange: draft = value }
+      Input { text: notes; placeholder: "Beschreibung"; lines: 5; font: sans; onChange: notes = value }
+      if original == null {
+        Text { text: "Projekt  ·  für ${account == "me" ? "mich" : "@" + account}"; font: sans; bold: true }
+        Flow {
+          gap: 6
+          for p in choices {
+            Text { text: p.identifier; font: sans; bold: true; padding: [12,9]; radius: 9; background: chosenProject == p.identifier ? accent : surface; color: chosenProject == p.identifier ? background : foreground; onTap: chosenProject = p.identifier }
+          }
+        }
+        if current != null { Text { text: current.name; font: sans; color: subtle } }
+        if !len(choices) { Text { text: directory == null ? "Lade Projekte …" : "Projekte neu laden"; color: accent; onTap: refresh() } }
+      }
+      Row {
+        Text { text: "Termin"; font: sans; bold: true; weight: 1 }
+        Text { text: "Ohne Termin"; color: deadline == "" ? accent : subtle; font: sans; padding: 6; onTap: deadline = "" }
+      }
+      Row {
+        Text { text: "‹"; fontSize: 24; padding: [10,0]; onTap: week = week - 1 }
+        Text { text: fmtTime(parseTime(calendar[0],"yyyy-MM-dd"),"dd.MM.") + " – " + fmtTime(parseTime(calendar[6],"yyyy-MM-dd"),"dd.MM.yyyy"); font: sans; weight: 1; align: center; onTap: week = 0 }
+        Text { text: "›"; fontSize: 24; padding: [10,0]; onTap: week = week + 1 }
+      }
+      Week { picker: true }
+      Input { text: deadline; placeholder: "JJJJ-MM-TT"; font: sans; onChange: deadline = trim(value) }
+      if !validDate { Text { text: "Datum bitte als JJJJ-MM-TT eingeben."; color: red; font: sans } }
+      Text { text: "Priorität"; font: sans; bold: true }
+      Flow {
+        gap: 5
+        for level,i in levels {
+          Text { text: names[i]; padding: [10,9]; font: sans; fontSize: 14; radius: 10; background: level == priority ? accent : surface; color: level == priority ? background : foreground; onTap: priority = level }
+        }
+      }
+      Text { text: "Status"; font: sans; bold: true }
+      Flow {
+        gap: 5
+        for k in ["todo","active","backlog"] {
+          Text { text: phases[k]; padding: [12,9]; font: sans; radius: 10; background: phase == k ? accent : surface; color: phase == k ? background : foreground; onTap: phase = k }
+        }
+      }
+    }
+    Text {
+      text: !ready ? "Verbindung prüfen" : original == null && current == null ? "Projekt wählen" : original == null ? "Aufgabe anlegen" : "Änderungen speichern"
+      align: center; font: sans; bold: true; padding: 14; radius: 14
+      background: canSave ? accent : surface; color: canSave ? background : subtle
+      onTap: {
+        if canSave {
+          let base = {title:trim(draft),description:notes,status:phase,priority:priority}
+          let fields = deadline != "" ? merge(base,{target_date:deadline}) : original != null && original.target_date ? merge(base,{target_date:null}) : base
+          if original == null {
+            pending = {kind:"new",body:merge(fields,{project_id:current.id,assignees:[account]})}
+          } else {
+            pending = {kind:"edit",key:original.identifier,id:original.id,seq:original.seq,body:fields}
+          }
+        }
+      }
+    }
+  }
+  screen {
+    title: "Lific"
+    Column {
+      padding: [14,6]
+      gap: 12
+      if settings {
+        Column {
+          scroll: true
+          gap: 16
+          Text { text: "←  Meine Aufgaben"; color: accent; onTap: settings = false }
+          Text { text: "Lific verbinden"; font: sans; fontSize: 26; bold: true }
+          if !configured {
+            Text { text: "Demo mit Beispieldaten"; font: sans; color: accent }
+            Text { text: "Öffne die Widget-Datei im Editor. Ersetze überall den unten stehenden Platzhalter durch den Hostnamen deiner Lific-Instanz ohne https:// und ohne Pfad."; font: sans }
+            Text { text: host; color: accent }
+            Text { text: "Speichere die Datei und öffne diese Ansicht erneut. Gib den Schlüssel nur im Eingabefeld ein. Nach einem Store-Update musst du den Server erneut eintragen."; font: sans }
+          } else { if offline || !ready {
+            Text { text: host; color: accent }
+            Text { text: "Bei einem persönlichen Schlüssel bleibt die Zuordnung auf me. Bei einem Agentenschlüssel trage deinen Lific-Benutzernamen ein und bestätige mit Enter."; font: sans }
+            Input { text: account; placeholder: "me"; onSubmit: { if offline { account = trim(value) == "" ? "me" : trim(value) } } }
+            Text { text: "Erstelle in Lific unter Settings → Account → Agents einen API-Schlüssel mit Zugriff auf deine Projekte. Zum Abhaken brauchst du Schreibrechte."; font: sans }
+            Button { text: "Lific öffnen ↗"; onTap: url("https://lific.example.invalid/") }
+            Input { placeholder: "API-Schlüssel einfügen und Enter drücken"; password: true; clear: true; onSubmit: { if trim(value) != "" { token = trim(value) } } }
+            Text { text: "Der Schlüssel bleibt verschlüsselt auf diesem Gerät."; font: sans; style: muted }
+          }
+          }
+          if !offline {
+            Text { text: ready ? "Verbunden · ${len(openTasks)} offen" : info; color: ready ? green : orange }
+            Button { text: "Neu laden"; onTap: refresh() }
+            if pending == null {
+              Button { text: "Abmelden"; onTap: { lastGood = []; lastSync = null; stars = []; account = "me"; editing = false; original = null; notes = ""; draft = ""; token = null; selected = ""; message = ""; undo = null; reply = 0; tab = "Offen"; project = "Alle"; query = "" } }
+            }
+          }
+        }
+      } else {
+        if pending != null || message != "" { Notice {} }
+        if editing { Editor {} } else {
+        if detail != null {
+          Column {
+            scroll: true
+            gap: 14
+            Text { text: "←  Zur Liste"; color: accent; padding: [0,8]; onTap: selected = "" }
+            Row {
+              Text { text: detail.key; font: sans; bold: true; color: accent; padding: [9,5]; radius: 7; background: alpha(accent,0.14) }
+              Text { text: names[detail.rank] + (detail.rank == 4 ? " Priorität" : ""); font: sans; color: subtle; weight: 1 }
+              if detail.item.status != "done" {
+                Text {
+                  text: detail.star ? "★  Im Fokus" : "☆  Fokus"; font: sans; color: detail.star ? accent : subtle; padding: 8
+                  onTap: { stars = detail.star ? stars.filter(k => k != detail.key) : stars + [detail.key]; haptic("light") }
+                }
+              }
+            }
+            Text { text: detail.item.title; font: sans; fontSize: 23; bold: true }
+            Text { text: (detail.item.target_date ? fmtTime(detail.due,"EEE, dd.MM.yyyy") : "Kein Termin") + "   ·   " + (phases[detail.item.status] ?? detail.item.status); font: sans; color: accent }
+            Text {
+              align: center; padding: 14; radius: 14; font: sans; bold: true
+              background: accent; color: background
+              text: !ready ? "Zum Abhaken verbinden" : detail.item.status == "done" ? "Wieder öffnen" : "✓  Erledigen"
+              onTap: {
+                if !ready { settings = true }
+                else if ready && pending == null {
+                  pending = {id:detail.item.id,seq:detail.item.seq,key:detail.key,before:detail.item.status,next:detail.item.status == "done" ? "todo" : "done"}
+                }
+              }
+            }
+            if ready && detail.item.status != "done" {
+              Text {
+                text: "Bearbeiten und planen  →"; padding: 12; radius: 12; background: surface; color: accent; font: sans; bold: true
+                onTap: {
+                  if pending == null {
+                    original = detail.item
+                    draft = original.title
+                    notes = original.description ?? ""
+                    priority = original.priority ?? "none"
+                    phase = original.status
+                    deadline = original.target_date ?? ""
+                    week = deadline == "" ? 0 : floor(round((detail.due - today)/86400)/7)
+                    editing = true
+                  }
+                }
+              }
+            }
+            if detail.item.description { Text { text: detail.item.description; font: sans; fontSize: 16 } }
+            if ready {
+              Text { text: "Kommentare"; bold: true; font: sans }
+              if !comments.ok || !len(comments.out) { Text { text: comments == null ? "Lädt …" : comments.ok ? "Noch keine Kommentare" : "Kommentare nicht verfügbar"; style: muted } }
+              for c in (comments.ok ? comments.out : []) {
+                Column {
+                  background: surface
+                  radius: 12
+                  padding: 12
+                  Text { text: (c.author_username ?? c.author ?? "") + "  " + fmtTime(parseTime(c.created_at),"dd.MM.yy"); style: muted }
+                  Text { text: c.content; font: sans }
+                }
+              }
+            }
+            if ready { Button { text: "In Lific öffnen ↗"; onTap: url("https://lific.example.invalid/${enc(detail.group)}/issues/${enc(detail.key)}") } }
+          }
+        } else {
+          Row {
+            Text { text: "Meine Aufgaben"; font: sans; fontSize: 24; bold: true; weight: 1 }
+            Text { text: ready ? "Konto" : info; color: accent; font: sans; padding: [6,10]; onTap: settings = true }
+            Add {}
+          }
+          if !configured { Text { text: "Demo · Beispieldaten"; color: accent; onTap: settings = true } }
+          if !ready && !offline { Text { text: "Verbindung prüfen · Änderungen pausiert"; font: sans; color: orange; onTap: settings = true } }
+          Input { text: query; placeholder: "Titel, Kürzel oder Beschreibung suchen"; font: sans; onChange: query = value }
+          Row {
+            scroll: true
+            gap: 6
+            for name in ["Offen","Heute","Fokus","Wichtig","Geplant","Ohne Termin","In Arbeit","Backlog","Erledigt"] {
+              Text { text: name; font: sans; bold: true; fontSize: 14; padding: [13,9]; radius: 20; background: tab == name ? accent : surface; color: tab == name ? background : foreground; onTap: tab = name }
+            }
+          }
+          Row {
+            scroll: true
+            for p in projects {
+              Text { text: p; fontSize: 13; padding: [9,6]; color: project == p ? accent : subtle; bold: true; onTap: project = p }
+            }
+          }
+          Row {
+            Text { text: "${len(results)} Treffer"; font: sans; color: subtle; weight: 1 }
+            if query != "" || project != "Alle" || tab != "Offen" { Text { text: "Zurücksetzen"; font: sans; color: accent; fontSize: 13; onTap: { query = ""; project = "Alle"; tab = "Offen" } } }
+            if tab == "Erledigt" && ready { Text { text: "Letzte 100"; style: muted } }
+            if tab != "Erledigt" { Text { text: "↕  " + sorting; color: accent; font: sans; padding: 6; onTap: sorting = sorting == "Termin" ? "Priorität" : "Termin" } }
+          }
+          Column {
+            lazy: true
+            weight: 1
+            gap: 2
+            onPull: refresh()
+            if !len(results) {
+              Text { text: offline && tab == "Erledigt" ? "Bitte zuerst verbinden" : !offline && !ready ? info : tab == "Erledigt" && !completed.ok ? (completed == null ? "Lädt …" : "Verlauf nicht verfügbar") : tab == "Heute" && !query ? "Heute ist nichts mehr fällig." : "Keine passenden Aufgaben"; font: sans; padding: 16; color: subtle }
+            }
+            for t,i in results key t.key {
+              Task { entry: t; byRank: sorting == "Priorität"; heading: tab != "Erledigt" && (i == 0 || (sorting == "Priorität" ? results[i-1].rank != t.rank : max(today,results[i-1].due) != max(today,t.due))) }
+            }
+          }
+        }
+        }
+      }
+    }
+  }
+}

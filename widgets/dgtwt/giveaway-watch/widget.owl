@@ -1,0 +1,164 @@
+widget "giveaway watch" {
+  size: 6x3
+  minSize: 3x3
+  meta { owl: 17; description: "Current and announced Epic Games giveaways, with artwork and claim deadlines. Only temporarily free games."; version: "1.0.1"; license: "MIT"; category: "games" }
+  requires { pacman: ["python", "ca-certificates"] }
+
+  // Epic's official giveaway feed. A promotion's percentage is the percentage
+  // of the price LEFT to pay: 0 is free.
+  // Keep a separate cache; the Steam widget and its data are independent.
+  state country = "US" persist
+  let py = """
+import datetime, json, os, re, sys, time, urllib.parse, urllib.request
+
+country = sys.argv[1].strip().upper()
+if not re.fullmatch(r"[A-Z]{2}", country):
+    print(json.dumps({"events": [], "error": "Enter a two-letter store country, e.g. US or ES."}))
+    sys.exit(0)
+cache = os.path.expanduser("~/.cache/epic-games-giveaways-" + country + ".json")
+try:
+    with open(cache) as f: old = json.load(f)
+except Exception:
+    old = {"events": []}
+
+def stamp(value):
+    return int(datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+def giveaways(elements, now):
+    events = {}
+    for game in elements:
+        price = (game.get("price") or {}).get("totalPrice") or {}
+        regular_game = game.get("offerType") in ("BASE_GAME", "BUNDLE") and price.get("originalPrice", 0) > 0
+        # Epic lists holiday vault giveaways as zero-price OTHERS offers.
+        vault_giveaway = (
+            game.get("offerType") == "OTHERS"
+            and price.get("originalPrice") == price.get("discountPrice") == 0
+            and any(category.get("path") == "freegames" for category in game.get("categories") or [])
+        )
+        if not (regular_game or vault_giveaway): continue
+        promotions = game.get("promotions") or {}
+        mappings = (game.get("catalogNs") or {}).get("mappings") or []
+        slug = next((m["pageSlug"] for m in mappings if m.get("pageSlug") and m.get("pageType") == "productHome"), None)
+        slug = slug or game.get("productSlug")
+        link = "https://store.epicgames.com/free-games"
+        if slug and slug != "[]":
+            slug = slug.removesuffix("/home")
+            link = "https://store.epicgames.com/en-US/p/" + urllib.parse.quote(slug, safe="/")
+        images = game.get("keyImages") or []
+        image = None
+        for kind in ("OfferImageWide", "DieselStoreFrontWide", "Thumbnail", "OfferImageTall"):
+            image = next((i["url"].removeprefix("https://cdn1.epicgames.com/") for i in images if i.get("type") == kind and i.get("url", "").startswith("https://cdn1.epicgames.com/")), None)
+            if image: break
+        for group in ("promotionalOffers", "upcomingPromotionalOffers"):
+            for block in promotions.get(group) or []:
+                for offer in block.get("promotionalOffers") or []:
+                    setting = offer.get("discountSetting") or {}
+                    if setting.get("discountType") != "PERCENTAGE" or setting.get("discountPercentage") != 0: continue
+                    try:
+                        start, end = stamp(offer["startDate"]), stamp(offer["endDate"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if end <= now or end <= start: continue
+                    # A running offer must also be free at checkout. Future
+                    # offers still show their normal price before they start.
+                    if start <= now and price.get("discountPrice") != 0: continue
+                    key = str(game.get("id") or game["title"]) + ":" + str(start)
+                    events[key] = {"id": key, "name": game["title"], "start": start, "end": end, "img": image, "url": link}
+    return sorted(events.values(), key=lambda e: (e["start"], e["name"]))
+
+try:
+    query = urllib.parse.urlencode({"locale": "en-US", "country": country, "allowCountries": country})
+    request = urllib.request.Request("https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?" + query, headers={"User-Agent": "giveaway-watch-widget"})
+    with urllib.request.urlopen(request, timeout=25) as response:
+        raw = json.load(response)
+    now = time.time()
+    events = giveaways(raw["data"]["Catalog"]["searchStore"]["elements"], now)
+    out = {"events": events, "at": int(now)}
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache + ".tmp", "w") as f: json.dump(out, f)
+    os.replace(cache + ".tmp", cache)
+except Exception as error:
+    out = dict(old, error=str(error)[:160])
+print(json.dumps(out))
+"""
+  source data = cmd("python3 -I -c ${sh(py)} ${sh(country)}") every 1h json timeout 35s
+  source now = clock every 1m
+  let all = (data.events ?? []).filter(e => e.end > now)
+  let live = all.filter(e => e.start <= now).sortBy(e => e.end)
+  let coming = all.filter(e => e.start > now).sortBy(e => e.start)
+  let featured = first(live) ?? first(coming)
+  let narrow = (tileWidth ?? 400) < 260
+  let isLive = featured != null && featured.start <= now
+
+  component GameCard(item) {
+    Column {
+      gap: 6
+      padding: 10
+      background: surface
+      radius: 8 * corners
+      if item.img != null {
+        Image { src: "https://cdn1.epicgames.com/${item.img}"; fill: width; height: 132; fit: cover; radius: 6 * corners; clip: true; label: item.name }
+      }
+      Text { text: item.name; style: title; bold: true; maxLines: 3 }
+      Text { text: "${fmtTime(item.start, "d MMM HH:mm")} – ${fmtTime(item.end, "d MMM yyyy HH:mm")}"; style: small; color: muted }
+      Text { text: item.start <= now ? "Claim within ${fmtDuration(item.end - now)}" : "Free in ${fmtDuration(item.start - now)}"; bold: true; color: item.start <= now ? green : accent }
+      Button { text: item.start <= now ? "claim on epic ↗" : "view on epic ↗"; onTap: url(item.url) }
+    }
+  }
+
+  onTap: screen()
+  padding: 0
+  Box {
+    fill: true
+    background: linear(0, 0, 1, 1, ["#101827", "#26364c"])
+    if featured.img != null {
+      Image { src: "https://cdn1.epicgames.com/${featured.img}"; fit: cover; fill: true; label: featured.name }
+    }
+    Box { fill: true; background: linear(0, 0, 0, 1, [rgb(0, 0, 0, 0.65), rgb(0, 0, 0, 0.4), rgb(0, 0, 0, 0.95)]) }
+    Column {
+      fill: true
+      padding: 12
+      gap: 4
+      Row {
+        Text { text: "GIVEAWAY WATCH"; style: label; bold: true; color: "#66c0f4"; weight: 1 }
+        if data.error != null { Text { text: "offline"; style: small; color: "#ffc66d" } }
+      }
+      Spacer { weight: 1 }
+      if featured == null {
+        Text { text: data == null ? "loading…" : data.error != null ? "couldn't load giveaways" : "no giveaways announced"; style: title; color: "#ffffff"; maxLines: 2 }
+      } else {
+        Text { text: isLive ? "FREE NOW · KEEP FOREVER" : "COMING FREE"; style: small; bold: true; color: isLive ? "#b6eb83" : "#66c0f4" }
+        Text { text: isLive ? join(live.map(e => e.name), " + ") : featured.name; style: title; bold: true; color: "#ffffff"; maxLines: 2 }
+        Text { text: isLive ? "Claim by ${fmtTime(featured.end, "d MMM HH:mm")} · ${fmtDuration(featured.end - now)} left" : "${fmtTime(featured.start, "d MMM HH:mm")} · in ${fmtDuration(featured.start - now)}"; style: small; color: "#dfe6ee"; maxLines: 2 }
+        if isLive {
+          Text { text: len(coming) > 0 ? "NEXT · ${join(coming.filter(e => e.start == coming[0].start).map(e => e.name), " + ")}" : "Next games not announced yet"; fontSize: narrow ? 11 : 12; color: "#66c0f4"; maxLines: 2 }
+        }
+      }
+    }
+  }
+
+  screen {
+    title: "giveaway watch"
+    Column {
+      scroll: true
+      onPull: refresh()
+      padding: 12
+      gap: 12
+      Text { text: "Limited-time giveaways · keep after claiming"; style: small; color: muted }
+      Text { text: "FREE NOW"; style: label; bold: true; color: green }
+      if len(live) == 0 { Text { text: data == null ? "loading…" : data.error != null ? "Couldn't load current giveaways." : "No current giveaways."; color: muted } }
+      for game in live key game.id { GameCard { item: game } }
+      Text { text: "COMING NEXT"; style: label; bold: true; color: accent }
+      if len(coming) == 0 { Text { text: "The next giveaways haven't been announced yet."; color: muted } }
+      for game in coming key game.id { GameCard { item: game } }
+      if data.error != null { Text { text: "Couldn't refresh: ${data.error}"; style: small; color: yellow; maxLines: 3 } }
+      if data.at != null { Text { text: "Updated ${fmtTime(data.at, "d MMM HH:mm")}"; style: small; color: muted } }
+      Row {
+        Text { text: "Store country"; style: small; color: muted; weight: 1 }
+        Input { text: country; width: 65; placeholder: "US"; onSubmit: country = upper(trim(value)) }
+      }
+      Button { text: "refresh"; onTap: refresh() }
+      Button { text: "open epic free games ↗"; onTap: url("https://store.epicgames.com/free-games") }
+    }
+  }
+}

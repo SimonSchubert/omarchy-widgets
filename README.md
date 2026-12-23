@@ -3,10 +3,10 @@
 The widget store for [Omalauncher](https://github.com/SimonSchubert/omalauncher), the Android launcher that
 runs Arch Linux and draws home-screen widgets written in OWL, a small declarative widget language.
 It also holds OWL faces, whole home pages, OWL apps: full-screen views that open from the app drawer
-instead of sitting on a page, and OWL panels: what a swipe up or down, or a double tap, on home opens.
+instead of sitting on a page, and OWL panels: what a swipe up or down, or a double tap, on home opens, and animated wallpapers for home and the lock screen.
 
-Everything in `widgets/`, `faces/`, `apps/` and `panels/` has been reviewed. When a pull request is merged, CI builds
-`index.json` (widgets), `faces.json` (faces), `apps.json` (apps) and `panels.json` (panels) and publishes the store to GitHub Pages, where the
+Everything in `widgets/`, `faces/`, `apps/`, `panels/` and `wallpapers/` has been reviewed. When a pull request is merged, CI builds
+`index.json` (widgets), `faces.json` (faces), `apps.json` (apps), `panels.json` (panels) and `wallpapers.json` (animated wallpapers) and publishes the store to GitHub Pages, where the
 launcher's **store** reads them. A copy of each per language, in `<lang>/`, has the names and descriptions
 of `i18n/<lang>.json` and is otherwise the same; the launcher reads the one for the phone's language. Before installing, it shows you every command a widget or app runs
 and every package it installs, and it checks the download against the reviewed file's SHA-256.
@@ -184,12 +184,57 @@ pictures of the panel open at a phone's size, over the theme's background, which
 opened). Like a face, a panel can share a widget's name. Launchers from before the panel store only
 read the other catalogs, so they never see one.
 
+## Submitting an animated wallpaper
+
+An animated wallpaper fills the whole screen behind Android's lock screen, behind home, or both. It's an
+OWL file that starts with `wallpaper "name" { }`, and it goes at
+`wallpapers/<your GitHub username, lowercase>/<name>/wallpaper.owl`, needing `meta { owl: 32 }`. It only
+draws: Android keeps the touches, and as it shows before the phone is unlocked it runs no commands, loads
+nothing from the web and reads nothing personal. Installing one from the store asks which screen shows it.
+
+```owl
+wallpaper "embers" {
+  meta { owl: 32; description: "Embers in your theme's accent that rise through the dark"; version: "1.0"; license: "MIT"; category: "fun" }
+  source modes = android.modes
+  background: mix(background, black, 0.6)
+  fps: modes.saver ? 0 : 20
+  Canvas {
+    fill: true
+    for i in range(40) {
+      let y = 1 - (hash(i + 100) + time * (0.03 + hash(i) * 0.05)) % 1
+      circle(hash(i + 200) * width, y * height, 2 + hash(i + 300) * 4, fill: alpha(accent, y * 0.8))
+    }
+  }
+}
+```
+
+Hold still with battery saver on, as `fps` does there, and keep `fps` as low as still looks smooth: it
+draws whenever its screen is on. It has to look right in light themes too, and leave room for the clock
+at the top. The launcher's docs/wallpapers.md has the rest.
+
+Check it with `java -jar tools/owl.jar review . wallpapers/<you>/<name>/wallpaper.owl`. Its previews are
+stills of the whole screen, which `scripts/store-previews.sh` makes too. Launchers from before the
+wallpaper store only read the other catalogs, so they never see one.
+
+## Things that go together
+
+A face and the drawer made for it, say, can be installed in one go. Put a `with.txt` beside one of them that names the
+other's folder, one per line:
+
+```
+panels/<you>/<name>
+```
+
+Each then shows the other on its store page, ticked, with one button that installs both; people can untick it. One
+`with.txt` is enough for the pair. It can only name entries of your own. They stay separate entries, each with its own
+version, and launchers from before this install just the one that was picked.
+
 ## Rules
 
-- One folder per widget, and only `widget.owl`, `preview.png`, `README.md`, `previews/<theme>.webp`, `screens.txt`
-  and `screens/<n>/<theme>.webp` in it (`face.owl` for a face, with its `page-2.owl`, ... if it has several pages;
-  `app.owl` for an app, `panel.owl` for a panel).
-- You can only add or change widgets, faces, apps and panels under your own username.
+- One folder per widget, and only `widget.owl`, `preview.png`, `README.md`, `previews/<theme>.webp`, `screens.txt`,
+  `with.txt` and `screens/<n>/<theme>.webp` in it (`face.owl` for a face, with its `page-2.owl`, ... if it has several pages;
+  `app.owl` for an app, `panel.owl` for a panel, `wallpaper.owl` for an animated wallpaper).
+- You can only add or change widgets, faces, apps, panels and wallpapers under your own username.
 - `meta` needs a `description` (10-200 characters), a `version` and a `license`. Add a `category`
   (`news`, `dev`, `productivity`, `drawer`, `time`, `world`, `sport`, `finance`, `media`, `games`, `pets`, `fun`, `home` or `system`) so it shows under that tab in the store; without one it goes under "other".
 - Every package the commands need goes in `requires`. CI checks that the packages exist in Arch
@@ -212,7 +257,7 @@ read the other catalogs, so they never see one.
   ```json
   { "widgets": { "<author>/<name>": { "name": "uhr", "description": "Die Uhrzeit, groß",
                                       "source": { "name": "clock", "description": "The time, large" } } },
-    "apps": { }, "faces": { }, "panels": { } }
+    "apps": { }, "faces": { }, "panels": { }, "wallpapers": { } }
   ```
 
   `name` and `description` are each optional (a description up to 200 characters); `source` is the
@@ -239,10 +284,11 @@ faces/<author>/<name>/face.owl        a face, with preview.png and previews/ lik
 faces/<author>/<name>/page-2.owl      a face's second page, if it has more; its pictures in screens/2/
 apps/<author>/<name>/app.owl          an app, with preview.png and previews/ like a widget's
 panels/<author>/<name>/panel.owl      a panel, with preview.png and previews/ like a widget's
+wallpapers/<author>/<name>/wallpaper.owl  an animated wallpaper, with preview.png and previews/ like a widget's
 order.txt                             the order of the store
 i18n/<lang>.json                      store names and descriptions in another language, by kind and id
 languages.txt                         the languages the store publishes (the launcher lists the same)
-tools/i18n.py                         builds <lang>/index.json, apps.json, faces.json and panels.json, checks i18n/, lists and applies what to translate
+tools/i18n.py                         builds <lang>/index.json, apps.json, faces.json, panels.json and wallpapers.json, checks i18n/, lists and applies what to translate
 docs/LANGUAGE.md                      the widget language
 w/index.html                          where a shared widget's link lands: shows it, opens the launcher
 owl.txt                               the owl levels the store takes, and the launcher that runs each

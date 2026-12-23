@@ -188,6 +188,11 @@ Where it differs, because Android is not here:
 - **Traditional Chinese** (owl 32): a desktop in Chinese as written in Taiwan,
   Hong Kong or Macau (`zh_TW`, `zh_HK`, `zh_MO`) takes a file's `zht` set, else
   its `zh` one; `lang()` gives `zh` either way.
+- **android.acceleration**, **android.environment**, **android.compass** and
+  **android.steps** (owl 33) are a desktop's, without those sensors: `available`
+  false, the environment's readings null and no steps, as the launcher gives
+  them on a phone without them. `spin` in **android.motion** is 0, and
+  `steps("request")` reports that there's nothing to ask.
 - **match** and **matchAll** take java's flags at the start of a pattern,
   `(?i)`, `(?s)`, `(?m)`, as the launcher's regular expressions do.
 - **Input**'s `lines` wraps and grows up to that many lines, then scrolls;
