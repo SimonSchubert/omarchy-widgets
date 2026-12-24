@@ -1,7 +1,7 @@
 widget "code chat" {
   size: 6x9
   minSize: 4x6
-  meta { owl: 33; description: "Chat with OpenCode 2, attach images, select models and manage or delete sessions. Starts the local service and saves chats on the device."; version: "1.0.1"; license: "MIT"; category: "dev" }
+  meta { owl: 33; description: "Chat with OpenCode 2, attach images, select models and manage or delete sessions. Starts the local service and saves chats on the device."; version: "1.0.2"; license: "MIT"; category: "dev" }
   requires { pacman: ["bash", "util-linux", "coreutils", "python", "nodejs", "opencode"] }
   let helper = """
 import fs from 'node:fs'
@@ -91,7 +91,7 @@ async function api(path,body,page=false,method=body===undefined?'GET':'POST'){
   if(method==='GET'&&['switch','sessions','poll','previews','idle-sync'].includes(action)){
     const result=await new Promise((resolve,reject)=>{
       const headers={Authorization:'Basic '+Buffer.from('opencode:'+service.password).toString('base64')}
-      get(service.url+'/api/'+path,{headers,signal:AbortSignal.timeout(action==='previews'?1800:7000)},res=>{
+      get(service.url+'/api/'+path,{headers,signal:AbortSignal.timeout(action==='previews'?1800:action==='idle-sync'?2000:7000)},res=>{
         res.on('error',reject)
         if(res.statusCode<200||res.statusCode>=300){
           res.resume()
@@ -186,6 +186,25 @@ function activity(status,turn){
   if(part.type==='reasoning'||part.type==='tool') return 'thinking'
   return 'working'
 }
+async function loadSessions(){
+  const list=[]
+  let path='session?archived=false&parentID=null&limit=100&order=desc'
+  while(path){
+    const page=await api(path,undefined,true)
+    list.push(...page.data)
+    path=page.cursor?.next?'session?cursor='+encodeURIComponent(page.cursor.next):null
+  }
+  state.sessions=list.filter(s=>!s.parentID).map(s=>({
+    id:s.id,title:s.title||'',updated:s.time.updated/1000,path:s.location.directory
+  }))
+  const current=state.sessions.find(s=>s.id===state.sid)
+  if(current){
+    state.title=current.title
+  }else if(state.sid){
+    // Диалог удалён или архивирован в другом клиенте: убираем устаревший кеш.
+    Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:'',busy:false,sending:false,card:null})
+  }
+}
 async function update(){
   const base='session/'+state.sid
   const [active,list,permissions,forms]=await Promise.all([
@@ -242,6 +261,7 @@ async function syncBeforeStop(){
     state.busy=false
     state.sending=false
     state.card=null
+    Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:''})
     state.errorKey='refreshSessions'
     state.error='refreshSessions'
     state.errorAction='sync'
@@ -314,25 +334,21 @@ try {
     if(action==='reply'){
       await reply()
     }else if(action==='sessions'){
-      const list=[]
-      let path='session?archived=false&parentID=null&limit=100&order=desc'
-      while(path){
-        const page=await api(path,undefined,true)
-        list.push(...page.data)
-        path=page.cursor?.next?'session?cursor='+encodeURIComponent(page.cursor.next):null
-      }
-      state.sessions=list.filter(s=>!s.parentID).map(s=>({
-        id:s.id,title:s.title||'',updated:s.time.updated/1000,path:s.location.directory
-      }))
-      state.title=state.sessions.find(s=>s.id===state.sid)?.title??state.title
+      await loadSessions()
     }else if(action==='delete'){
-      if(!arg || !state.sessions?.some(s=>s.id===arg)) throw Error('refreshSessions')
+      if(!arg || !state.sessions?.some(s=>s.id===arg)){
+        await loadSessions()
+        if(!arg || !state.sessions.some(s=>s.id===arg)) throw Error('refreshSessions')
+      }
       if((await api('session/active'))[arg]) throw Error('stopFirst')
       await api('session/'+encodeURIComponent(arg),undefined,false,'DELETE')
       state.sessions=state.sessions.filter(s=>s.id!==arg)
       if(state.sid===arg) Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:'',busy:false})
     }else if(action==='switch'){
-      if(!state.sessions?.some(s=>s.id===arg)) throw Error('refreshSessions')
+      if(!state.sessions?.some(s=>s.id===arg)){
+        await loadSessions()
+        if(!state.sessions.some(s=>s.id===arg)) throw Error('refreshSessions')
+      }
       const session=await api('session/'+arg)
       const model=state.models.find(m=>session.model&&m.key===key(session.model))
       if(!model) throw Error('missingModel')
@@ -477,7 +493,7 @@ def status():
 def api(service, path):
     port = re.fullmatch(r"http://127\.0\.0\.1:(\d+)", service["url"])[1]
     token = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
-    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=4)
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=2)
     try:
         conn.request("GET", "/api/" + path, headers={"Authorization": "Basic " + token})
         response = conn.getresponse()
@@ -535,7 +551,7 @@ def check():
         # Пока держим блокировку, сохраняем ответ без повторного запуска сервиса.
         if (STATE / "store-chat.json").exists():
             subprocess.run([str(NODE), str(CHAT_HELPER), "idle-sync", str(service["pid"])],
-                           check=True, timeout=10)
+                           check=True, timeout=6)
             # Сохранение чата меняет его время записи. Учитываем отдельно действия пользователя.
             activity = STATE / "idle-activity"
             if (delay(service, limit) or config != settings()
@@ -544,7 +560,7 @@ def check():
                 return 60
         try:
             subprocess.run([OPENCODE, "service", "stop"],
-                           check=True, timeout=14)
+                           check=True, timeout=10)
         finally:
             # Даже при ошибке остановки просим виджет заново проверить процесс.
             try:
@@ -829,7 +845,7 @@ if __name__ == "__main__":
   state picked = []
   state sentPhotos = []
   let pickedBytes = sum(picked, p => p.size)
-  source listing = cmd(browsing ? "umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs browse ${sh(location)} ${sh(sheet)}" : "echo '{}'") every 5m json
+  source listing = cmd(browsing ? "umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs browse ${sh(location)} ${sh(sheet)}" : "echo '{}'") every 5m json
   state selecting = false
   state favorites = [] persist
   let orderedModels = (oc.models ?? []).sortBy(m => contains(favorites, m.key) ? 0 : 1)
@@ -846,7 +862,7 @@ if __name__ == "__main__":
     } else {
       savingKey = wantedKey
       saveStarted = moment
-      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs choose ${sh(wantedKey)}")
+      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs choose ${sh(wantedKey)}")
     }
   }
   when savingKey != "" && savingKey == oc.model.key {
@@ -888,7 +904,7 @@ if __name__ == "__main__":
       elapsed = 0
       input = ""
       selecting = false
-      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs send ${sh(outgoing)} ${sh(oc.sid ?? "")} ${sh(receipt)} ${sh(toJson(sentPhotos.map(p => p.path)))}")
+      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs send ${sh(outgoing)} ${sh(oc.sid ?? "")} ${sh(receipt)} ${sh(toJson(sentPhotos.map(p => p.path)))}")
     }
   }
   on oc.sendReceipt {
@@ -904,7 +920,7 @@ if __name__ == "__main__":
   state targetTitle = ""
   state targetPath = ""
   state ticks = 0
-  let pending = ticket != "" && ticket != (oc.request ?? "") && ticks < 12
+  let pending = ticket != "" && ticket != (oc.request ?? "") && ticks < 20
   let creating = pending && startsWith(ticket, "new-")
   let canStop = !oc.busy && !posting && !pending && !replying
   let inside = sessions && folders && folder != ""
@@ -1015,7 +1031,7 @@ if __name__ == "__main__":
           align: center; height: 34; padding: [8, 0]; radius: 9; border: 1
           borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
           Text { text: str.interrupt; color: accent; fontSize: 14 }
-          onTap: { if !posting { haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs stop") } }
+          onTap: { if !posting { haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs stop") } }
         }
       }
       Row {
@@ -1033,7 +1049,7 @@ if __name__ == "__main__":
             powerMenu = false
             sessions = false
             selecting = false
-            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs new ${sh(target)} ${sh(ticket)}")
+            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs new ${sh(target)} ${sh(ticket)}")
           }
         }
       }
@@ -1041,7 +1057,7 @@ if __name__ == "__main__":
         align: center; justify: center; height: 34; width: 36; radius: 9; border: 1
         borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
         Text { text: "↗"; color: accent; fontSize: 18 }
-        onTap: { if !pending { if oc.sid != null { terminal("opencode -s ${sh(oc.sid)}") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs models") } } }
+        onTap: { if !pending { if oc.sid != null { terminal("opencode -s ${sh(oc.sid)}") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs models") } } }
       }
     }
     Row {
@@ -1050,14 +1066,32 @@ if __name__ == "__main__":
       gap: 10
       Box {
         ChatButton { label: sessions ? str.backChat : str.sessionsLabel + " ▾" }
-        onTap: { if !pending && !posting { haptic(); powerMenu = false; confirmId = ""; selecting = false; sessions = !sessions; folders = false; if sessions { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs sessions") } } }
+        onTap: { if !pending && !posting { haptic(); powerMenu = false; confirmId = ""; selecting = false; sessions = !sessions; folders = false; if sessions { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs sessions") } } }
       }
       if !sessions {
         Text { text: pending ? targetTitle : len(oc.title) > 0 ? oc.title : str.newChat; weight: 1; maxLines: 2; fontSize: 14; fontWeight: 600; font: sans; color: foreground }
       }
     }
     if modelFailed { Text { text: str.saveError; color: red; onTap: modelFailed = false } }
-    if ticks >= 12 && ticket != (oc.request ?? "") { Text { text: str.timeout; color: red } }
+    if ticks >= 20 && ticket != (oc.request ?? "") {
+      Text {
+        text: str.timeout
+        color: red
+        onTap: {
+          haptic()
+          ticks = 0
+          if startsWith(ticket, "new-") {
+            ticket = "new-${random(100000000)}"
+            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs new ${sh(targetPath)} ${sh(ticket)}")
+          } else if startsWith(ticket, "switch-") {
+            ticket = "switch-${random(100000000)}"
+            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs switch ${sh(targetId)} ${sh(ticket)}")
+          } else {
+            ticket = ""
+          }
+        }
+      }
+    }
     if pending && !showingCache {
       Spacer { weight: 1 }
       Text { text: creating ? str.newPath + targetPath : str.loading; style: small; maxLines: 1 }
@@ -1077,7 +1111,15 @@ if __name__ == "__main__":
       Column {
         weight: 1
         lazy: true
-        if len(oc.error) > 0 { Text { text: errorText; color: red } }
+        if len(oc.error) > 0 {
+          Text {
+            text: errorText
+            color: red
+            onTap: {
+              if oc.errorKey == "refreshSessions" { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs sessions") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") }
+            }
+          }
+        }
         if folders && !inside {
           for d in unique(flatten([["/root"], recent.map(s => s.path)])) key d {
             Text { text: d + "  ·  " + count(recent, s => s.path == d); padding: [8, 12]; fill: width; color: accent; onTap: { folder = d; haptic() } }
@@ -1102,7 +1144,7 @@ if __name__ == "__main__":
                     ticks = 0
                     ticket = "switch-${random(100000000)}"
                     sessions = false
-                    run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs switch ${sh(s.id)} ${sh(ticket)}")
+                    run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs switch ${sh(s.id)} ${sh(ticket)}")
                   }
                 }
                 Text { text: len(s.title) > 0 ? s.title : str.untitled; maxLines: 2; fontSize: 14; color: s.id == oc.sid ? accent : foreground }
@@ -1113,7 +1155,7 @@ if __name__ == "__main__":
             if confirmId == s.id {
               Text { text: str.deletePrompt; color: red; fontSize: 13 }
               Row {
-                Box { ChatButton { label: str.removeChat; tint: red }; onTap: { confirmId = ""; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs delete ${sh(s.id)}") } }
+                Box { ChatButton { label: str.removeChat; tint: red }; onTap: { confirmId = ""; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs delete ${sh(s.id)}") } }
                 Box { ChatButton { label: str.cancel }; onTap: confirmId = "" }
               }
             }
@@ -1127,7 +1169,7 @@ if __name__ == "__main__":
         Row {
           scroll: true
           for v in flatten([["auto"], oc.model.levels]) {
-            Box { ChatButton { label: v == "auto" ? str.automatic : v; chosen: (oc.model.variant ?? "auto") == v }; onTap: { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs level ${sh(v)}"); selecting = false } }
+            Box { ChatButton { label: v == "auto" ? str.automatic : v; chosen: (oc.model.variant ?? "auto") == v }; onTap: { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs level ${sh(v)}"); selecting = false } }
           }
         }
       }
@@ -1193,14 +1235,14 @@ if __name__ == "__main__":
               haptic()
               replyTicks = 0
               replyToken = "reply-${random(100000000)}"
-              run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs reply ${sh(card.sid)} ${sh(chosenId)} ${sh(choice)} ${sh(replyToken)}")
+              run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs reply ${sh(card.sid)} ${sh(chosenId)} ${sh(choice)} ${sh(replyToken)}")
             }
           }
         }
       } else {
         Text { text: str.pickReply; color: muted }
       }
-      Box { ChatButton { label: str.reload }; onTap: run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") }
+      Box { ChatButton { label: str.reload }; onTap: run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") }
     } else {
       Column {
         lazy: true
@@ -1287,7 +1329,7 @@ if __name__ == "__main__":
           text: waiting ? str.recover : errorText
           style: small
           color: red
-          onTap: { if waiting { input = outgoing; photos = sentPhotos; receipt = "" } else if len(oc.draft) > 0 { input = oc.draft }; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") }
+          onTap: { if waiting { input = outgoing; photos = sentPhotos; receipt = "" } else if len(oc.draft) > 0 { input = oc.draft }; if oc.errorKey == "refreshSessions" { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs sessions") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") } }
         }
       } else if oc.sid == null && !posting {
         Text { text: str.newPath + (oc.directory ?? "/root"); style: small; maxLines: 1 }
@@ -1308,7 +1350,7 @@ if __name__ == "__main__":
             Text { text: str.confirmStop; fontSize: 13 }
             Row {
               Box { ChatButton { label: str.cancel }; onTap: confirmPower = false }
-              Box { ChatButton { label: str.shutdown; tint: red }; onTap: { haptic(); powerMenu = false; confirmPower = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs shutdown") } }
+              Box { ChatButton { label: str.shutdown; tint: red }; onTap: { haptic(); powerMenu = false; confirmPower = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-3.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-3.py.$$.tmp ~/.local/state/opencode/code-chat-idle-3.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-3.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs shutdown") } }
             }
           } else {
             if saveFailed { Text { text: str.saveError; color: red; fontSize: 12 } }
@@ -1320,7 +1362,7 @@ if __name__ == "__main__":
             } else if !canStop {
               Text { text: str.activeTasks; style: small; padding: [0, 6] }
             } else {
-              Text { text: power.up == false ? str.wake : str.reload; color: accent; padding: [0, 8]; onTap: { powerMenu = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 18 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") } }
+              Text { text: power.up == false ? str.wake : str.reload; color: accent; padding: [0, 8]; onTap: { powerMenu = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-3.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-3.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-3.mjs.$$.tmp ~/.local/state/opencode/code-chat-3.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-3.mjs update") } }
             }
             Row {
               align: center
