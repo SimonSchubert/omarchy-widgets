@@ -1,0 +1,1967 @@
+widget "smoke log" {
+  size: 4x2
+  minSize: 2x1
+  padding: 10
+  fps: modes.saver ? 4 : (todayCount > 0 ? 14 : 6)
+
+  meta {
+    owl: 23
+    description: "Animated smoke & craving tracker with a theme-adaptive vertical burning cigarette, radial ember glow, curling smoke wisps, gradient bar chart, calendar editor, peak-hour insights, custom currency & pack price, and local JSON backup"
+    version: "1.0.0"
+    license: "MIT"
+    category: "productivity"
+  }
+  requires { pacman: [] }
+
+  source now = clock every 15s
+  source modes = android.modes
+  source backupFile = file("~/.local/share/smoke-log/backup.json") json optional
+
+  // Persisted state — 100% identical keys & types to v2.0/v3.0 (zero data loss)
+  state day = "" persist
+  state limit = 4 persist
+  state log = {} persist
+  state events = [] persist
+  state resistedLog = {} persist
+  state tagCounts = {} persist
+  state activeTag = "none" persist
+  state packPrice = 0 persist
+  state packSize = 20 persist
+  state currency = "$" persist
+  state tileView = "week" persist
+  state autoBackup = true persist
+
+  // UI state
+  state press = ""
+  state confirmReset = 0
+  state tab = "now"
+  state monthOffset = 0
+  state selectedDayKey = ""
+  state restoredOnce = false
+  state lastSavedSig = ""
+  state backupStatus = ""
+  state editCurrency = false
+  state currencyDraft = ""
+  state editPrice = false
+  state priceDraft = ""
+
+  // Responsive dimensions
+  let tw = tileWidth ?? 380
+  let th = tileHeight ?? 190
+  let sw = screenWidth ?? 400
+  let sh = screenHeight ?? 840
+  let isTinyH = th < 126
+  let isNarrow = tw < 228
+  let isWide = tw >= 332
+  let isTall = th >= 235
+
+  // Editorial matte ink hierarchy (theme-safe across colorful & monochrome themes)
+  let ink = foreground
+  let inkSub = alpha(foreground, 0.68)
+  let inkMuted = alpha(foreground, 0.48)
+  let inkDim = alpha(foreground, 0.30)
+  let ruleCol = alpha(foreground, 0.11)
+  let chipBg = alpha(foreground, 0.06)
+  let panelBg = alpha(surface, 0.44)
+  let panelBorder = alpha(foreground, 0.09)
+
+  // Time & deduplicated daily history
+  let validEvents = sort(events.filter(t => t != null))
+  let today = now != null ? fmtTime(now, "yyyyMMdd") : ""
+  let todayNoon = today != "" ? (parseTime(today, "yyyyMMdd") ?? now) + 43200 : null
+  let todayEvents = today != "" ? validEvents.filter(t => fmtTime(t, "yyyyMMdd") == today) : []
+  let todayCount = len(todayEvents)
+  let eventsByDay = today != "" ? groupBy(validEvents, t => fmtTime(t, "yyyyMMdd")) : {}
+
+  let allDayKeys = sort(unique(keys(log) + keys(eventsByDay) + (today != "" ? [today] : []))).filter(dk => len(dk) == 8)
+  let dayCountMap = reduce(allDayKeys, (acc, dk) => set(acc, dk, dk == today ? todayCount : (len(get(eventsByDay, dk, [])) > 0 ? len(get(eventsByDay, dk, [])) : get(log, dk, 0))), {})
+
+  let firstDayKey = len(allDayKeys) > 0 ? first(allDayKeys) : today
+  let firstNoon = firstDayKey != "" ? (parseTime("${firstDayKey} 12:00", "yyyyMMdd HH:mm") ?? todayNoon) : todayNoon
+  let spanDays = (firstNoon != null && todayNoon != null) ? clamp(round((todayNoon - firstNoon) / 86400, 0) + 1, 1, 3650) : 1
+  let spanDayKeys = todayNoon != null ? range(spanDays).map(i => fmtTime(todayNoon - (spanDays - 1 - i) * 86400, "yyyyMMdd")) : []
+  let totalAll = sum(allDayKeys.map(dk => get(dayCountMap, dk, 0)))
+  let trackedDays = len(spanDayKeys) > 0 ? len(spanDayKeys) : 1
+  let cleanDaysAll = count(spanDayKeys, dk => get(dayCountMap, dk, 0) == 0)
+  let totalResisted = sum(values(resistedLog))
+  let todayResisted = today != "" ? get(resistedLog, today, 0) : 0
+  let streakCalc = len(spanDayKeys) > 0 ? reduce(spanDayKeys, (st, dk) => get(dayCountMap, dk, 0) == 0 ? {cur: st.cur + 1, best: max(st.best, st.cur + 1)} : {cur: 0, best: st.best}, {cur: 0, best: 0}) : {cur: 0, best: 0}
+
+  // Auto-restore from backup only if launcher persist is completely empty
+  when !restoredOnce && backupFile != null && len(keys(log)) == 0 && len(validEvents) == 0 && (len(keys(backupFile.log ?? {})) > 0 || len(backupFile.events ?? []) > 0) {
+    limit = backupFile.limit ?? limit
+    log = backupFile.log ?? log
+    events = backupFile.events ?? events
+    resistedLog = backupFile.resistedLog ?? resistedLog
+    tagCounts = backupFile.tagCounts ?? tagCounts
+    packPrice = backupFile.packPrice ?? packPrice
+    packSize = backupFile.packSize ?? packSize
+    currency = backupFile.currency ?? currency
+    day = backupFile.day ?? day
+    restoredOnce = true
+    backupStatus = "Restored from backup"
+  }
+
+  let backupPayload = {
+    v: 2,
+    day: day,
+    limit: limit,
+    log: log,
+    events: validEvents,
+    resistedLog: resistedLog,
+    tagCounts: tagCounts,
+    packPrice: packPrice,
+    packSize: packSize,
+    currency: currency
+  }
+  let curSig = "${limit}:${len(validEvents)}:${len(keys(log))}:${totalAll}:${totalResisted}:${packPrice}:${packSize}:${currency}:${sum(values(tagCounts))}"
+
+  when autoBackup && now != null && (len(keys(log)) > 0 || len(validEvents) > 0 || totalResisted > 0) && curSig != lastSavedSig {
+    lastSavedSig = curSig
+    run("mkdir -p ~/.local/share/smoke-log && printf '%s' ${sh(toJson(backupPayload))} > ~/.local/share/smoke-log/backup.json")
+  }
+
+  // Archive past days into log on midnight rollover
+  when now != null && today != "" && today != day {
+    let pastKeys = keys(eventsByDay).filter(dk => dk != today)
+    log = reduce(pastKeys, (acc, dk) => set(acc, dk, max(get(acc, dk, 0), len(get(eventsByDay, dk, [])))), log)
+    events = validEvents.filter(t => t >= now - 30 * 86400)
+    confirmReset = 0
+    day = today
+  }
+
+  // Elapsed time & status semantics (distinct by structure + weight even on monochrome themes)
+  let lastAt = len(validEvents) > 0 ? last(validEvents) : 0
+  let cleanSec = lastAt > 0 && now != null ? max(0, now - lastAt) : 0
+  let cleanStr = lastAt == 0 ? "No logs" : cleanSec < 60 ? "${cleanSec}s" : fmtDuration(cleanSec)
+  let lastClockStr = lastAt > 0 ? fmtTime(lastAt, "HH:mm") : "--:--"
+  let avgGap = len(todayEvents) >= 2 ? max(0, floor((last(todayEvents) - first(todayEvents)) / (len(todayEvents) - 1))) : 0
+  let avgGapStr = len(todayEvents) < 2 ? "--" : avgGap < 60 ? "${avgGap}s" : fmtDuration(avgGap)
+
+  let isClean = todayCount == 0
+  let isOver = todayCount > limit
+  let isAtCap = todayCount == limit
+  let isUnder = todayCount > 0 && todayCount < limit
+  let statusCol = isOver ? red : (isAtCap ? alpha(foreground, 0.78) : (isUnder ? alpha(foreground, 0.65) : green))
+
+  // Theme-adaptive cigarette palette (keeps realistic cork/paper/ash/ember identity, harmonized to any theme!)
+  let cigFilterHi = mix(mix(mix(orange, yellow, 0.30), white, 0.24), accent, 0.16)
+  let cigFilterMid = mix(mix(brown, orange, 0.42), accent, 0.22)
+  let cigFilterLo = mix(mix(brown, dark_background, 0.38), accent, 0.18)
+  let cigBandHi = mix(bright_foreground, yellow, 0.35)
+  let cigBandMid = mix(mix(orange, yellow, 0.38), accent, 0.20)
+  let cigBandLo = mix(dark_background, mix(orange, brown, 0.45), 0.48)
+  let cigPaperHi = mix(white, bright_foreground, 0.42)
+  let cigPaperMid = mix(mix(white, bright_foreground, 0.50), surface, 0.18)
+  let cigPaperLo = mix(mix(white, surface, 0.46), accent, 0.10)
+  let cigTobHi = mix(brown, orange, 0.25)
+  let cigTobMid = mix(brown, dark_background, 0.34)
+  let cigTobLo = mix(brown, dark_background, 0.62)
+  let cigAshHi = mix(bright_foreground, lighter_background, 0.48)
+  let cigAshMid = mix(surface, foreground, 0.26)
+  let cigAshLo = mix(dark_background, surface, 0.35)
+  let cigEmberHot = mix(yellow, white, 0.35)
+  let cigEmberMid = mix(orange, red, 0.52)
+  let cigEmberDeep = mix(red, dark_background, 0.28)
+  let cigGlowHot = isOver ? mix(red, yellow, 0.25) : mix(orange, yellow, 0.35)
+  let cigGlowMid = isOver ? red : mix(orange, red, 0.55)
+  let cigGlowEdge = isOver ? accent : mix(red, accent, 0.42)
+  let cigFlameCol = isOver ? red : mix(orange, accent, 0.52)
+  let statusPillText = isClean ? "CLEAN" : (isUnder ? "${limit - todayCount} LEFT" : (isAtCap ? "AT CAP" : "+${todayCount - limit} OVER"))
+  let statusSentence = isClean ? "Clean day · ${limit} allowance" : (isUnder ? "${limit - todayCount} left of ${limit}" : (isAtCap ? "Daily cap reached" : "${todayCount - limit} past daily cap"))
+
+  // Cost tracking
+  let stickCost = packPrice > 0 && packSize > 0 ? packPrice / packSize : 0
+  let todaySpend = round(todayCount * stickCost, 0)
+  let capDaySpend = round(limit * stickCost, 0)
+  let savedMoney = round(totalResisted * stickCost, 0)
+  let allTimeSpend = round(totalAll * stickCost, 0)
+
+  // Rolling 28, 14, and 7 day arrays
+  let days28 = range(28).map(i => {
+    i: i,
+    k: 27 - i,
+    tDay: todayNoon != null ? todayNoon - (27 - i) * 86400 : null,
+    dk: todayNoon != null ? fmtTime(todayNoon - (27 - i) * 86400, "yyyyMMdd") : ""
+  }).map(b => {
+    i: b.i,
+    k: b.k,
+    dk: b.dk,
+    v: b.dk == today ? todayCount : get(dayCountMap, b.dk, 0),
+    r: b.dk != "" ? get(resistedLog, b.dk, 0) : 0,
+    isPre: firstDayKey != "" && b.dk < firstDayKey,
+    lbl: b.tDay != null ? fmtTime(b.tDay, "EEE", null, "en") : "?",
+    shortLbl: b.tDay != null ? sub(fmtTime(b.tDay, "EEE", null, "en"), 0, 1) : "?",
+    dd: b.tDay != null ? fmtTime(b.tDay, "dd") : "--",
+    dStr: b.tDay != null ? fmtTime(b.tDay, "dd MMM") : "--",
+    isToday: b.k == 0
+  })
+  let days14 = drop(days28, 14).map(b => merge(b, {i: b.i - 14}))
+  let days7 = drop(days28, 21).map(b => merge(b, {i: b.i - 21}))
+  let sum7 = sum(days7.map(b => b.v))
+  let avg7 = round(sum7 / 7, 1)
+  let inCap14 = count(days14, b => b.v <= limit)
+  let clean28 = count(days28, b => b.v == 0 && !b.isPre)
+  let res28 = sum(days28.map(b => b.r))
+  let raw7Max = reduce(days7, (m, b) => max(m, b.v), max(limit, 2))
+  let top7 = max(2, ceil(raw7Max * 1.15 / 2) * 2)
+  let raw14Max = reduce(days14, (m, b) => max(m, b.v), max(limit, 2))
+  let top14 = max(2, ceil(raw14Max * 1.15 / 2) * 2)
+
+  // Month math
+  let curYear = now != null ? num(fmtTime(now, "yyyy"), 2026) : 2026
+  let curMonth = now != null ? num(fmtTime(now, "M"), 12) : 12
+  let curYMInt = curYear * 12 + (curMonth - 1)
+  let selYMInt = curYMInt + monthOffset
+  let selYear = floor(selYMInt / 12)
+  let selMonth = (selYMInt % 12) + 1
+  let selPrefix = "${selYear}${pad(selMonth, 2, "0")}"
+  let nextYMInt = selYMInt + 1
+  let nextYear = floor(nextYMInt / 12)
+  let nextMonth = (nextYMInt % 12) + 1
+  let monthStartNoon = parseTime("${selYear}-${pad(selMonth, 2, "0")}-01 12:00", "yyyy-MM-dd HH:mm")
+  let nextStartNoon = parseTime("${nextYear}-${pad(nextMonth, 2, "0")}-01 12:00", "yyyy-MM-dd HH:mm")
+  let monthLabel = monthStartNoon != null ? fmtTime(monthStartNoon, "MMMM yyyy") : selPrefix
+  let daysInMonth = (monthStartNoon != null && nextStartNoon != null) ? clamp(round((nextStartNoon - monthStartNoon) / 86400, 0), 28, 31) : 30
+  let WDIDX = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
+  let leadBlanks = monthStartNoon != null ? get(WDIDX, fmtTime(monthStartNoon, "EEE", null, "en"), 0) : 0
+  let monthDays = range(daysInMonth).map(i => {
+    d: i + 1,
+    dk: "${selPrefix}${pad(i + 1, 2, "0")}",
+    isFuture: "${selPrefix}${pad(i + 1, 2, "0")}" > today
+  }).map(x => merge(x, {
+    v: x.isFuture ? 0 : get(dayCountMap, x.dk, 0),
+    r: x.isFuture ? 0 : get(resistedLog, x.dk, 0)
+  }))
+  let calTrail = (7 - ((leadBlanks + daysInMonth) % 7)) % 7
+  let calCells = chunk(range(leadBlanks).map(_ => {blank: true}) + monthDays.map(x => merge(x, {blank: false})) + range(calTrail).map(_ => {blank: true}), 7)
+
+  let elapsedMonthDays = monthDays.filter(x => !x.isFuture)
+  let monthTotal = sum(elapsedMonthDays.map(x => x.v))
+  let monthAvg = len(elapsedMonthDays) > 0 ? round(monthTotal / len(elapsedMonthDays), 1) : 0
+  let monthClean = count(elapsedMonthDays, x => x.v == 0)
+  let monthUnder = count(elapsedMonthDays, x => x.v <= limit)
+
+  // All recorded months sorted newest first (using tracked day span for consistent avg/d)
+  let curMonthKey = today != "" ? sub(today, 0, 6) : selPrefix
+  let monthKeys = sort(unique(allDayKeys.filter(dk => len(dk) >= 6).map(dk => sub(dk, 0, 6)) + [curMonthKey])).reverse()
+  let monthSummaries = monthKeys.map(mk => {
+    mk: mk,
+    mKeys: allDayKeys.filter(dk => startsWith(dk, mk) && dk <= today),
+    mYear: num(sub(mk, 0, 4), 2026),
+    mMon: num(sub(mk, 4, 6), 1),
+    mNoon: parseTime("${mk}01 12:00", "yyyyMMdd HH:mm"),
+    ym: num(sub(mk, 0, 4), 2026) * 12 + (num(sub(mk, 4, 6), 1) - 1)
+  }).map(x => {
+    mk: x.mk,
+    mKeys: x.mKeys,
+    mNoon: x.mNoon,
+    ym: x.ym,
+    nNoon: parseTime("${x.mMon == 12 ? x.mYear + 1 : x.mYear}-${pad(x.mMon == 12 ? 1 : x.mMon + 1, 2, "0")}-01 12:00", "yyyy-MM-dd HH:mm")
+  }).map(x => {
+    mk: x.mk,
+    offset: x.ym - curYMInt,
+    label: x.mNoon != null ? fmtTime(x.mNoon, "MMM yyyy") : x.mk,
+    total: sum(x.mKeys.map(dk => get(dayCountMap, dk, 0))),
+    days: (x.mNoon != null && x.nNoon != null && todayNoon != null && firstNoon != null)
+      ? max(1, round((min(x.nNoon - 86400, todayNoon) - max(x.mNoon, firstNoon)) / 86400, 0) + 1)
+      : max(1, len(x.mKeys)),
+    over: count(x.mKeys, dk => get(dayCountMap, dk, 0) > limit)
+  })
+  let maxMonthTotal = reduce(monthSummaries, (m, x) => max(m, x.total), 1)
+  let curMonthSummary = find(monthSummaries, m => m.mk == curMonthKey)
+  let curMonthTotal = curMonthSummary != null ? curMonthSummary.total : 0
+  let monthSpend = round(curMonthTotal * stickCost, 0)
+
+  // Peak hour buckets (rendered as vertical silhouette columns)
+  let evHours = validEvents.map(t => num(fmtTime(t, "H"), 12))
+  let todBuckets = [
+    {short: "Morn", rng: "5–11", cnt: count(evHours, h => h >= 5 && h < 12)},
+    {short: "Aft", rng: "12–16", cnt: count(evHours, h => h >= 12 && h < 17)},
+    {short: "Eve", rng: "17–21", cnt: count(evHours, h => h >= 17 && h < 22)},
+    {short: "Night", rng: "22–04", cnt: count(evHours, h => h >= 22 || h < 5)}
+  ]
+  let maxTod = reduce(todBuckets, (m, b) => max(m, b.cnt), 1)
+
+  // Trigger tags
+  let tagOptions = [
+    {id: "none", label: "None"},
+    {id: "stress", label: "Stress"},
+    {id: "coffee", label: "Coffee"},
+    {id: "social", label: "Social"},
+    {id: "break", label: "Break"},
+    {id: "habit", label: "Habit"}
+  ]
+  let maxTagCnt = reduce(values(tagCounts), (m, v) => max(m, v), 1)
+
+  // Selected day for Calendar editor
+  let effSelDay = selectedDayKey != "" ? selectedDayKey : today
+  let effSelNoon = effSelDay != "" ? parseTime("${effSelDay} 12:00", "yyyyMMdd HH:mm") : todayNoon
+  let effSelLabel = effSelNoon != null ? fmtTime(effSelNoon, "EEE, dd MMM yyyy") : effSelDay
+  let effSelCount = effSelDay == today ? todayCount : (effSelDay > today ? 0 : get(dayCountMap, effSelDay, 0))
+  let effSelResisted = effSelDay != "" ? get(resistedLog, effSelDay, 0) : 0
+  let effSelOver = effSelCount > limit
+  let effSelCol = effSelOver ? red : (effSelCount == 0 ? green : ink)
+
+  let showHeatmapOnTile = tileView == "month" || tileView == "28d"
+
+  // ==================== SIGNATURE MINIMAL COMPONENTS ====================
+  component GearIcon(sz = 15, col = inkSub) {
+    Canvas {
+      size: sz
+      let cx = width * 0.5; let cy = height * 0.5
+      let rIn = sz * 0.25; let rOut = sz * 0.42
+      let tw = max(1.4, sz * 0.125)
+      for i in range(4) {
+        rotate(i * 45, cx, cy) {
+          line(cx, cy - rOut, cx, cy - rIn + 0.5, stroke: col, width: tw, cap: round)
+          line(cx, cy + rIn - 0.5, cx, cy + rOut, stroke: col, width: tw, cap: round)
+        }
+      }
+      circle(cx, cy, rIn, stroke: col, width: max(1.3, sz * 0.115))
+    }
+  }
+
+  component SmokeIcon(sz = 15, col = foreground) {
+    Canvas {
+      size: sz
+      let s = sz / 16
+      // Minimal theme-adaptive cigarette body
+      rect(1.8 * s, 9.2 * s, 3.0 * s, 2.8 * s, radius: 0.7 * s, fill: cigFilterMid)
+      rect(5.0 * s, 9.2 * s, 7.2 * s, 2.8 * s, radius: 0.4 * s, fill: alpha(col, 0.86))
+      rect(12.6 * s, 9.2 * s, 1.8 * s, 2.8 * s, radius: 0.6 * s, fill: cigFlameCol)
+      // Delicate curling wisp
+      path([[13.4 * s, 7.8 * s], [14.2 * s, 6.2 * s], [12.9 * s, 4.6 * s], [13.7 * s, 2.7 * s]], stroke: alpha(col, 0.55), width: max(1.0, 1.1 * s), cap: round)
+    }
+  }
+
+  component ClockIcon(sz = 12, col = inkMuted) {
+    Canvas {
+      size: sz
+      let cx = width * 0.5; let cy = height * 0.5
+      let r = sz * 0.39
+      circle(cx, cy, r, stroke: col, width: max(1.1, sz * 0.10))
+      line(cx, cy, cx, cy - r * 0.55, stroke: col, width: max(1.1, sz * 0.10), cap: round)
+      line(cx, cy, cx + r * 0.46, cy + r * 0.18, stroke: col, width: max(1.1, sz * 0.10), cap: round)
+    }
+  }
+
+  component ShieldIcon(sz = 14, col = foreground) {
+    Canvas {
+      size: sz
+      let cx = width * 0.5; let h = height
+      path([[cx, h * 0.10], [cx + h * 0.35, h * 0.24], [cx + h * 0.30, h * 0.62], [cx, h * 0.90], [cx - h * 0.30, h * 0.62], [cx - h * 0.35, h * 0.24]], closed: true, fill: alpha(col, 0.14), stroke: col, width: max(1.2, sz * 0.095), cap: round)
+      path([[cx - h * 0.14, h * 0.50], [cx - h * 0.02, h * 0.62], [cx + h * 0.17, h * 0.39]], stroke: col, width: max(1.2, sz * 0.095), cap: round)
+    }
+  }
+
+  component FlameIcon(sz = 14, col = red) {
+    Canvas {
+      size: sz
+      let cx = width * 0.5; let h = height
+      path([[cx, h * 0.09], [cx + h * 0.30, h * 0.46], [cx + h * 0.28, h * 0.72], [cx, h * 0.90], [cx - h * 0.28, h * 0.72], [cx - h * 0.30, h * 0.46]], closed: true, fill: col)
+      path([[cx, h * 0.44], [cx + h * 0.12, h * 0.66], [cx, h * 0.80], [cx - h * 0.12, h * 0.66]], closed: true, fill: alpha(white, 0.45))
+    }
+  }
+
+  component CalIcon(sz = 14, col = inkMuted) {
+    Canvas {
+      size: sz
+      let s = sz / 16
+      rect(2.2 * s, 3.6 * s, 11.6 * s, 10.2 * s, radius: 2.2 * s, stroke: col, width: max(1.2, 1.3 * s))
+      line(2.2 * s, 7.0 * s, 13.8 * s, 7.0 * s, stroke: col, width: max(1.0, 1.1 * s))
+      line(5.2 * s, 2.0 * s, 5.2 * s, 4.6 * s, stroke: col, width: max(1.2, 1.3 * s), cap: round)
+      line(10.8 * s, 2.0 * s, 10.8 * s, 4.6 * s, stroke: col, width: max(1.2, 1.3 * s), cap: round)
+      circle(6.2 * s, 10.2 * s, 1.0 * s, fill: col)
+      circle(9.8 * s, 10.2 * s, 1.0 * s, fill: col)
+    }
+  }
+
+  component BarIcon(sz = 14, col = inkMuted) {
+    Canvas {
+      size: sz
+      let s = sz / 16
+      rect(2.5 * s, 8.2 * s, 2.6 * s, 5.3 * s, radius: 1.2 * s, fill: col)
+      rect(6.7 * s, 3.2 * s, 2.6 * s, 10.3 * s, radius: 1.2 * s, fill: col)
+      rect(10.9 * s, 6.0 * s, 2.6 * s, 7.5 * s, radius: 1.2 * s, fill: col)
+    }
+  }
+
+  // Signature vector burning cigarette — length burns down with today's allowance, curls live smoke wisps!
+  component BurningCig(cigH = 14, smokeH = 30) {
+    let lit = todayCount > 0
+    let effSmokeH = lit ? smokeH : min(smokeH, 10)
+    Canvas {
+      fill: width
+      height: cigH + effSmokeH + 8
+      let hasWisps = lit && effSmokeH >= 16
+      let x0 = 2
+      let rightPad = hasWisps ? 18 : 6
+      let xMax = max(x0 + 50, width - rightPad)
+      let fullLen = xMax - x0
+      let filterW = clamp(fullLen * 0.24, 15, 62)
+      let bandW = max(2.2, cigH * 0.20)
+      let maxPaperLen = max(18, fullLen - filterW - bandW)
+      let burnFrac = !lit ? 0.0 : (isOver ? 0.88 : clamp(todayCount / max(1, limit), 0.16, 0.82))
+      let paperStart = x0 + filterW + bandW
+      let paperLen = max(8, maxPaperLen * (1 - burnFrac))
+      let emberX = paperStart + paperLen
+      let cigTop = effSmokeH + 1.5
+      let cigBot = cigTop + cigH
+      let cigMid = (cigTop + cigBot) * 0.5
+      let ashW = clamp(cigH * 0.54, 4.0, 10.5)
+      let cr = min(4.5, cigH * 0.34)
+      let pulse = lit ? (0.5 + 0.5 * sin(time * (isOver ? 4.2 : 2.1))) : 0
+
+      // True smooth radial ember bloom (zero concentric banding)
+      if lit {
+        let glowR = cigH * (isOver ? 2.15 + 0.30 * pulse : 1.75 + 0.22 * pulse)
+        let gBoost = isOver ? 1.28 : 1.0
+        circle(emberX + 2.0, cigMid, glowR, fill: radial(emberX + 2.0, cigMid, glowR, [
+          alpha(cigGlowHot, (0.32 + 0.14 * pulse) * gBoost),
+          alpha(cigGlowMid, (0.18 + 0.08 * pulse) * gBoost),
+          alpha(cigGlowEdge, 0.05 * gBoost),
+          alpha(cigGlowEdge, 0.0)
+        ]))
+      }
+
+      // Burned-away ghost length (subtle reminder of daily allowance spent)
+      if burnFrac > 0 {
+        rect(emberX, cigTop + 1.2, max(0, xMax - emberX), max(2, cigH - 2.4), radius: cr * 0.75, fill: alpha(foreground, 0.035), stroke: alpha(foreground, 0.10), width: 0.9)
+      }
+
+      // Soft feathered drop shadow beneath the active body
+      let activeLen = filterW + bandW + paperLen + (lit ? ashW * 0.85 : 2)
+      rect(x0, cigBot + 1.8, activeLen + 2, max(2.8, cigH * 0.24), radius: 99, fill: alpha(dark_background, 0.14))
+      rect(x0 + 1.5, cigBot + 2.1, max(4, activeLen - 1), max(1.8, cigH * 0.15), radius: 99, fill: alpha(dark_background, 0.18))
+
+      // Theme-adapted cylindrical cork filter
+      rect(x0, cigTop, filterW, cigH, radius: cr, fill: linear(0, cigTop, 0, cigBot, [cigFilterHi, cigFilterMid, cigFilterLo]))
+      rect(x0 + filterW - cr, cigTop, cr + 0.5, cigH, fill: linear(0, cigTop, 0, cigBot, [cigFilterHi, cigFilterMid, cigFilterLo]))
+      // Subtle cork speckles
+      if cigH >= 9 {
+        circle(x0 + filterW * 0.24, cigTop + cigH * 0.30, max(0.7, cigH * 0.055), fill: alpha(cigPaperHi, 0.32))
+        circle(x0 + filterW * 0.52, cigTop + cigH * 0.68, max(0.8, cigH * 0.060), fill: alpha(dark_background, 0.30))
+        circle(x0 + filterW * 0.70, cigTop + cigH * 0.28, max(0.7, cigH * 0.050), fill: alpha(cigPaperHi, 0.26))
+        circle(x0 + filterW * 0.36, cigTop + cigH * 0.58, max(0.65, cigH * 0.045), fill: alpha(cigPaperHi, 0.22))
+        circle(x0 + filterW * 0.82, cigTop + cigH * 0.66, max(0.7, cigH * 0.050), fill: alpha(dark_background, 0.26))
+      }
+
+      // Metallic collar band
+      rect(x0 + filterW - 0.5, cigTop, bandW + 0.8, cigH, fill: linear(0, cigTop, 0, cigBot, [cigBandHi, cigBandMid, cigBandLo]))
+
+      // Rolled paper cylinder
+      rect(paperStart, cigTop, paperLen, cigH, fill: linear(0, cigTop, 0, cigBot, [cigPaperHi, cigPaperMid, cigPaperLo]))
+      // Subtle paper grain rings
+      if paperLen >= 18 && cigH >= 9 {
+        let rings = floor(paperLen / 11)
+        for ri in range(rings) {
+          let rx = paperStart + (ri + 1) * (paperLen / (rings + 1))
+          line(rx, cigTop + 0.8, rx, cigBot - 0.8, stroke: alpha(dark_background, 0.10), width: 0.7)
+        }
+      }
+
+      if !lit {
+        // Fresh unlit tobacco tip
+        rect(emberX - 0.5, cigTop + 0.7, 3.8, max(2, cigH - 1.4), radius: 1.5, fill: linear(0, cigTop, 0, cigBot, [cigTobHi, cigTobMid, cigTobLo]))
+        // Clean paper sheen sparkle
+        rect(paperStart + 6, cigTop + 1.8, max(10, paperLen * 0.45), max(1.2, cigH * 0.14), radius: 99, fill: alpha(cigPaperHi, 0.62))
+      } else {
+        // Charred paper scorch seam
+        rect(emberX - 2.2, cigTop, 1.8, cigH, fill: alpha(cigTobLo, 0.48))
+
+        // Ash tip cylinder with subtle charcoal texture
+        rect(emberX + 1.6, cigTop + 0.7, ashW, max(2, cigH - 1.4), radius: min(3.8, cigH * 0.28), fill: linear(emberX, cigTop, emberX + ashW, cigBot, [cigAshHi, cigAshMid, cigAshLo]))
+        circle(emberX + ashW * 0.65, cigTop + cigH * 0.34, max(0.8, cigH * 0.08), fill: alpha(dark_background, 0.44))
+        circle(emberX + ashW * 0.82, cigTop + cigH * 0.66, max(0.9, cigH * 0.09), fill: alpha(cigAshHi, 0.36))
+
+        // Glowing hot ember cherry
+        rect(emberX - 1.0, cigTop + 0.4, 3.8, max(2, cigH - 0.8), radius: 1.8, fill: linear(0, cigTop, 0, cigBot, [cigEmberHot, cigEmberMid, cigEmberDeep]))
+        circle(emberX + 0.9, cigMid - cigH * 0.16, max(1.1, cigH * 0.14), fill: alpha(cigEmberHot, 0.64 + 0.36 * pulse))
+        circle(emberX + 1.3, cigMid + cigH * 0.18, max(0.9, cigH * 0.11), fill: alpha(cigGlowHot, 0.56 + 0.34 * pulse))
+
+        // Animated rising curling smoke wisps
+        if hasWisps {
+          let wxBase = emberX + ashW * 0.38
+          let wTop = 2
+          let wH = max(12, cigTop - wTop)
+          let driftBoost = isOver ? 1.35 : 1.0
+          let pts1 = range(11).map(k => [
+            wxBase + (k / 10) * 12 * driftBoost + sin(time * 1.9 + (k / 10) * 4.4 + 0.7) * (2.2 + (k / 10) * 5.2),
+            cigTop - (k / 10) * wH
+          ])
+          let pts2 = range(11).map(k => [
+            wxBase + 1.8 + (k / 10) * 15 * driftBoost + sin(time * 1.45 + (k / 10) * 3.8 + 2.6) * (2.0 + (k / 10) * 6.5),
+            cigTop - (k / 10) * (wH * 0.92)
+          ])
+          let pts3 = range(9).map(k => [
+            wxBase - 1.2 + (k / 8) * 8 * driftBoost + sin(time * 2.4 + (k / 8) * 4.9 + 4.3) * (1.6 + (k / 8) * 3.8),
+            cigTop - (k / 8) * (wH * 0.70)
+          ])
+          path(pts1, stroke: alpha(foreground, isOver ? 0.36 : 0.27), width: isOver ? 2.5 : 2.1, cap: round)
+          path(pts2, stroke: alpha(foreground, isOver ? 0.22 : 0.16), width: isOver ? 3.2 : 2.6, cap: round)
+          path(pts3, stroke: alpha(foreground, isOver ? 0.18 : 0.13), width: 1.4, cap: round)
+
+          // Two tiny falling ash flecks below tip
+          let a1 = (time * 0.45) % 1
+          let a2 = (time * 0.33 + 0.55) % 1
+          circle(emberX + ashW * 0.7 + sin(a1 * 5) * 1.8, cigBot + 1.2 + a1 * 5.5, 1.0, fill: alpha(cigAshMid, (1 - a1) * 0.75))
+          circle(emberX + ashW * 0.4 + cos(a2 * 4) * 2.2, cigBot + 0.8 + a2 * 5.0, 0.85, fill: alpha(cigAshHi, (1 - a2) * 0.62))
+        }
+      }
+    }
+  }
+
+  // Vertical standing burning cigarette (inspired by original smoke.log vertical chamber!)
+  component BurningCigV() {
+    let lit = todayCount > 0
+    Canvas {
+      fill: width
+      weight: 1
+      let cx = width * 0.5
+      let cigW = clamp(width * 0.44, 13, 22)
+      let x0 = cx - cigW * 0.5
+      let x1 = cx + cigW * 0.5
+      let topPad = 12
+      let botPad = 6
+      let fullH = max(52, height - topPad - botPad)
+      let yBot = height - botPad
+      let filterH = clamp(fullH * 0.25, 14, 34)
+      let bandH = max(2.2, cigW * 0.16)
+      let maxPaperH = max(18, fullH - filterH - bandH)
+      let burnFrac = !lit ? 0.0 : (isOver ? 0.88 : clamp(todayCount / max(1, limit), 0.18, 0.80))
+      let paperBot = yBot - filterH - bandH
+      let paperH = max(8, maxPaperH * (1 - burnFrac))
+      let emberY = paperBot - paperH
+      let ashH = clamp(cigW * 0.48, 4.5, 9.0)
+      let cr = min(4.2, cigW * 0.30)
+      let pulse = lit ? (0.5 + 0.5 * sin(time * (isOver ? 4.2 : 2.1))) : 0
+
+      // True smooth radial ember bloom behind top burning tip
+      if lit {
+        let glowR = cigW * (isOver ? 2.10 + 0.28 * pulse : 1.72 + 0.22 * pulse)
+        let gBoost = isOver ? 1.28 : 1.0
+        circle(cx, emberY - 2.0, glowR, fill: radial(cx, emberY - 2.0, glowR, [
+          alpha(cigGlowHot, (0.34 + 0.14 * pulse) * gBoost),
+          alpha(cigGlowMid, (0.19 + 0.08 * pulse) * gBoost),
+          alpha(cigGlowEdge, 0.05 * gBoost),
+          alpha(cigGlowEdge, 0.0)
+        ]))
+      }
+
+      // Subtle ghost tube showing burned-away daily allowance
+      if burnFrac > 0 {
+        rect(x0 + 1.2, yBot - fullH, max(2, cigW - 2.4), max(0, emberY - (yBot - fullH)), radius: cr * 0.72, fill: alpha(foreground, 0.03), stroke: alpha(foreground, 0.11), width: 0.9)
+      }
+
+      // Soft ambient vertical base shadow
+      rect(x0 - 1, yBot - 1, cigW + 2, 3.2, radius: 99, fill: alpha(dark_background, 0.26))
+
+      // Theme-adapted cylindrical cork filter at bottom
+      rect(x0, yBot - filterH, cigW, filterH, radius: cr, fill: linear(x0, 0, x1, 0, [cigFilterHi, cigFilterMid, cigFilterLo]))
+      rect(x0, yBot - filterH, cigW, cr + 0.5, fill: linear(x0, 0, x1, 0, [cigFilterHi, cigFilterMid, cigFilterLo]))
+      if cigW >= 12 {
+        circle(x0 + cigW * 0.28, yBot - filterH * 0.30, max(0.7, cigW * 0.055), fill: alpha(cigPaperHi, 0.32))
+        circle(x0 + cigW * 0.68, yBot - filterH * 0.58, max(0.8, cigW * 0.060), fill: alpha(dark_background, 0.30))
+        circle(x0 + cigW * 0.36, yBot - filterH * 0.74, max(0.65, cigW * 0.048), fill: alpha(cigPaperHi, 0.24))
+        circle(x0 + cigW * 0.72, yBot - filterH * 0.24, max(0.65, cigW * 0.048), fill: alpha(dark_background, 0.26))
+      }
+
+      // Metallic collar band
+      rect(x0, yBot - filterH - bandH, cigW, bandH + 0.8, fill: linear(x0, 0, x1, 0, [cigBandHi, cigBandMid, cigBandLo]))
+
+      // Rolled paper cylinder rising upward
+      rect(x0, emberY, cigW, paperH, fill: linear(x0, 0, x1, 0, [cigPaperHi, cigPaperMid, cigPaperLo]))
+      if paperH >= 18 {
+        let rings = floor(paperH / 10)
+        for ri in range(rings) {
+          let ry = emberY + (ri + 1) * (paperH / (rings + 1))
+          line(x0 + 0.8, ry, x1 - 0.8, ry, stroke: alpha(dark_background, 0.10), width: 0.7)
+        }
+      }
+
+      if !lit {
+        // Fresh unlit tobacco crown on top
+        rect(x0 + 0.8, emberY - 3.6, cigW - 1.6, 4.0, radius: 1.5, fill: linear(x0, 0, x1, 0, [cigTobHi, cigTobMid, cigTobLo]))
+        // Crisp vertical paper sheen highlight
+        rect(x0 + 2.2, emberY + 4, max(1.4, cigW * 0.14), max(8, paperH - 8), radius: 99, fill: alpha(cigPaperHi, 0.56))
+      } else {
+        // Scorch seam on paper
+        rect(x0, emberY, cigW, 1.8, fill: alpha(cigTobLo, 0.48))
+
+        // Charred dark ash crown on top
+        rect(x0 + 0.7, emberY - ashH - 1.0, cigW - 1.4, ashH, radius: min(3.8, cigW * 0.28), fill: linear(x0, emberY - ashH, x1, emberY, [cigAshHi, cigAshMid, cigAshLo]))
+        circle(x0 + cigW * 0.34, emberY - ashH * 0.60, max(0.8, cigW * 0.075), fill: alpha(dark_background, 0.44))
+        circle(x0 + cigW * 0.68, emberY - ashH * 0.42, max(0.9, cigW * 0.085), fill: alpha(cigAshHi, 0.36))
+
+        // Glowing hot ember seam
+        rect(x0 + 0.4, emberY - 2.3, cigW - 0.8, 3.6, radius: 1.7, fill: linear(x0, 0, x1, 0, [cigEmberHot, cigEmberMid, cigEmberDeep]))
+        circle(cx - cigW * 0.16, emberY - 0.6, max(1.0, cigW * 0.11), fill: alpha(cigEmberHot, 0.64 + 0.36 * pulse))
+        circle(cx + cigW * 0.18, emberY - 0.4, max(0.9, cigW * 0.09), fill: alpha(cigGlowHot, 0.56 + 0.34 * pulse))
+
+        // Rising vertical curling smoke wisps drifting straight up into the chamber headroom
+        let wyBase = emberY - ashH - 1.5
+        let wH = max(12, wyBase - 5)
+        let drift = isOver ? 1.25 : 1.0
+        let pts1 = range(11).map(k => [
+          cx + sin(time * 1.9 + (k / 10) * 4.6 + 0.7) * (1.8 + (k / 10) * 5.8 * drift),
+          wyBase - (k / 10) * wH
+        ])
+        let pts2 = range(11).map(k => [
+          cx + 1.2 + sin(time * 1.4 + (k / 10) * 3.9 + 2.5) * (1.6 + (k / 10) * 7.2 * drift),
+          wyBase - (k / 10) * (wH * 0.90)
+        ])
+        let pts3 = range(9).map(k => [
+          cx - 1.0 + sin(time * 2.3 + (k / 8) * 5.1 + 4.1) * (1.4 + (k / 8) * 4.2 * drift),
+          wyBase - (k / 8) * (wH * 0.68)
+        ])
+        path(pts1, stroke: alpha(foreground, isOver ? 0.38 : 0.28), width: isOver ? 2.4 : 2.0, cap: round)
+        path(pts2, stroke: alpha(foreground, isOver ? 0.22 : 0.16), width: isOver ? 3.0 : 2.5, cap: round)
+        path(pts3, stroke: alpha(foreground, isOver ? 0.18 : 0.13), width: 1.3, cap: round)
+
+        // Subtle falling ash fleck beside the tip
+        let a1 = (time * 0.42) % 1
+        circle(x1 + 2.2 + sin(a1 * 5) * 1.6, emberY + a1 * 12, 0.95, fill: alpha(cigAshMid, (1 - a1) * 0.74))
+      }
+    }
+  }
+
+  // Tactile horizontal Allowance Pips meter (signature visual element!)
+  component AllowancePips(pH = 9) {
+    Canvas {
+      fill: width
+      height: pH
+      let cy = height * 0.5
+      if limit <= 12 {
+        let totalSlots = max(limit, min(todayCount, limit + 4))
+        let gap = totalSlots > 9 ? 3 : 4
+        let slotW = max(5, (width - gap * (totalSlots - 1)) / totalSlots)
+        let r = min(pH * 0.48, slotW * 0.45)
+        for i in range(totalSlots) {
+          let sx = i * (slotW + gap)
+          let isOverflowSlot = i >= limit
+          let isFilled = i < todayCount
+          if isOverflowSlot {
+            rect(sx, 0, slotW, height, radius: r, fill: alpha(red, 0.25))
+            rect(sx, 0, slotW, height, radius: r, fill: red)
+          } else if isFilled {
+            rect(sx, 0, slotW, height, radius: r, fill: isOver ? alpha(foreground, 0.55) : alpha(foreground, 0.85))
+          } else {
+            rect(sx + 0.6, 0.6, max(2, slotW - 1.2), max(2, height - 1.2), radius: r, stroke: alpha(foreground, 0.26), width: 1.1)
+          }
+          // Tiny vertical cap tick after the last allowance slot when over cap
+          if isOver && i == limit - 1 {
+            line(sx + slotW + gap * 0.5, -1, sx + slotW + gap * 0.5, height + 1, stroke: alpha(foreground, 0.45), width: 1)
+          }
+        }
+      } else {
+        let frac = clamp(todayCount / max(1, limit), 0, 1)
+        rect(0, cy - pH * 0.34, width, pH * 0.68, radius: pH * 0.34, fill: alpha(foreground, 0.14))
+        if frac > 0 {
+          rect(0, cy - pH * 0.34, max(pH, width * frac), pH * 0.68, radius: pH * 0.34, fill: isOver ? red : alpha(foreground, 0.82))
+        }
+      }
+    }
+  }
+
+  // Minimalist 4x7 Heatmap Pulse (28 days, unmistakable even on monochrome themes)
+  component PulseGrid28(cellGap = 3.5) {
+    Canvas {
+      fill: width
+      weight: 1
+      let cols = 7; let rows = 4
+      let cellW = (width - cellGap * (cols - 1)) / cols
+      let cellH = (height - cellGap * (rows - 1)) / rows
+      let sz = min(cellW, cellH)
+      let xOff = (width - (sz * cols + cellGap * (cols - 1))) * 0.5
+      let yOff = (height - (sz * rows + cellGap * (rows - 1))) * 0.5
+      let cr = min(4.2, sz * 0.28)
+      for i in range(len(days28)) {
+        let d = days28[i]
+        let r = floor(i / 7)
+        let c = i % 7
+        let x = xOff + c * (sz + cellGap)
+        let y = yOff + r * (sz + cellGap)
+        if d.isPre {
+          rect(x, y, sz, sz, radius: cr, fill: alpha(foreground, 0.06))
+        } else if d.v == 0 {
+          rect(x + 0.6, y + 0.6, max(2, sz - 1.2), max(2, sz - 1.2), radius: cr, stroke: alpha(foreground, 0.30), width: 1)
+        } else if d.v > limit {
+          rect(x, y, sz, sz, radius: cr, fill: red)
+        } else if d.v == limit {
+          rect(x, y, sz, sz, radius: cr, fill: alpha(foreground, 0.50))
+        } else {
+          rect(x, y, sz, sz, radius: cr, fill: alpha(foreground, 0.24))
+        }
+        if d.isToday {
+          rect(x - 1, y - 1, sz + 2, sz + 2, radius: cr + 1, stroke: foreground, width: 1.4)
+        }
+      }
+    }
+  }
+
+  // Bar graph matching Steps Counter style: Y-axis ticks, gridlines, dashed cap, rounded gradient bars + sheen
+  component RhythmBars7(tallMode = false) {
+    Canvas {
+      fill: width
+      weight: 1
+      let n = len(days7)
+      let yAxisW = isWide ? 20 : 17
+      let labelH = tallMode ? 14 : 12
+      let topPad = tallMode ? 14 : 11
+      let chartH = max(32, height - labelH - topPad)
+      let chartW = width - yAxisW
+      let colW = chartW / n
+      let barW = min(tallMode ? 32 : 24, max(10, colW * 0.62))
+      let slotR = min(tallMode ? 7 : 5.5, barW * 0.34)
+      let baseLine = topPad + chartH
+
+      // Subtle horizontal gridlines + exact Y-axis labels (no harsh vertical border)
+      for tv in [0, 0.5, 1.0] {
+        let ty = baseLine - tv * chartH
+        let lbl = "${round(top7 * tv, 0)}"
+        text(lbl, yAxisW - 4, ty, size: 7.2, align: end, color: inkMuted)
+        if tv > 0 {
+          line(yAxisW, ty, width, ty, stroke: alpha(foreground, 0.11), width: 0.8)
+        }
+      }
+      line(yAxisW, baseLine, width, baseLine, stroke: alpha(foreground, 0.28), width: 1)
+
+      // Subtle dashed daily cap line
+      if limit <= top7 {
+        let gY = baseLine - (limit / top7) * chartH
+        for di in range(20) {
+          let lx = yAxisW + di * (chartW / 20)
+          line(lx, gY, lx + chartW / 40, gY, stroke: alpha(foreground, 0.42), width: 1)
+        }
+      }
+
+      // Rounded gradient bars + specular top sheen + floating values (no background track shadow)
+      for i in range(n) {
+        let d = days7[i]
+        let bx = yAxisW + i * colW + (colW - barW) * 0.5
+        let hi = d.isToday
+        let over = d.v > limit
+        let bh = d.v > 0 ? max(5, (min(d.v, top7) / top7) * chartH) : 0
+        let by = baseLine - bh
+        let topCol = over ? mix(red, white, 0.28) : (hi ? mix(foreground, white, 0.16) : mix(foreground, background, 0.18))
+        let botCol = over ? mix(red, background, 0.18) : (hi ? mix(foreground, background, 0.28) : mix(foreground, background, 0.50))
+        if d.v > 0 {
+          rect(bx, by, barW, bh, radius: min(slotR, bh * 0.45), fill: linear(bx, by, bx, baseLine, [topCol, botCol]))
+          if bh >= 10 {
+            rect(bx + 2, by + 1.5, max(2, barW - 4), 1.8, radius: 1, fill: alpha(white, hi || over ? 0.38 : 0.22))
+          }
+          if tallMode || colW >= 14 {
+            text("${d.v}", yAxisW + i * colW + colW * 0.5, by - 5.8, size: tallMode ? 7.8 : 6.8, align: center, bold: hi || over, color: over ? red : (hi ? foreground : inkSub))
+          }
+        } else {
+          rect(bx, baseLine - 2, barW, 2, radius: 1, fill: alpha(foreground, 0.20))
+        }
+        text(d.shortLbl, yAxisW + i * colW + colW * 0.5, height - 4.8, size: tallMode ? 8.5 : 7.8, align: center, bold: hi, color: hi ? foreground : inkMuted)
+      }
+    }
+  }
+
+  // ==================== HOME SCREEN TILE (SIMPLE, ICONIC, ALIVE) ====================
+  if isTinyH {
+    // 1-ROW COMPACT STRIP (2x1, 3x1, 4x1)
+    Row {
+      fill: true
+      gap: 9
+      align: center
+      padding: [4, 0]
+      onTap: { tab = "now"; selectedDayKey = today; screen() }
+
+      Column {
+        weight: 1; gap: 3
+        Row {
+          fill: width; align: bottom; justify: spaceBetween; gap: 6
+          Row {
+            align: bottom; gap: 3
+            Text { text: "${pad(todayCount, 2, "0")}"; fontSize: 18.5; bold: true; color: isOver ? red : foreground; maxLines: 1 }
+            Text { text: "/ ${limit}"; fontSize: 9.8; color: inkMuted; padding: [0, 0, 0, 2]; maxLines: 1 }
+          }
+          Row {
+            gap: 3; align: center; padding: [0, 0, 0, 2]
+            ClockIcon { sz: 9; col: isOver ? red : inkMuted }
+            Text {
+              text: isClean ? "Clean" : "${cleanStr}"
+              fontSize: 8.8; color: isOver ? red : inkMuted; maxLines: 1
+            }
+          }
+        }
+        BurningCig { cigH: 7; smokeH: 6 }
+      }
+
+      Row {
+        gap: 5; align: center
+        if tw >= 255 {
+          Box {
+            width: 28; height: 30; radius: 99
+            background: chipBg; align: center
+            onTap: {
+              if todayCount > 0 {
+                events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != today) + take(todayEvents, todayCount - 1)
+                confirmReset = 0; haptic("light")
+              }
+            }
+            Text { text: "−"; fontSize: 14; bold: true; color: todayCount > 0 ? foreground : inkDim; align: center }
+          }
+        }
+        Box {
+          width: 38; height: 30; radius: 99
+          background: isOver ? alpha(red, 0.22) : alpha(foreground, 0.14)
+          border: 1; borderColor: isOver ? alpha(red, 0.55) : alpha(foreground, 0.16)
+          align: center
+          onTap: {
+            if now != null {
+              events = drop(validEvents + [now], max(0, len(validEvents) + 1 - 500))
+              if activeTag != "none" { tagCounts = set(tagCounts, activeTag, get(tagCounts, activeTag, 0) + 1) }
+              confirmReset = 0; haptic("medium")
+            }
+          }
+          Text { text: "+1"; fontSize: 11.5; bold: true; color: foreground; align: center }
+        }
+        Box {
+          size: 24; align: center
+          onTap: { tab = "settings"; screen() }
+          GearIcon { sz: 13.5; col: inkMuted }
+        }
+      }
+    }
+  } else if isNarrow {
+    // 2x2 VERTICAL CHAMBER LAYOUT (INSPIRED BY ORIGINAL smoke.log)
+    Row {
+      fill: true
+      gap: 9
+      padding: [2, 2]
+      onTap: { tab = "now"; selectedDayKey = today; screen() }
+
+      // Left vertical cigarette chamber
+      Column {
+        width: 54; fill: height; padding: [4, 6, 4, 6]; gap: 3; radius: 11 * corners
+        background: alpha(surface, 0.46)
+        border: 1; borderColor: isOver ? alpha(red, 0.42) : alpha(foreground, 0.11)
+        align: center
+        BurningCigV {}
+        Text {
+          text: isClean ? "CLEAN" : (isOver ? "+${todayCount - limit}" : "${todayCount}/${limit}")
+          fontSize: 7.5; bold: true; letterSpacing: 0.4
+          color: isOver ? red : (isClean ? inkMuted : inkSub); align: center; maxLines: 1
+        }
+      }
+
+      // Right stack: header -> count/timer -> stacked +1 / -
+      Column {
+        weight: 1; fill: height; justify: spaceBetween
+
+        Row {
+          fill: width; align: center; justify: spaceBetween
+          Row {
+            gap: 4; align: center
+            SmokeIcon { sz: 13.5; col: foreground }
+            Text { text: "Smoke Log"; fontSize: 11.2; bold: true; color: inkSub; maxLines: 1 }
+          }
+          Box {
+            size: 20; align: center
+            onTap: { tab = "settings"; screen() }
+            GearIcon { sz: 12.5; col: inkMuted }
+          }
+        }
+
+        Column {
+          fill: width; gap: 2
+          Row {
+            align: bottom; gap: 3
+            Text { text: "${pad(todayCount, 2, "0")}"; fontSize: 32; bold: true; color: isOver ? red : foreground; letterSpacing: -1; maxLines: 1 }
+            Text { text: "/ ${limit}"; fontSize: 12; color: inkMuted; padding: [0, 0, 0, 5]; maxLines: 1 }
+          }
+          Row {
+            gap: 3; align: center
+            ClockIcon { sz: 9.5; col: isOver ? red : inkMuted }
+            Text {
+              text: isClean ? "Clean day" : "${cleanStr} ago"
+              fontSize: 9.5; color: isOver ? red : inkMuted; maxLines: 1
+            }
+          }
+        }
+
+        Column {
+          fill: width; gap: 5
+          Row {
+            fill: width; height: 34; radius: 9 * corners; align: center; justify: center; gap: 4
+            background: isOver ? alpha(red, 0.22) : alpha(foreground, 0.14)
+            border: 1; borderColor: isOver ? alpha(red, 0.55) : alpha(foreground, 0.18)
+            onTap: {
+              if now != null {
+                events = drop(validEvents + [now], max(0, len(validEvents) + 1 - 500))
+                if activeTag != "none" { tagCounts = set(tagCounts, activeTag, get(tagCounts, activeTag, 0) + 1) }
+                confirmReset = 0; haptic("medium")
+              }
+            }
+            FlameIcon { sz: 12; col: isOver ? red : cigFlameCol }
+            Text { text: "+1"; fontSize: 12; bold: true; color: foreground }
+          }
+          Box {
+            fill: width; height: 24; radius: 7 * corners; align: center
+            background: chipBg
+            onTap: {
+              if todayCount > 0 {
+                events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != today) + take(todayEvents, todayCount - 1)
+                confirmReset = 0; haptic("light")
+              }
+            }
+            Text { text: "−1"; fontSize: 10.5; bold: true; color: todayCount > 0 ? foreground : inkDim; align: center }
+          }
+        }
+      }
+    }
+  } else {
+    // 3x2, 4x2, 4x3+ — VERTICAL CIGARETTE CHAMBER + BARS + TALL +1 / -1 DOCK
+    Row {
+      fill: true
+      gap: isWide ? 12 : 10
+      padding: [2, 2]
+      onTap: { tab = "now"; selectedDayKey = today; screen() }
+
+      // Left tall vertical cigarette chamber (signature nod to original smoke.log)
+      Column {
+        width: isTall ? 72 : (isWide ? 64 : 56)
+        fill: height; padding: [4, 7, 4, 6]; gap: 4; radius: 12 * corners
+        background: alpha(surface, 0.46)
+        border: 1; borderColor: isOver ? alpha(red, 0.42) : alpha(foreground, 0.11)
+        align: center
+        BurningCigV {}
+        Text {
+          text: isClean ? "CLEAN" : (isOver ? "+${todayCount - limit} OVER" : "${todayCount}/${limit}")
+          fontSize: isTall ? 8.5 : 7.5; bold: true; letterSpacing: 0.4
+          color: isOver ? red : (isClean ? inkMuted : inkSub); align: center; maxLines: 1
+        }
+      }
+
+      // Right side: quiet header + (count & 7-day bars | tall +1 / - column)
+      Column {
+        weight: 1; fill: height; gap: isTall ? 10 : 6
+
+        Row {
+          fill: width; align: center; justify: spaceBetween
+          Row {
+            gap: 6; align: center
+            SmokeIcon { sz: isTall ? 16 : 14.5; col: foreground }
+            Text { text: "Smoke Log"; fontSize: isTall ? 13.5 : 12; bold: true; color: inkSub; maxLines: 1 }
+            Row {
+              gap: 3; align: center; padding: [4, 0, 0, 0]
+              ClockIcon { sz: 10; col: isOver ? red : inkMuted }
+              Text {
+                text: isClean ? "Clean day" : "${cleanStr} ago"
+                fontSize: isTall ? 10.5 : 9.5; color: isOver ? red : inkMuted; maxLines: 1
+              }
+            }
+          }
+          Box {
+            size: 22; align: center
+            onTap: { tab = "settings"; screen() }
+            GearIcon { sz: 13.5; col: inkMuted }
+          }
+        }
+
+        Row {
+          fill: width; weight: 1; gap: isWide ? 12 : 9
+
+          // Middle: crisp count hero + clean 7-day pill bars
+          Column {
+            weight: 1; fill: height; gap: isTall ? 8 : 4
+            Row {
+              fill: width; align: bottom; justify: spaceBetween
+              Row {
+                align: bottom; gap: 5
+                Text { text: "${pad(todayCount, 2, "0")}"; fontSize: isTall ? 38 : 30; bold: true; color: isOver ? red : foreground; letterSpacing: -1.1; maxLines: 1 }
+                Text { text: "/ ${limit}"; fontSize: isTall ? 14 : 12.5; color: inkMuted; padding: [0, 0, 0, 5]; maxLines: 1 }
+              }
+              if isWide && !isClean {
+                Text {
+                  text: isOver ? "${todayCount - limit} over" : "${limit - todayCount} left"
+                  fontSize: 10; bold: isOver; color: isOver ? red : inkMuted; padding: [0, 0, 0, 6]; maxLines: 1
+                }
+              }
+            }
+            RhythmBars7 { tallMode: isTall }
+          }
+
+          // Right: iconic tall +1 pill over compact -1 button (classic thumb reach!)
+          Column {
+            width: isTall ? 68 : (isWide ? 64 : 56); fill: height; gap: 6
+            Column {
+              fill: width; weight: 2; radius: 10 * corners; align: center; justify: center; gap: 3
+              background: press == "plus" ? alpha(red, 0.34) : (isOver ? alpha(red, 0.22) : alpha(foreground, 0.14))
+              border: 1; borderColor: isOver ? alpha(red, 0.58) : alpha(foreground, 0.18)
+              onPress: { press = "plus"; haptic("light") }
+              onRelease: press = ""
+              onTap: {
+                if now != null {
+                  events = drop(validEvents + [now], max(0, len(validEvents) + 1 - 500))
+                  if activeTag != "none" { tagCounts = set(tagCounts, activeTag, get(tagCounts, activeTag, 0) + 1) }
+                  confirmReset = 0; haptic("medium")
+                }
+              }
+              FlameIcon { sz: isTall ? 16 : 13.5; col: isOver ? red : cigFlameCol }
+              Text { text: "+1"; fontSize: isTall ? 15 : 13; bold: true; color: foreground; align: center }
+            }
+            Box {
+              fill: width; weight: 1; radius: 9 * corners; align: center
+              background: chipBg
+              onTap: {
+                if todayCount > 0 {
+                  events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != today) + take(todayEvents, todayCount - 1)
+                  confirmReset = 0; haptic("light")
+                }
+              }
+              Text { text: "−1"; fontSize: isTall ? 13 : 11.5; bold: true; color: todayCount > 0 ? foreground : inkDim; align: center }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ==================== FULL-SCREEN EDITORIAL DASHBOARD ====================
+  screen {
+    title: ""
+
+    Column {
+      fill: true
+      gap: 0
+      padding: [0, 8, 0, 12]
+
+      // Compact Editorial Top Header
+      Row {
+        fill: width
+        padding: [18, 6, 18, 10]
+        align: center
+        justify: spaceBetween
+
+        Row {
+          gap: 8; align: center
+          SmokeIcon { sz: 20; col: foreground }
+          Text {
+            text: tab == "now" ? "Smoke Log" : (tab == "calendar" ? "Calendar" : (tab == "stats" ? "Insights" : "Settings"))
+            fontSize: 19; bold: true; color: foreground; letterSpacing: -0.3
+          }
+        }
+
+        Row {
+          padding: [10, 4]; radius: 99
+          background: isOver ? alpha(red, 0.14) : alpha(foreground, 0.06)
+          border: 1; borderColor: isOver ? alpha(red, 0.42) : panelBorder
+          align: center
+          Text {
+            text: streakCalc.cur > 0 ? "${streakCalc.cur}d clean" : statusPillText
+            fontSize: 9.5; bold: true; letterSpacing: 0.6
+            color: isOver ? red : inkSub
+          }
+        }
+      }
+
+      // Main Scroll Body
+      Column {
+        scroll: true
+        weight: 1
+        fill: width
+        padding: [16, 2, 16, 16]
+        gap: 12
+
+        if tab == "now" {
+          // ==================== NOW: SMOKE-FREE CLOCK + ALLOWANCE PIPS ====================
+          Column {
+            fill: width; padding: [18, 18, 18, 16]; gap: 14; radius: 16 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; justify: spaceBetween; align: center
+              Text { text: "TIME SINCE LAST"; fontSize: 9.5; bold: true; letterSpacing: 1.2; color: inkMuted }
+              Text { text: lastAt == 0 ? "no entries" : "last ${lastClockStr}"; fontSize: 10.5; color: inkMuted }
+            }
+
+            Column {
+              fill: width; gap: 4
+              Text {
+                text: lastAt == 0 ? "Clean start" : cleanStr
+                fontSize: 44; bold: true; color: foreground; letterSpacing: -1.4; maxLines: 1
+              }
+              Text {
+                text: statusSentence + (len(todayEvents) >= 2 ? "  ·  avg gap ${avgGapStr}" : "")
+                fontSize: 12; color: isOver ? red : inkSub
+              }
+            }
+
+            Box { fill: width; height: 1; background: ruleCol }
+
+            Column {
+              fill: width; gap: 4
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Text { text: "TODAY'S ALLOWANCE"; fontSize: 9; bold: true; letterSpacing: 1.0; color: inkMuted }
+                Text { text: "${todayCount} / ${limit}"; fontSize: 11.5; bold: true; color: isOver ? red : foreground }
+              }
+              BurningCig { cigH: 19; smokeH: 42 }
+            }
+          }
+
+          // Action Pair: Log smoke | Beat craving
+          Row {
+            fill: width; gap: 10
+            Column {
+              weight: 1; padding: [14, 14]; gap: 4; radius: 14 * corners
+              background: isOver ? alpha(red, 0.16) : alpha(foreground, 0.10)
+              border: 1; borderColor: isOver ? alpha(red, 0.58) : alpha(foreground, 0.24)
+              onTap: {
+                if now != null {
+                  events = drop(validEvents + [now], max(0, len(validEvents) + 1 - 500))
+                  if activeTag != "none" { tagCounts = set(tagCounts, activeTag, get(tagCounts, activeTag, 0) + 1) }
+                  confirmReset = 0; haptic("medium")
+                }
+              }
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Row { gap: 6; align: center; FlameIcon { sz: 14; col: isOver ? red : cigFlameCol }; Text { text: "Log smoke"; fontSize: 13.5; bold: true; color: foreground } }
+                Text { text: "+1"; fontSize: 13; bold: true; color: isOver ? red : inkSub }
+              }
+              Text { text: activeTag == "none" ? "No trigger tag" : "Tag: ${activeTag}"; fontSize: 10.5; color: inkMuted }
+            }
+
+            Column {
+              weight: 1; padding: [14, 14]; gap: 4; radius: 14 * corners
+              background: alpha(surface, 0.62)
+              border: 1; borderColor: alpha(foreground, 0.14)
+              onTap: {
+                if today != "" {
+                  resistedLog = set(resistedLog, today, get(resistedLog, today, 0) + 1)
+                  confirmReset = 0; haptic("light")
+                }
+              }
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Row { gap: 6; align: center; ShieldIcon { sz: 14; col: foreground }; Text { text: "Resist"; fontSize: 13.5; bold: true; color: foreground } }
+                Text { text: "+1"; fontSize: 13; bold: true; color: inkSub }
+              }
+              Text {
+                text: packPrice > 0 ? "${todayResisted} today · saves ${currency}${round(stickCost, 0)}" : "${todayResisted} resisted today"
+                fontSize: 10.5; color: inkMuted
+              }
+            }
+          }
+
+          // Quick Trigger Chips (slim flat row)
+          Row {
+            fill: width; gap: 5
+            for tg in tagOptions {
+              let sel = activeTag == tg.id
+              Box {
+                weight: 1; padding: [0, 7]; radius: 99; align: center
+                background: sel ? alpha(foreground, 0.18) : alpha(foreground, 0.04)
+                border: 1; borderColor: sel ? alpha(foreground, 0.45) : panelBorder
+                onTap: { activeTag = tg.id; haptic("light") }
+                Text { text: tg.label; fontSize: 9.5; bold: sel; color: sel ? foreground : inkMuted; align: center; maxLines: 1 }
+              }
+            }
+          }
+
+          // 2-Card Pulse Strip
+          Row {
+            fill: width; gap: 10
+            Column {
+              weight: 1; padding: 13; gap: 6; radius: 14 * corners
+              background: panelBg; border: 1; borderColor: panelBorder
+              onTap: tab = "stats"
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Row { gap: 5; align: center; BarIcon { sz: 11; col: inkMuted }; Text { text: "7-DAY"; fontSize: 9; bold: true; letterSpacing: 1.0; color: inkMuted } }
+                Text { text: "${avg7}/d"; fontSize: 10; color: inkSub }
+              }
+              Text { text: "${sum7}"; fontSize: 24; bold: true; color: foreground }
+              Canvas {
+                fill: width; height: 22
+                let sw = width / 7
+                for i in range(7) {
+                  let d = days7[i]
+                  let cx = i * sw + sw * 0.5
+                  let bh = d.v > 0 ? max(4, (min(d.v, top7) / top7) * 20) : 0
+                  if d.v > 0 {
+                    rect(cx - 3.5, height - bh, 7, bh, radius: 3.5, fill: d.v > limit ? red : alpha(foreground, d.isToday ? 0.85 : 0.36))
+                  } else {
+                    circle(cx, height - 3, 2.1, stroke: alpha(foreground, 0.38), width: 1)
+                  }
+                }
+              }
+            }
+
+            Column {
+              weight: 1; padding: 13; gap: 6; radius: 14 * corners
+              background: panelBg; border: 1; borderColor: panelBorder
+              onTap: { tab = "calendar"; if selectedDayKey == "" { selectedDayKey = today } }
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Row { gap: 5; align: center; CalIcon { sz: 11; col: inkMuted }; Text { text: "MONTH"; fontSize: 9; bold: true; letterSpacing: 1.0; color: inkMuted } }
+                Text { text: "${monthAvg}/d"; fontSize: 10; color: inkSub }
+              }
+              Text { text: packPrice > 0 ? "${currency}${monthSpend}" : "${curMonthTotal}"; fontSize: 24; bold: true; color: foreground }
+              Text {
+                text: packPrice > 0 ? "Saved ${currency}${savedMoney} · ${totalResisted} won" : "${totalResisted} cravings won"
+                fontSize: 10.5; color: inkSub; maxLines: 1
+              }
+            }
+          }
+
+          // Today's Timeline Rail (chronological ledger with hairline connector)
+          Column {
+            fill: width; padding: 14; gap: 10; radius: 14 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; align: center; gap: 8
+              Row {
+                weight: 1; gap: 5; align: center
+                ClockIcon { sz: 11.5; col: inkMuted }
+                Text { text: "TODAY'S TIMELINE"; fontSize: 9.5; bold: true; letterSpacing: 1.0; color: inkMuted }
+              }
+              if todayCount > 0 {
+                Text {
+                  text: "Undo last"; fontSize: 10; bold: true; color: inkSub
+                  padding: [8, 4]; radius: 99; background: chipBg
+                  onTap: {
+                    events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != today) + take(todayEvents, todayCount - 1)
+                    confirmReset = 0; haptic("light")
+                  }
+                }
+                Text {
+                  text: confirmReset > 0 && now != null && now - confirmReset <= 5 ? "Confirm?" : "Clear"
+                  fontSize: 10; bold: true
+                  color: confirmReset > 0 && now != null && now - confirmReset <= 5 ? red : inkMuted
+                  padding: [8, 4]; radius: 99
+                  background: confirmReset > 0 && now != null && now - confirmReset <= 5 ? alpha(red, 0.20) : chipBg
+                  onTap: {
+                    if confirmReset > 0 && now != null && now - confirmReset <= 5 {
+                      events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != today)
+                      if today != "" { log = remove(log, today) }
+                      confirmReset = 0; haptic("medium")
+                    } else if now != null {
+                      confirmReset = now; haptic("light")
+                    }
+                  }
+                }
+              }
+            }
+
+            if len(todayEvents) == 0 {
+              Text { text: "Nothing logged today — keep the rail empty."; fontSize: 12; color: inkSub; padding: [2, 2] }
+            } else {
+              Column {
+                fill: width; gap: 0
+                for t, idx in reverse(todayEvents) key "${t}-${idx}" {
+                  let numIdx = len(todayEvents) - idx
+                  let prevT = numIdx >= 2 ? todayEvents[numIdx - 2] : 0
+                  let gapS = prevT > 0 ? max(0, t - prevT) : 0
+                  let gapLabel = prevT == 0 ? "first today" : gapS < 60 ? "+${gapS}s" : "+${fmtDuration(gapS)}"
+                  let isLastRow = idx == len(todayEvents) - 1
+                  Row {
+                    fill: width; gap: 10; align: center; height: 28
+                    Canvas {
+                      width: 14; height: 28
+                      let cx = width * 0.5; let cy = height * 0.5
+                      if idx > 0 { line(cx, 0, cx, cy, stroke: alpha(foreground, 0.16), width: 1.2) }
+                      if !isLastRow { line(cx, cy, cx, height, stroke: alpha(foreground, 0.16), width: 1.2) }
+                      circle(cx, cy, numIdx > limit ? 3.8 : 3.0, fill: numIdx > limit ? red : foreground)
+                    }
+                    Text { text: fmtTime(t, "HH:mm:ss"); fontSize: 12; bold: idx == 0; color: foreground; weight: 1 }
+                    Text { text: "#${pad(numIdx, 2, "0")}"; fontSize: 10; color: numIdx > limit ? red : inkDim }
+                    Text { text: gapLabel; fontSize: 10.5; color: inkMuted; width: 72; align: end }
+                  }
+                }
+              }
+            }
+          }
+        } else if tab == "calendar" {
+          // ==================== CALENDAR: MONTH GRID & DAY EDITOR ====================
+          Column {
+            fill: width; padding: 14; gap: 12; radius: 16 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; align: center; justify: spaceBetween
+              Row {
+                size: 32; radius: 99; background: chipBg; align: center; justify: center
+                onTap: monthOffset = monthOffset - 1
+                Text { text: "‹"; fontSize: 18; bold: true; color: foreground }
+              }
+              Row {
+                gap: 8; align: center
+                Text { text: monthLabel; fontSize: 15.5; bold: true; color: foreground }
+                if monthOffset != 0 {
+                  Text {
+                    text: "Today"; fontSize: 9.5; bold: true; color: foreground
+                    padding: [7, 2]; radius: 99; background: alpha(foreground, 0.12)
+                    onTap: { monthOffset = 0; selectedDayKey = today }
+                  }
+                }
+              }
+              Row {
+                size: 32; radius: 99; background: chipBg; align: center; justify: center
+                opacity: monthOffset >= 0 ? 0.30 : 1.0
+                onTap: { if monthOffset < 0 { monthOffset = monthOffset + 1 } }
+                Text { text: "›"; fontSize: 18; bold: true; color: foreground }
+              }
+            }
+
+            // Clean hairline 4-stat ledger bar
+            Row {
+              fill: width; padding: [0, 6]; align: center
+              Column { weight: 1; align: center; gap: 1; Text { text: "${monthTotal}"; fontSize: 14; bold: true; color: foreground }; Text { text: "TOTAL"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+              Box { width: 1; height: 22; background: ruleCol }
+              Column { weight: 1; align: center; gap: 1; Text { text: "${monthAvg}"; fontSize: 14; bold: true; color: monthAvg <= limit ? foreground : red }; Text { text: "AVG/D"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+              Box { width: 1; height: 22; background: ruleCol }
+              Column { weight: 1; align: center; gap: 1; Text { text: "${monthClean}d"; fontSize: 14; bold: true; color: foreground }; Text { text: "CLEAN"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+              Box { width: 1; height: 22; background: ruleCol }
+              Column { weight: 1; align: center; gap: 1; Text { text: "${monthUnder}/${len(elapsedMonthDays)}"; fontSize: 13; bold: true; color: inkSub }; Text { text: "IN CAP"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+            }
+
+            Row {
+              fill: width; gap: 4
+              for wd in ["M", "T", "W", "T", "F", "S", "S"] {
+                Text { weight: 1; text: wd; fontSize: 9; color: inkDim; align: center }
+              }
+            }
+
+            Column {
+              fill: width; gap: 4
+              for wk, wi in calCells key "${selPrefix}-${wi}" {
+                Row {
+                  fill: width; gap: 4
+                  for cell in wk {
+                    if cell.blank {
+                      Box { weight: 1; height: 39 }
+                    } else {
+                      let isSel = effSelDay == cell.dk
+                      let isTod = cell.dk == today
+                      let over = cell.v > limit
+                      let zero = !cell.isFuture && cell.v == 0
+                      Box {
+                        weight: 1; height: 39; radius: 8 * corners
+                        background: cell.isFuture ? transparent : (over ? alpha(red, 0.24) : (zero ? transparent : alpha(foreground, cell.v == limit ? 0.14 : 0.08)))
+                        border: isSel ? 1.6 : (isTod || zero ? 1 : 0)
+                        borderColor: isSel ? foreground : (isTod ? alpha(foreground, 0.50) : (zero ? alpha(foreground, 0.22) : transparent))
+                        align: center
+                        onTap: { if !cell.isFuture { selectedDayKey = cell.dk; haptic("light") } }
+                        Column {
+                          fill: true; align: center; justify: center; gap: 0
+                          Text { text: "${cell.d}"; fontSize: 9; color: cell.isFuture ? inkDim : inkMuted; align: center }
+                          Text {
+                            text: cell.isFuture ? "·" : "${cell.v}"
+                            fontSize: 11.5; bold: !cell.isFuture
+                            color: cell.isFuture ? inkDim : (over ? red : (zero ? inkSub : foreground))
+                            align: center
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Selected Day Editor Card
+          Column {
+            fill: width; padding: 14; gap: 10; radius: 14 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; justify: spaceBetween; align: center
+              Text { text: effSelLabel; fontSize: 12.5; bold: true; color: foreground }
+              Text { text: "${effSelResisted} resisted"; fontSize: 10.5; color: inkSub }
+            }
+
+            Row {
+              fill: width; gap: 7; align: center
+              Box {
+                weight: 1; height: 36; align: center; radius: 99
+                background: chipBg; border: 1; borderColor: alpha(foreground, effSelCount > 0 ? 0.22 : 0.08)
+                onTap: {
+                  if effSelCount > 0 && effSelDay <= today {
+                    if effSelDay == today {
+                      events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != today) + take(todayEvents, todayCount - 1)
+                    } else {
+                      let nv = max(0, effSelCount - 1)
+                      log = nv > 0 ? set(log, effSelDay, nv) : remove(log, effSelDay)
+                      if len(get(eventsByDay, effSelDay, [])) > 0 {
+                        let dEv = get(eventsByDay, effSelDay, [])
+                        events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != effSelDay) + take(dEv, max(0, len(dEv) - 1))
+                      }
+                    }
+                    haptic("light")
+                  }
+                }
+                Text { text: "−1"; fontSize: 12.5; bold: true; color: effSelCount > 0 ? foreground : inkDim; align: center }
+              }
+
+              Column {
+                width: 60; align: center; gap: 0
+                Text { text: pad(effSelCount, 2, "0"); fontSize: 21; bold: true; color: effSelOver ? red : foreground; align: center }
+                Text { text: "/ ${limit}"; fontSize: 9; color: inkMuted; align: center }
+              }
+
+              Box {
+                weight: 1; height: 36; align: center; radius: 99
+                background: effSelOver ? alpha(red, 0.20) : alpha(foreground, 0.12)
+                border: 1; borderColor: effSelOver ? alpha(red, 0.62) : alpha(foreground, 0.26)
+                onTap: {
+                  if effSelDay <= today {
+                    if effSelDay == today && now != null {
+                      events = drop(validEvents + [now], max(0, len(validEvents) + 1 - 500))
+                    } else {
+                      let nv = effSelCount + 1
+                      log = set(log, effSelDay, nv)
+                      let noonTs = parseTime("${effSelDay} 12:00", "yyyyMMdd HH:mm")
+                      if len(get(eventsByDay, effSelDay, [])) > 0 && noonTs != null {
+                        events = validEvents + [noonTs]
+                      }
+                    }
+                    haptic("medium")
+                  }
+                }
+                Text { text: "+1"; fontSize: 12.5; bold: true; color: foreground; align: center }
+              }
+            }
+
+            Row {
+              fill: width; gap: 7
+              Box {
+                weight: 1; height: 32; align: center; radius: 99
+                background: chipBg; border: 1; borderColor: alpha(foreground, 0.14)
+                onTap: {
+                  if effSelDay <= today {
+                    resistedLog = set(resistedLog, effSelDay, get(resistedLog, effSelDay, 0) + 1)
+                    haptic("light")
+                  }
+                }
+                Text { text: "+1 Resisted"; fontSize: 10.5; color: inkSub; align: center }
+              }
+              Box {
+                width: 82; height: 32; align: center; radius: 99
+                background: effSelCount > 0 ? alpha(red, 0.12) : chipBg
+                border: 1; borderColor: effSelCount > 0 ? alpha(red, 0.45) : panelBorder
+                onTap: {
+                  if effSelCount > 0 && effSelDay <= today {
+                    events = validEvents.filter(t => fmtTime(t, "yyyyMMdd") != effSelDay)
+                    log = remove(log, effSelDay)
+                    haptic("medium")
+                  }
+                }
+                Text { text: "ZERO"; fontSize: 10; bold: true; color: effSelCount > 0 ? red : inkDim; align: center }
+              }
+            }
+          }
+
+          // Month-by-Month Ledger
+          Column {
+            fill: width; padding: 14; gap: 10; radius: 14 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+            Text { text: "MONTHLY LEDGER (${len(monthSummaries)})"; fontSize: 9.5; bold: true; letterSpacing: 1.0; color: inkMuted }
+            for ms, mi in monthSummaries key ms.mk {
+              Column {
+                fill: width; gap: 6
+                onTap: { monthOffset = ms.offset; haptic("light") }
+                if mi > 0 { Box { fill: width; height: 1; background: ruleCol } }
+                Row {
+                  fill: width; justify: spaceBetween; align: center
+                  Text { text: ms.label; fontSize: 12.5; bold: ms.mk == selPrefix; color: ms.mk == selPrefix ? foreground : inkSub }
+                  Text { text: "${ms.total}  ·  ${round(ms.total / ms.days, 1)}/d  ·  ${ms.over} over"; fontSize: 10.5; color: inkMuted }
+                }
+                Canvas {
+                  fill: width; height: 3.5
+                  let frac = clamp(ms.total / max(1, maxMonthTotal), 0, 1)
+                  rect(0, 0, width, height, radius: 2, fill: alpha(foreground, 0.12))
+                  if frac > 0 { rect(0, 0, max(4, width * frac), height, radius: 2, fill: ms.mk == selPrefix ? red : alpha(foreground, 0.55)) }
+                }
+              }
+            }
+          }
+        } else if tab == "stats" {
+          // ==================== INSIGHTS: 14D RHYTHM, MONEY & PEAK COLUMNS ====================
+          Column {
+            fill: width; padding: 15; gap: 12; radius: 16 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; justify: spaceBetween; align: bottom
+              Column {
+                gap: 1
+                Text { text: "14-DAY RHYTHM"; fontSize: 9; bold: true; letterSpacing: 1.0; color: inkMuted }
+                Text { text: "${avg7}/d"; fontSize: 30; bold: true; color: avg7 <= limit ? foreground : red }
+              }
+              Column {
+                align: end; gap: 1
+                Text { text: "${sum7} in last 7d"; fontSize: 12.5; bold: true; color: foreground }
+                Text { text: "${inCap14}/14 days in cap"; fontSize: 10.5; color: inkMuted }
+              }
+            }
+
+            // 14-day bar chart matching Steps Counter style (gradient bars + sheen + gridlines + dashed cap)
+            Canvas {
+              fill: width; height: 162
+              let n = len(days14)
+              let yAxisW = 22
+              let labelH = 22
+              let topPad = 14
+              let chartH = max(48, height - labelH - topPad)
+              let chartW = width - yAxisW
+              let colW = chartW / n
+              let barW = min(18, max(7, colW * 0.64))
+              let slotR = min(5, barW * 0.36)
+              let baseLine = topPad + chartH
+
+              for tv in [0, 0.5, 1.0] {
+                let ty = baseLine - tv * chartH
+                text("${round(top14 * tv, 0)}", yAxisW - 5, ty, size: 7.5, align: end, color: inkMuted)
+                if tv > 0 {
+                  line(yAxisW, ty, width, ty, stroke: alpha(foreground, 0.11), width: 0.8)
+                }
+              }
+              line(yAxisW, baseLine, width, baseLine, stroke: alpha(foreground, 0.28), width: 1)
+
+              if limit <= top14 {
+                let gY = baseLine - (limit / top14) * chartH
+                for di in range(22) {
+                  let lx = yAxisW + di * (chartW / 22)
+                  line(lx, gY, lx + chartW / 44, gY, stroke: alpha(foreground, 0.42), width: 1)
+                }
+              }
+
+              for i in range(n) {
+                let d = days14[i]
+                let bx = yAxisW + i * colW + (colW - barW) * 0.5
+                let hi = d.isToday
+                let over = d.v > limit
+                let bh = d.v > 0 ? max(5, (min(d.v, top14) / top14) * chartH) : 0
+                let by = baseLine - bh
+                let topCol = over ? mix(red, white, 0.28) : (hi ? mix(foreground, white, 0.16) : mix(foreground, background, 0.18))
+                let botCol = over ? mix(red, background, 0.18) : (hi ? mix(foreground, background, 0.28) : mix(foreground, background, 0.50))
+                if d.v > 0 {
+                  rect(bx, by, barW, bh, radius: min(slotR, bh * 0.45), fill: linear(bx, by, bx, baseLine, [topCol, botCol]))
+                  if bh >= 10 {
+                    rect(bx + 1.5, by + 1.5, max(2, barW - 3), 1.6, radius: 1, fill: alpha(white, hi || over ? 0.36 : 0.22))
+                  }
+                  text("${d.v}", yAxisW + i * colW + colW * 0.5, by - 6.0, size: 7.0, bold: hi || over, align: center, color: over ? red : (hi ? foreground : inkSub))
+                } else {
+                  rect(bx, baseLine - 2, barW, 2, radius: 1, fill: alpha(foreground, 0.20))
+                }
+                text(d.shortLbl, yAxisW + i * colW + colW * 0.5, height - 13, size: 7.8, bold: hi, align: center, color: hi ? foreground : inkMuted)
+                text(d.dd, yAxisW + i * colW + colW * 0.5, height - 4, size: 6.8, align: center, color: hi ? foreground : inkDim)
+              }
+            }
+          }
+
+          // Cost & Savings Split Card
+          if packPrice > 0 {
+            Row {
+              fill: width; padding: 15; gap: 14; radius: 14 * corners; align: center
+              background: panelBg; border: 1; borderColor: panelBorder
+              Column {
+                weight: 1; gap: 2
+                Text { text: "MONTH SPENT"; fontSize: 9; bold: true; letterSpacing: 1.0; color: inkMuted }
+                Text { text: "${currency}${fmtNum(monthSpend)}"; fontSize: 22; bold: true; color: foreground }
+                Text { text: "All-time ${currency}${fmtNum(allTimeSpend)}"; fontSize: 10; color: inkMuted }
+              }
+              Box { width: 1; height: 46; background: ruleCol }
+              Column {
+                weight: 1; gap: 2
+                Text { text: "SAVED"; fontSize: 9; bold: true; letterSpacing: 1.0; color: inkMuted }
+                Text { text: "${currency}${fmtNum(savedMoney)}"; fontSize: 22; bold: true; color: foreground }
+                Text { text: "${totalResisted} won · ${currency}${fmtNum(capDaySpend * 30)} cap"; fontSize: 10; color: inkMuted; maxLines: 1 }
+              }
+            }
+          }
+
+          // Peak Hours as 4 Vertical Silhouette Columns
+          Column {
+            fill: width; padding: 15; gap: 10; radius: 14 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+            Text { text: "WHEN YOU SMOKE (30D)"; fontSize: 9.5; bold: true; letterSpacing: 1.0; color: inkMuted }
+
+            Row {
+              fill: width; gap: 10; align: end; height: 108
+              for tb in todBuckets {
+                let frac = clamp(tb.cnt / max(1, maxTod), 0, 1)
+                let isPeak = tb.cnt == maxTod && tb.cnt > 0
+                Column {
+                  weight: 1; align: center; gap: 4
+                  Text { text: "${tb.cnt}"; fontSize: 11; bold: isPeak; color: isPeak ? red : inkSub; align: center }
+                  Canvas {
+                    width: 34; height: 64
+                    rect(0, 0, width, height, radius: 7, fill: alpha(foreground, 0.06))
+                    if tb.cnt > 0 {
+                      let bh = max(6, frac * height)
+                      rect(0, height - bh, width, bh, radius: 7, fill: isPeak ? red : alpha(foreground, 0.42))
+                    }
+                  }
+                  Text { text: tb.short; fontSize: 10; bold: isPeak; color: isPeak ? foreground : inkSub; align: center }
+                  Text { text: tb.rng; fontSize: 8; color: inkDim; align: center }
+                }
+              }
+            }
+          }
+
+          // All-Time Ledger & Triggers
+          Column {
+            fill: width; padding: 15; gap: 10; radius: 14 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+            Text { text: "ALL-TIME SNAPSHOT"; fontSize: 9.5; bold: true; letterSpacing: 1.0; color: inkMuted }
+
+            Row {
+              fill: width; align: center
+              Column { weight: 1; align: center; gap: 1; Text { text: "${totalAll}"; fontSize: 16; bold: true; color: foreground }; Text { text: "TOTAL"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+              Box { width: 1; height: 24; background: ruleCol }
+              Column { weight: 1; align: center; gap: 1; Text { text: "${cleanDaysAll}/${trackedDays}"; fontSize: 15; bold: true; color: foreground }; Text { text: "CLEAN"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+              Box { width: 1; height: 24; background: ruleCol }
+              Column { weight: 1; align: center; gap: 1; Text { text: "${totalResisted}"; fontSize: 16; bold: true; color: foreground }; Text { text: "RESISTED"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+              Box { width: 1; height: 24; background: ruleCol }
+              Column { weight: 1; align: center; gap: 1; Text { text: "${streakCalc.best}d"; fontSize: 16; bold: true; color: foreground }; Text { text: "BEST"; fontSize: 8; letterSpacing: 0.7; color: inkMuted } }
+            }
+
+            if sum(values(tagCounts)) > 0 {
+              Box { fill: width; height: 1; background: ruleCol }
+              Text { text: "TRIGGERS"; fontSize: 8.5; bold: true; letterSpacing: 0.9; color: inkMuted }
+              for tg in tagOptions.filter(x => x.id != "none") {
+                let tc = get(tagCounts, tg.id, 0)
+                if tc > 0 {
+                  Column {
+                    fill: width; gap: 4
+                    Row { fill: width; justify: spaceBetween; Text { text: tg.label; fontSize: 11; color: inkSub }; Text { text: "${tc}"; fontSize: 11; bold: true; color: foreground } }
+                    Canvas {
+                      fill: width; height: 3.5
+                      rect(0, 0, width, height, radius: 2, fill: alpha(foreground, 0.12))
+                      rect(0, 0, max(5, width * clamp(tc / max(1, maxTagCnt), 0, 1)), height, radius: 2, fill: alpha(foreground, 0.65))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          // ==================== SETTINGS: CALM ALLOWANCE, COST & BACKUP ====================
+          Column {
+            fill: width; padding: 16; gap: 14; radius: 16 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; justify: spaceBetween; align: center
+              Column {
+                gap: 2
+                Text { text: "Daily allowance"; fontSize: 14; bold: true; color: foreground }
+                Text {
+                  text: packPrice > 0 ? "~${currency}${fmtNum(capDaySpend)}/day · ~${currency}${fmtNum(capDaySpend * 30)}/mo" : "Warn after this many per day"
+                  fontSize: 11; color: inkMuted
+                }
+              }
+              Row {
+                gap: 8; align: center
+                Box {
+                  size: 32; radius: 99; background: chipBg; border: 1; borderColor: panelBorder; align: center
+                  onTap: { limit = max(1, limit - 1); haptic("light") }
+                  Text { text: "−"; fontSize: 16; bold: true; color: foreground; align: center }
+                }
+                Text { text: "${limit}"; fontSize: 22; bold: true; color: foreground; width: 32; align: center }
+                Box {
+                  size: 32; radius: 99; background: chipBg; border: 1; borderColor: panelBorder; align: center
+                  onTap: { limit = min(50, limit + 1); haptic("light") }
+                  Text { text: "+"; fontSize: 16; bold: true; color: foreground; align: center }
+                }
+              }
+            }
+
+            Row {
+              fill: width; height: 28; align: center
+              Slider {
+                weight: 1; height: 28; value: clamp(limit, 1, 30); min: 1; max: 30; step: 1; live: true
+                color: red; track: alpha(foreground, 0.16)
+                onChange: limit = round(value, 0)
+              }
+            }
+
+            Row {
+              fill: width; gap: 6
+              for cap in [2, 3, 5, 8, 10] {
+                let sel = limit == cap
+                Box {
+                  weight: 1; padding: [0, 7]; radius: 99; align: center
+                  background: sel ? alpha(foreground, 0.18) : alpha(foreground, 0.04)
+                  border: 1; borderColor: sel ? alpha(foreground, 0.45) : panelBorder
+                  onTap: { limit = cap; haptic("light") }
+                  Text { text: "${cap}"; fontSize: 11; bold: sel; color: sel ? foreground : inkMuted; align: center }
+                }
+              }
+            }
+          }
+
+          // Grouped hairline cost settings list
+          Column {
+            fill: width; padding: [16, 4]; gap: 0; radius: 16 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Column {
+              fill: width; padding: [0, 12]; gap: editCurrency ? 10 : 0
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Text { text: "Currency"; fontSize: 13.5; color: foreground; weight: 1 }
+                Row {
+                  gap: 5; align: center
+                  for cu in ["₹", "$", "€", "£"] {
+                    let sel = currency == cu
+                    Box {
+                      width: 28; height: 26; radius: 99; align: center
+                      background: sel ? alpha(foreground, 0.18) : chipBg
+                      border: 1; borderColor: sel ? alpha(foreground, 0.45) : transparent
+                      onTap: { currency = cu; editCurrency = false; haptic("light") }
+                      Text { text: cu; fontSize: 12; bold: sel; color: sel ? foreground : inkMuted; align: center }
+                    }
+                  }
+                  let isCustomCur = !contains(["₹", "$", "€", "£"], currency)
+                  Row {
+                    padding: [10, 0]; height: 26; radius: 99; align: center; justify: center
+                    background: (isCustomCur || editCurrency) ? alpha(foreground, 0.18) : chipBg
+                    border: 1; borderColor: (isCustomCur || editCurrency) ? alpha(foreground, 0.45) : panelBorder
+                    onTap: {
+                      editCurrency = !editCurrency
+                      editPrice = false
+                      currencyDraft = currency
+                      haptic("light")
+                    }
+                    Text {
+                      text: isCustomCur ? currency : "Custom"
+                      fontSize: 10.5; bold: isCustomCur || editCurrency
+                      color: (isCustomCur || editCurrency) ? foreground : inkMuted
+                      maxLines: 1
+                    }
+                  }
+                }
+              }
+
+              if editCurrency {
+                Row {
+                  fill: width; gap: 8; align: center
+                  Box {
+                    weight: 1; height: 36; padding: [12, 0]; radius: 10 * corners
+                    background: alpha(color0, 0.48); border: 1; borderColor: alpha(foreground, 0.20)
+                    align: start
+                    Input {
+                      fill: width
+                      text: currencyDraft
+                      placeholder: "Symbol (e.g. ¥, AED, Rs)"
+                      color: foreground
+                      fontSize: 12.5
+                      underline: false
+                      focus: true
+                      onChange: currencyDraft = value
+                      onSubmit: {
+                        let cv = trim(value)
+                        if cv != "" { currency = sub(cv, 0, 6); haptic("light") }
+                        editCurrency = false
+                      }
+                    }
+                  }
+                  Box {
+                    width: 52; height: 36; radius: 10 * corners; align: center
+                    background: alpha(foreground, 0.16); border: 1; borderColor: alpha(foreground, 0.34)
+                    onTap: {
+                      let cv = trim(currencyDraft)
+                      if cv != "" { currency = sub(cv, 0, 6); haptic("light") }
+                      editCurrency = false
+                    }
+                    Text { text: "Set"; fontSize: 12; bold: true; color: foreground; align: center }
+                  }
+                }
+              }
+            }
+
+            Box { fill: width; height: 1; background: ruleCol }
+
+            Column {
+              fill: width; padding: [0, 12]; gap: editPrice ? 10 : 0
+              Row {
+                fill: width; justify: spaceBetween; align: center
+                Column {
+                  weight: 1; gap: 1
+                  Text { text: "Pack price"; fontSize: 13.5; color: foreground }
+                  Text { text: "Tap price to edit"; fontSize: 9.5; color: inkDim }
+                }
+                Row {
+                  gap: 6; align: center
+                  Box { size: 28; radius: 99; background: chipBg; align: center; onTap: { packPrice = max(0, round(packPrice - 10, 2)); haptic("light") }; Text { text: "−"; fontSize: 14; bold: true; color: foreground; align: center } }
+                  Row {
+                    padding: [12, 0]; height: 28; radius: 99; align: center; justify: center
+                    background: editPrice ? alpha(foreground, 0.18) : chipBg
+                    border: 1; borderColor: editPrice ? alpha(foreground, 0.45) : panelBorder
+                    onTap: {
+                      editPrice = !editPrice
+                      editCurrency = false
+                      priceDraft = packPrice > 0 ? "${packPrice}" : ""
+                      haptic("light")
+                    }
+                    Text { text: "${currency}${packPrice}"; fontSize: 12.5; bold: true; color: foreground; maxLines: 1 }
+                  }
+                  Box { size: 28; radius: 99; background: chipBg; align: center; onTap: { packPrice = round(packPrice + 10, 2); haptic("light") }; Text { text: "+"; fontSize: 14; bold: true; color: foreground; align: center } }
+                }
+              }
+
+              if editPrice {
+                Row {
+                  fill: width; gap: 8; align: center
+                  Box {
+                    weight: 1; height: 36; padding: [12, 0]; radius: 10 * corners
+                    background: alpha(color0, 0.48); border: 1; borderColor: alpha(foreground, 0.20)
+                    align: start
+                    Input {
+                      fill: width
+                      text: priceDraft
+                      placeholder: "Amount (e.g. 180 or 24.5)"
+                      color: foreground
+                      fontSize: 12.5
+                      underline: false
+                      focus: true
+                      onChange: priceDraft = value
+                      onSubmit: {
+                        let pv = num(replace(trim(value), ",", ""), -1)
+                        if pv >= 0 { packPrice = min(999999, round(pv, 2)); haptic("light") }
+                        editPrice = false
+                      }
+                    }
+                  }
+                  Box {
+                    width: 52; height: 36; radius: 10 * corners; align: center
+                    background: alpha(foreground, 0.16); border: 1; borderColor: alpha(foreground, 0.34)
+                    onTap: {
+                      let pv = num(replace(trim(priceDraft), ",", ""), -1)
+                      if pv >= 0 { packPrice = min(999999, round(pv, 2)); haptic("light") }
+                      editPrice = false
+                    }
+                    Text { text: "Set"; fontSize: 12; bold: true; color: foreground; align: center }
+                  }
+                }
+              }
+            }
+
+            Box { fill: width; height: 1; background: ruleCol }
+
+            Row {
+              fill: width; padding: [0, 12]; justify: spaceBetween; align: center
+              Text { text: "Sticks per pack"; fontSize: 13.5; color: foreground }
+              Row {
+                width: 116; radius: 99; clip: true; gap: 0; background: chipBg; border: 1; borderColor: panelBorder
+                for ps in [10, 20] {
+                  let sel = packSize == ps
+                  Box {
+                    weight: 1; padding: [0, 6]; align: center
+                    background: sel ? alpha(foreground, 0.18) : transparent
+                    onTap: { packSize = ps; haptic("light") }
+                    Text { text: "${ps}"; fontSize: 11.5; bold: sel; color: sel ? foreground : inkMuted; align: center }
+                  }
+                }
+              }
+            }
+          }
+
+          // Local JSON Backup Card
+          Column {
+            fill: width; padding: 16; gap: 10; radius: 16 * corners
+            background: panelBg; border: 1; borderColor: panelBorder
+
+            Row {
+              fill: width; justify: spaceBetween; align: center
+              Text { text: "BACKUP"; fontSize: 9.5; bold: true; letterSpacing: 1.0; color: inkMuted }
+              Row {
+                padding: [9, 3]; radius: 99; align: center; justify: center
+                background: autoBackup ? alpha(foreground, 0.16) : chipBg
+                border: 1; borderColor: autoBackup ? alpha(foreground, 0.40) : panelBorder
+                onTap: { autoBackup = !autoBackup; haptic("light") }
+                Text { text: autoBackup ? "Auto: On" : "Auto: Off"; fontSize: 9.5; bold: autoBackup; color: autoBackup ? foreground : inkMuted }
+              }
+            }
+            Text {
+              text: backupStatus != "" ? backupStatus : "~/.local/share/smoke-log/backup.json"
+              fontSize: 10.5; color: inkMuted; maxLines: 1
+            }
+            Row {
+              fill: width; gap: 8
+              Box {
+                weight: 1; padding: [0, 9]; align: center; radius: 99
+                background: chipBg; border: 1; borderColor: alpha(foreground, 0.14)
+                onTap: {
+                  lastSavedSig = curSig
+                  run("mkdir -p ~/.local/share/smoke-log && printf '%s' ${sh(toJson(backupPayload))} > ~/.local/share/smoke-log/backup.json")
+                  backupStatus = "Saved at ${fmtTime(now, "HH:mm:ss")}"; haptic("light")
+                }
+                Text { text: "Save backup"; fontSize: 11.5; color: foreground; align: center }
+              }
+              Box {
+                weight: 1; padding: [0, 9]; align: center; radius: 99
+                background: chipBg; border: 1; borderColor: alpha(foreground, 0.14)
+                onTap: {
+                  if backupFile != null {
+                    limit = backupFile.limit ?? limit
+                    log = backupFile.log ?? log
+                    events = backupFile.events ?? events
+                    resistedLog = backupFile.resistedLog ?? resistedLog
+                    tagCounts = backupFile.tagCounts ?? tagCounts
+                    packPrice = backupFile.packPrice ?? packPrice
+                    packSize = backupFile.packSize ?? packSize
+                    currency = backupFile.currency ?? currency
+                    backupStatus = "Restored backup"; haptic("medium")
+                  } else { backupStatus = "No backup found" }
+                }
+                Text { text: "Restore"; fontSize: 11.5; color: foreground; align: center }
+              }
+            }
+          }
+        }
+      }
+
+      // Floating Capsule Navigation Dock (distinct thumb-friendly editorial pill)
+      Box {
+        fill: width
+        padding: [20, 4, 20, 0]
+        align: center
+        Row {
+          fill: width
+          padding: [6, 6]
+          radius: 99
+          background: alpha(surface, 0.88)
+          border: 1; borderColor: alpha(foreground, 0.14)
+          align: center; gap: 4
+
+          for nv in [{id: "now", label: "Now"}, {id: "calendar", label: "Calendar"}, {id: "stats", label: "Insights"}] {
+            let active = tab == nv.id
+            let ic = active ? foreground : inkMuted
+            Row {
+              weight: 1; height: 38; radius: 99; align: center; justify: center; gap: 4
+              background: active ? alpha(foreground, 0.14) : transparent
+              onTap: {
+                tab = nv.id; confirmReset = 0
+                if nv.id == "calendar" && selectedDayKey == "" { selectedDayKey = today }
+              }
+              if nv.id == "now" { FlameIcon { sz: 11.5; col: active ? (isOver ? red : cigFlameCol) : inkMuted } }
+              if nv.id == "calendar" { CalIcon { sz: 12; col: ic } }
+              if nv.id == "stats" { BarIcon { sz: 12; col: ic } }
+              Text { text: nv.label; fontSize: 11; bold: active; color: ic }
+            }
+          }
+
+          Box {
+            width: 42; height: 38; radius: 99; align: center
+            background: tab == "settings" ? alpha(foreground, 0.14) : transparent
+            onTap: { tab = "settings"; confirmReset = 0 }
+            GearIcon { sz: 16; col: tab == "settings" ? foreground : inkMuted }
+          }
+        }
+      }
+    }
+  }
+}
