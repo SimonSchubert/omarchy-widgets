@@ -1,0 +1,721 @@
+widget "группы" {
+  page: 1
+  order: 0
+  size: 9x1
+  minSize: 5x1
+  padding: [8, 4]
+  onTap: screen()
+
+  meta {
+    owl: 24
+    description: "Desktop groups: each has its own widgets, apps and layout; wallpaper and theme stay the same"
+    version: "1.2"
+    license: "MIT"
+    category: "system"
+  }
+
+  requires { pacman: ["python"] }
+
+  // Desktop groups helper: written to ~/.cache/owl-groups/desktop-groups.py by this
+  // widget itself (and updated when this copy changes), so the widget is one self-contained
+  // file. Python standard library only.
+  source setup = cmd("""
+d="$HOME/.cache/owl-groups"
+mkdir -p "$d"
+if [ "$(cat "$d/tag" 2>/dev/null)" != "47931a521d90" ]; then
+  cat > "$d/desktop-groups.py.tmp" <<'OWL_GROUPS_PY'
+#!/usr/bin/env python3
+# Desktop groups for omalauncher: switch layouts and the widgets each group uses.
+import fcntl
+import json
+import os
+import re
+import stat
+import sys
+import tomllib
+from contextlib import contextmanager
+from pathlib import Path
+
+BASE = Path.home() / ".config" / "omalauncher"
+WIDGETS = BASE / "widgets"
+HOME = BASE / "home"
+GROUPS = HOME / "groups"
+LAYOUT = HOME / "layout.toml"
+CACHE = Path.home() / ".cache" / "omalauncher-groups.json"
+ACTIVE = CACHE.with_name("omalauncher-groups.active")
+REQUEST = CACHE.with_name("omalauncher-groups.request")
+LOCK = CACHE.with_name("omalauncher-groups.lock")
+SWITCHERS = {"00-groups.owl", "market-mt0wa1ther-groups.owl"}
+PREFERRED_GROUPS = ["Рабочая", "Домашняя", "Прогулочная"]
+HOME_ROWS = int(os.environ.get("OMALAUNCHER_HOME_ROWS", "16"))
+SIZE_RE = re.compile(r"^\s*size:\s*(\d+)\s*x\s*(\d+)", re.M)
+WIDGET_RE = re.compile(r'^\s*widget\s+"', re.M)
+
+
+def validate(name):
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or name.startswith(".")
+        or len(name) > 60
+    ):
+        raise SystemExit(f"bad group name: {name!r}")
+    return name
+
+
+def validate_widget(name):
+    if not name or "/" in name or "\\" in name or name.startswith(".") or name in SWITCHERS:
+        raise SystemExit(f"bad widget: {name!r}")
+    return name
+
+
+def atomic_write(dest, data):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest)
+
+
+@contextmanager
+def locked():
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def layout_data(path):
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def get_active():
+    names = group_names()
+    if ACTIVE.is_file():
+        try:
+            name = ACTIVE.read_text(encoding="utf-8").strip()
+            if name in names:
+                return name
+        except OSError:
+            pass
+    if LAYOUT.is_file():
+        current = layout_data(LAYOUT)
+        matches = [
+            name
+            for name in names
+            if layout_data(GROUPS / (name + ".toml")) == current
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return names[0] if names else None
+
+
+def set_active(name):
+    if name:
+        atomic_write(ACTIVE, name.encode("utf-8"))
+
+
+def collect_widgets(obj, out):
+    if isinstance(obj, dict):
+        widget = obj.get("widget")
+        if isinstance(widget, str):
+            out.add(widget)
+        for value in obj.values():
+            collect_widgets(value, out)
+    elif isinstance(obj, list):
+        for value in obj:
+            collect_widgets(value, out)
+
+
+def group_widgets(path):
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    out = set()
+    collect_widgets(data, out)
+    return out
+
+
+def all_group_widgets():
+    union = set()
+    for path in sorted(GROUPS.glob("*.toml")):
+        union |= group_widgets(path)
+    return union
+
+
+def group_names():
+    names = {path.stem for path in GROUPS.glob("*.toml") if path.is_file()}
+    ordered = [name for name in PREFERRED_GROUPS if name in names]
+    return ordered + sorted(names - set(PREFERRED_GROUPS))
+
+
+def widgets_in_layout(data):
+    names = []
+    for page in data.get("page", []):
+        if not isinstance(page, dict):
+            continue
+        for tile in page.get("tiles", []):
+            if not isinstance(tile, dict):
+                continue
+            name = tile.get("widget")
+            if isinstance(name, str) and name not in names:
+                names.append(name)
+    return names
+
+
+def is_widget_file(path):
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:20000]
+    except OSError:
+        return False
+    return WIDGET_RE.search(text) is not None
+
+
+def available_widgets():
+    names = []
+    for path in sorted(WIDGETS.glob("*.owl")):
+        if path.name in SWITCHERS or path.name.startswith("."):
+            continue
+        if is_widget_file(path):
+            names.append(path.name)
+    return names
+
+
+def active_widgets():
+    if not LAYOUT.is_file():
+        return []
+    try:
+        data = tomllib.loads(LAYOUT.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    return [name for name in widgets_in_layout(data) if name not in SWITCHERS]
+
+
+def hidden_widgets():
+    active = set(active_widgets())
+    return [name for name in available_widgets() if name not in active]
+
+
+def status_data():
+    return {
+        "active": get_active(),
+        "groups": group_names(),
+        "hidden": hidden_widgets(),
+        "widgets": active_widgets(),
+    }
+
+
+def write_cache():
+    data = json.dumps(status_data(), ensure_ascii=False)
+    atomic_write(CACHE, (data + "\n").encode("utf-8"))
+
+
+def save_current(old):
+    if not old or not LAYOUT.is_file():
+        return
+    validate(old)
+    GROUPS.mkdir(parents=True, exist_ok=True)
+    atomic_write(GROUPS / (old + ".toml"), LAYOUT.read_bytes())
+
+
+def toml_value(value):
+    if isinstance(value, str):
+        return json.dumps(str(value), ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{key} = {toml_value(item)}" for key, item in value.items()) + " }"
+    raise ValueError(f"cannot write TOML value: {value!r}")
+
+
+def load_layout():
+    raw = LAYOUT.read_text(encoding="utf-8") if LAYOUT.exists() else ""
+    data = tomllib.loads(raw) if raw.strip() else {"version": 1, "columns": 9, "page": []}
+    data.setdefault("version", 1)
+    data.setdefault("columns", 9)
+    data.setdefault("page", [])
+    return data, raw
+
+
+def save_layout(data, raw):
+    out = []
+    for line in raw.splitlines():
+        if line.startswith("#") or line.strip() == "":
+            out.append(line)
+        else:
+            break
+    while out and out[-1].strip() == "":
+        out.pop()
+    if out:
+        out.append("")
+    out.append(f"version = {toml_value(data.get('version', 1))}")
+    out.append(f"columns = {toml_value(data.get('columns', 9))}")
+    skip = {"version", "columns", "page", "cover", "unfolded"}
+    for key, value in data.items():
+        if key not in skip:
+            out.append(f"{key} = {toml_value(value)}")
+
+    def pages_block(pages, label):
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            out.append("")
+            out.append(f"[[{label}]]")
+            if "face" in page:
+                out.append(f"face = {toml_value(page['face'])}")
+                continue
+            tiles = page.get("tiles", [])
+            if not tiles:
+                out.append("tiles = []")
+            else:
+                out.append("tiles = [")
+                for tile in tiles:
+                    out.append(f"  {toml_value(tile)},")
+                out.append("]")
+
+    pages_block(data.get("page", []), "page")
+    for section in ("cover", "unfolded"):
+        part = data.get(section)
+        if not isinstance(part, dict):
+            continue
+        out.append("")
+        out.append(f"[{section}]")
+        for key, value in part.items():
+            if key == "page":
+                continue
+            out.append(f"{key} = {toml_value(value)}")
+        pages_block(part.get("page", []), f"{section}.page")
+    text = "\n".join(out) + "\n"
+    tomllib.loads(text)
+    mode = stat.S_IMODE(LAYOUT.stat().st_mode) if LAYOUT.exists() else 0o600
+    tmp = LAYOUT.with_name(LAYOUT.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, LAYOUT)
+
+
+def widget_size(name):
+    try:
+        text = (WIDGETS / name).read_text(encoding="utf-8", errors="replace")[:20000]
+    except OSError:
+        return 3, 3
+    match = SIZE_RE.search(text)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return 3, 3
+
+
+def occupied_cells(tiles):
+    occupied = set()
+    for tile in tiles:
+        if not isinstance(tile, dict) or "x" not in tile or "y" not in tile:
+            continue
+        x = int(tile.get("x", 0))
+        y = int(tile.get("y", 0))
+        w = int(tile.get("w", 1))
+        h = int(tile.get("h", 1))
+        for yy in range(y, y + h):
+            for xx in range(x, x + w):
+                occupied.add((xx, yy))
+    return occupied
+
+
+def fits(occupied, x, y, w, h, cols):
+    if x < 0 or y < 0 or x + w > cols or y + h > HOME_ROWS:
+        return False
+    for yy in range(y, y + h):
+        for xx in range(x, x + w):
+            if (xx, yy) in occupied:
+                return False
+    return True
+
+
+def saved_cells(name):
+    found = []
+    for path in sorted(GROUPS.glob("*.toml")):
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for page in data.get("page", []):
+            if not isinstance(page, dict):
+                continue
+            for tile in page.get("tiles", []):
+                if not isinstance(tile, dict) or tile.get("widget") != name:
+                    continue
+                if all(key in tile for key in ("x", "y", "w", "h")):
+                    cell = (int(tile["x"]), int(tile["y"]), int(tile["w"]), int(tile["h"]))
+                    if cell not in found:
+                        found.append(cell)
+    return found
+
+
+def place_widget(name):
+    data, raw = load_layout()
+    if name in widgets_in_layout(data):
+        return False
+    cols = int(data.get("columns", 9))
+    w, h = widget_size(name)
+    w = max(1, min(w, cols))
+    h = max(1, min(h, HOME_ROWS))
+    pages = [page for page in data.get("page", []) if isinstance(page, dict)]
+    tile_pages = [page for page in pages if "face" not in page]
+    if not tile_pages:
+        page = {"tiles": []}
+        pages.append(page)
+        data["page"] = pages
+        tile_pages = [page]
+    for x, y, cw, ch in saved_cells(name):
+        for page in tile_pages:
+            tiles = page.setdefault("tiles", [])
+            occupied = occupied_cells(tiles)
+            if fits(occupied, x, y, cw, ch, cols):
+                tiles.append({"widget": name, "x": x, "y": y, "w": cw, "h": ch})
+                save_layout(data, raw)
+                return True
+    for page in tile_pages:
+        tiles = page.setdefault("tiles", [])
+        occupied = occupied_cells(tiles)
+        for y in range(0, HOME_ROWS - h + 1):
+            for x in range(0, cols - w + 1):
+                if fits(occupied, x, y, w, h, cols):
+                    tiles.append({"widget": name, "x": x, "y": y, "w": w, "h": h})
+                    save_layout(data, raw)
+                    return True
+    pages.append({"tiles": [{"widget": name, "x": 0, "y": 0, "w": w, "h": h}]})
+    data["page"] = pages
+    save_layout(data, raw)
+    return True
+
+
+def cmd_switch(new):
+    validate(new)
+    with locked():
+        try:
+            latest = REQUEST.read_text(encoding="utf-8").strip()
+        except OSError:
+            latest = new
+        if latest != new:
+            return
+        target = GROUPS / (new + ".toml")
+        if not target.is_file():
+            raise SystemExit(f"no group: {new}")
+        old = get_active()
+        save_current(old)
+        atomic_write(LAYOUT, target.read_bytes())
+        set_active(new)
+        write_cache()
+        sys.stdout.write(new)
+
+
+def cmd_create(new):
+    validate(new)
+    with locked():
+        dest = GROUPS / (new + ".toml")
+        if dest.exists():
+            raise SystemExit(f"group exists: {new}")
+        if not LAYOUT.is_file():
+            raise SystemExit("no layout")
+        old = get_active()
+        save_current(old)
+        atomic_write(dest, LAYOUT.read_bytes())
+        set_active(new)
+        write_cache()
+        sys.stdout.write(new)
+
+
+def cmd_delete(name):
+    validate(name)
+    with locked():
+        if name == get_active():
+            raise SystemExit("cannot delete active group")
+        path = GROUPS / (name + ".toml")
+        if path.is_file():
+            path.unlink()
+        write_cache()
+
+
+def cmd_remove(name):
+    validate_widget(name)
+    with locked():
+        if not LAYOUT.is_file() or name not in active_widgets():
+            raise SystemExit(f"not on home: {name}")
+        data, raw = load_layout()
+        removed = False
+
+        def strip_pages(pages):
+            nonlocal removed
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                tiles = page.get("tiles")
+                if not isinstance(tiles, list):
+                    continue
+                kept = [t for t in tiles if not (isinstance(t, dict) and t.get("widget") == name)]
+                if len(kept) != len(tiles):
+                    page["tiles"] = kept
+                    removed = True
+
+        strip_pages(data.get("page", []))
+        for section in ("cover", "unfolded"):
+            part = data.get(section)
+            if isinstance(part, dict):
+                strip_pages(part.get("page", []))
+        if not removed:
+            raise SystemExit(f"not placed: {name}")
+        save_layout(data, raw)
+        save_current(get_active())
+        write_cache()
+
+
+def cmd_add(name):
+    validate_widget(name)
+    with locked():
+        if name not in available_widgets():
+            raise SystemExit(f"unknown widget: {name}")
+        if not LAYOUT.is_file():
+            raise SystemExit("no layout")
+        if name not in active_widgets():
+            place_widget(name)
+        save_current(get_active())
+        write_cache()
+
+
+def cmd_status():
+    print(json.dumps(status_data(), ensure_ascii=False))
+    write_cache()
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        if len(args) == 2 and args[0] == "switch":
+            atomic_write(REQUEST, args[1].encode("utf-8"))
+            cmd_switch(args[1])
+        elif len(args) == 2 and args[0] == "create":
+            cmd_create(args[1])
+        elif len(args) == 2 and args[0] == "add":
+            cmd_add(args[1])
+        elif len(args) == 2 and args[0] == "remove":
+            cmd_remove(args[1])
+        elif len(args) == 2 and args[0] == "delete":
+            cmd_delete(args[1])
+        elif len(args) == 1 and args[0] == "status":
+            cmd_status()
+        else:
+            print(__doc__, file=sys.stderr)
+            sys.exit(2)
+    except Exception as error:
+        # Keep the status cache in sync even after a failed operation.
+        try:
+            with locked():
+                write_cache()
+        except Exception:
+            pass
+        raise error
+
+
+if __name__ == "__main__":
+    main()
+OWL_GROUPS_PY
+  chmod 600 "$d/desktop-groups.py.tmp"
+  mv -f "$d/desktop-groups.py.tmp" "$d/desktop-groups.py"
+  printf '%s\n' '47931a521d90' > "$d/tag"
+fi
+python3 "$d/desktop-groups.py" status
+""") every 1h
+
+  strings {
+    en {
+      screenTitle: "desktop groups"
+      intro: "Tap a group on the home screen — its widgets and apps appear and the others hide. Wallpaper and theme stay the same. Tap an empty spot on the tile or + to open this page."
+      now: g => "Now: ${g}"
+      placeholder: "new group name"
+      exists: "That group already exists"
+      badName: "Bad name: no / or \\, not starting with a dot, up to 60 characters"
+      myGroups: "My groups"
+      active: "active"
+      go: "switch"
+      remove: "delete"
+      hideTitle: g => "Remove a widget from “${g}”"
+      hide: "remove"
+      addTitle: g => "Add a widget to “${g}”"
+      add: "add"
+      help: "Your group is saved from the current layout: move or add widgets and apps on the home screen, then type a name here — the group will remember them. The current group is also saved when you switch. You can create any number of groups. Use the remove buttons here to take a widget out of a group without losing its progress, and add it back from the list below."
+      work: "Work"
+      home: "Home"
+      walk: "Walk"
+    }
+    ru {
+      screenTitle: "группы рабочего стола"
+      intro: "Нажми на группу на главном экране — появятся её виджеты и приложения, а чужие спрячутся. Обои и тема остаются прежними. Нажми на пустое место плитки или на +, чтобы открыть эту страницу."
+      now: g => "Сейчас: ${g}"
+      placeholder: "название новой группы"
+      exists: "Такая группа уже есть"
+      badName: "Не подходит название: без / и \\ и не с точки, до 60 букв"
+      myGroups: "Мои группы"
+      active: "сейчас"
+      go: "перейти"
+      remove: "удалить"
+      hideTitle: g => "Убрать виджет из группы «${g}»"
+      hide: "убрать"
+      addTitle: g => "Добавить виджет в группу «${g}»"
+      add: "добавить"
+      help: "Своя группа сохраняется из текущей раскладки: переставь или добавь виджеты и приложения на главном экране, потом введи название здесь — группа запомнит их. При переключении текущая группа тоже запоминается. Групп можно создавать сколько угодно. Убирай виджет из группы кнопкой «убрать» здесь — прогресс сохранится, а вернуть его можно из списка ниже."
+      work: "Рабочая"
+      home: "Домашняя"
+      walk: "Прогулочная"
+    }
+  }
+
+  state group = "Рабочая" persist
+  state msg = ""
+
+  on status first {
+    let a = value.active
+    if a != null && a != "" { group = a }
+  }
+
+  // Группы — это файлы раскладок в ~/.config/omalauncher/home/groups/.
+  source status = file("~/.cache/omalauncher-groups.json") json
+  let groups = status.groups ?? []
+  let hiddenWidgets = status.hidden ?? []
+  let activeWidgets = status.widgets ?? []
+  let labels = {"Рабочая": str.work, "Домашняя": str.home, "Прогулочная": str.walk}
+
+  Row {
+    gap: 6
+    fill: true
+    align: center
+    Row {
+      weight: 1
+      gap: 6
+      scroll: true
+      align: center
+      for g in groups {
+        Box {
+          width: 108
+          height: 34
+          radius: 9 * corners
+          background: g == group ? accent : alpha(foreground, 0.08)
+          align: center
+          Text {
+            text: labels[g] ?? g
+            color: g == group ? background : foreground
+            fontWeight: g == group ? 700 : 500
+            maxLines: 1
+            align: center
+          }
+          onTap: {
+            if g != group {
+              group = g
+              haptic()
+              run("python3 ~/.cache/owl-groups/desktop-groups.py switch ${sh(g)}")
+            }
+          }
+        }
+      }
+    }
+    Box {
+      width: 34
+      height: 34
+      radius: 9 * corners
+      background: alpha(foreground, 0.08)
+      align: center
+      Text { text: "+"; fontSize: 20; color: muted; align: center }
+      onTap: screen()
+    }
+  }
+
+  screen {
+    title: str.screenTitle
+    Column {
+      scroll: true
+      gap: 10
+      padding: [12, 8]
+      Text { text: str.intro; style: muted }
+      Text { text: str.now(labels[group] ?? group); style: title }
+      Input {
+        placeholder: str.placeholder
+        clear: true
+        onSubmit: {
+          let n = trim(value)
+          if n != "" && !contains(n, "/") && !contains(n, "\\") && !startsWith(n, ".") && len(n) <= 60 && !contains(groups, n) {
+            msg = ""
+            run("python3 ~/.cache/owl-groups/desktop-groups.py create ${sh(n)}")
+            group = n
+          } else if n != "" {
+            msg = contains(groups, n) ? str.exists : str.badName
+          }
+        }
+      }
+      if msg != "" {
+        Text { text: msg; style: small; color: yellow }
+      }
+      Text { text: str.myGroups; style: label }
+      for g in groups {
+        Row {
+          gap: 8
+          align: center
+          padding: [10, 6]
+          background: g == group ? alpha(accent, 0.18) : alpha(foreground, 0.05)
+          radius: 8 * corners
+          Text { text: labels[g] ?? g; weight: 1; fontWeight: g == group ? 700 : 400 }
+          if g == group {
+            Text { text: str.active; style: label; color: accent }
+          } else {
+            Text { text: str.go; style: label; color: accent; onTap: {
+              group = g
+              haptic()
+              run("python3 ~/.cache/owl-groups/desktop-groups.py switch ${sh(g)}")
+            } }
+            Text { text: str.remove; style: label; color: muted; onTap: run("python3 ~/.cache/owl-groups/desktop-groups.py delete ${sh(g)}") }
+          }
+        }
+      }
+      if len(activeWidgets) > 0 {
+        Text { text: str.hideTitle(labels[group] ?? group); style: label }
+        for h in activeWidgets {
+          Row {
+            gap: 8
+            align: center
+            padding: [10, 6]
+            background: alpha(foreground, 0.05)
+            radius: 8 * corners
+            Text { text: replace(h, ".owl", ""); weight: 1; maxLines: 1 }
+            Text { text: str.hide; style: label; color: muted; onTap: run("python3 ~/.cache/owl-groups/desktop-groups.py remove ${sh(h)}") }
+          }
+        }
+      }
+      if len(hiddenWidgets) > 0 {
+        Text { text: str.addTitle(labels[group] ?? group); style: label }
+        for h in hiddenWidgets {
+          Row {
+            gap: 8
+            align: center
+            padding: [10, 6]
+            background: alpha(foreground, 0.05)
+            radius: 8 * corners
+            Text { text: replace(h, ".owl", ""); weight: 1; maxLines: 1 }
+            Text { text: str.add; style: label; color: accent; onTap: run("python3 ~/.cache/owl-groups/desktop-groups.py add ${sh(h)}") }
+          }
+        }
+      }
+      Text { text: str.help; style: small; color: muted }
+      Spacer { height: 12 }
+    }
+  }
+}
