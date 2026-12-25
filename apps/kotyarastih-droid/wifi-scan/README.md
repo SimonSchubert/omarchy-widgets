@@ -22,14 +22,10 @@ you explicitly agree to scan.
   the wall card also offers a full scan of the top router.
 - **Port actions:** open HTTP/HTTPS in the browser, copy URLs, launch SSH in the terminal
   (root/admin), open RDP, copy MQTT or `IP:port`, with hints for Tuya local (needs
-  `local_key`), YandexIO (needs device token) and SLZB.
-- **Optional traffic sniffer:** the Sniffer button runs for 30 seconds on tap through a
-  configured Home Assistant instance (`~/.config/homeassistant/url` and `token`; it calls
-  `shell_command.iot_sniff` and reads `sensor.iot_sniff_last`). It is never started
-  automatically.
+  `local_key`; Tuya discovery needs the Python package `tinytuya`), YandexIO (needs device token) and SLZB.
 - **Requirements:** `python`, `python-zeroconf`, `python-cryptography`, `iproute2` and
-  `openssh`. The scanner and sniffer scripts are bundled inside `app.owl`, extracted to
-  `~/.local/share/omalauncher-wifi-scan` with a SHA-256 check; temporary results and
+  `openssh`. The scanner is readable text inside `app.owl`, written to
+  `~/.local/share/omalauncher-wifi-scan`; temporary results and
   the local cache live in `~/.cache/omalauncher-wifi-scan`.
 
 MAC addresses and vendors appear only when a device advertises its MAC over mDNS; the
