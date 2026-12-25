@@ -1,4 +1,6 @@
-# Notion Tasks for Omalauncher
+# task databases for Omalauncher
+
+Shows tasks from Notion.
 
 A home-screen widget for Android that brings tasks from multiple Notion databases into one list. Tap the title to choose sources, filter by due date or property, sort, group, and adjust the layout.
 
