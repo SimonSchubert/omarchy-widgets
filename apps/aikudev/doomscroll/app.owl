@@ -1,8 +1,8 @@
 app "Doomscroll" {
   meta {
     owl: 23
-    description: "Track daily doomscrolling across Instagram, YouTube, TikTok, or any cloned app with 4 custom themes, hourly/7-day charts, live nudge alerts, and missing-app detection."
-    version: "1.0.0"
+    description: "Runs in the background all day reading the screen via accessibility access (not in the Google Play build) to count scrolls with themes, charts, and nudges."
+    version: "1.1.0"
     license: "MIT"
     category: "productivity"
   }
@@ -78,6 +78,9 @@ STATS_PATH = STATE_DIR / "stats.json"
 CONFIG_PATH = STATE_DIR / "config.json"
 PID_PATH = STATE_DIR / "tracker.pid"
 LOCK_PATH = STATE_DIR / "tracker.lock"
+TRACKER_VERSION = "1.1.0"
+LOCKED_SLEEP_SECONDS = 60.0
+UNAVAILABLE_SLEEP_SECONDS = 30.0
 
 SELF_PACKAGES = {"dev.omalauncher"}
 SELF_LABELS = {"doomscroll"}
@@ -405,8 +408,9 @@ def empty_stats(date_key: str | None = None, apps: list[dict[str, Any]] | None =
         "per_app": per_app,
         "hourly": [0] * 24,
         "history": {},
-        "status": "stopped",  # waiting | tracking | no_permission | launcher_down | error | stopped
-        "poll_mode": "stopped",  # active | idle | backoff | stopped
+        "status": "stopped",  # waiting | tracking | locked | no_permission | launcher_down | error | stopped
+        "poll_mode": "stopped",  # active | idle | backoff | locked | stopped
+        "tracker_version": TRACKER_VERSION,
         "error": "",
         "active_app_id": "",
         "active_app_name": "",
@@ -825,8 +829,11 @@ def poll_screen() -> tuple[str, dict[str, Any] | None, str]:
         return "launcher_down", None, err
     if res.returncode != 0:
         err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-        if "lists nothing in the window in front" in err.lower():
+        err_low = err.lower()
+        if "lists nothing in the window in front" in err_low:
             return "empty_window", None, ""
+        if "locked" in err_low or "screen is off" in err_low:
+            return "locked", None, err
         return "error", None, err
 
     try:
@@ -900,6 +907,7 @@ def cmd_run() -> int:
     cfg = load_config()
     cfg_mtime = file_mtime_ns(CONFIG_PATH)
     stats = load_stats(cfg["apps"])
+    stats["tracker_version"] = TRACKER_VERSION
     stats["status"] = "waiting"
     stats["poll_mode"] = "idle"
     stats["active_app_id"] = ""
@@ -983,6 +991,29 @@ def cmd_run() -> int:
                 STOP_EVENT.wait(sleep_for)
                 continue
 
+            if state == "locked":
+                if active_id:
+                    active_id = ""
+                    stats["active_app_id"] = ""
+                    stats["active_app_name"] = ""
+                    stats["active_app_pkg"] = ""
+                    left_since = now_mono
+                    dirty = True
+                if stats["status"] != "locked" or stats["poll_mode"] != "locked" or stats["error"]:
+                    stats["status"] = "locked"
+                    stats["poll_mode"] = "locked"
+                    stats["error"] = ""
+                    dirty = True
+                prev_snap = None
+                recent_sigs = []
+                last_active_ts = None
+                if dirty:
+                    sync_today_to_history(stats)
+                    last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+                    last_disk_flush = now_mono
+                STOP_EVENT.wait(LOCKED_SLEEP_SECONDS)
+                continue
+
             if state != "ok" or screen is None:
                 if stats["status"] != state or stats["error"] != err or stats["poll_mode"] != "backoff":
                     dirty = True
@@ -995,10 +1026,10 @@ def cmd_run() -> int:
                 active_id = ""
                 prev_snap = None
                 last_active_ts = None
-                if dirty or (now_mono - last_disk_flush) >= 12.0:
+                if dirty or (now_mono - last_disk_flush) >= 30.0:
                     last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
                     last_disk_flush = now_mono
-                sleep_for = 4.5 if state in ("no_permission", "launcher_down") else max(2.5, interval)
+                sleep_for = UNAVAILABLE_SLEEP_SECONDS if state in ("no_permission", "launcher_down") else max(5.0, interval)
                 STOP_EVENT.wait(sleep_for)
                 continue
 
@@ -1201,6 +1232,7 @@ def cmd_status() -> int:
             {
                 "running": pid is not None,
                 "pid": pid,
+                "tracker_version": TRACKER_VERSION,
                 "daily_goal": cfg["daily_goal"],
                 "poll_interval": cfg["poll_interval"],
                 "notify_goal": cfg["notify_goal"],
@@ -1428,7 +1460,49 @@ def main(argv: list[str]) -> int:
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))
 """
-  let pyRunner = "import pathlib,runpy,sys; p=pathlib.Path.home()/'.local/state/doomscroll/tracker.py'; p.parent.mkdir(parents=True,exist_ok=True); s=sys.argv.pop(1); (p.write_text(s,encoding='utf-8'),p.chmod(0o700)) if (not p.exists() or p.stat().st_size==0 or 'notify_every' not in p.read_text(encoding='utf-8',errors='ignore')) else None; sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')"
+  let pyRunner = """
+import fcntl, os, pathlib, runpy, signal, subprocess, sys, time
+d = pathlib.Path.home() / ".local/state/doomscroll"
+d.mkdir(parents=True, exist_ok=True)
+p = d / "tracker.py"
+s = sys.argv.pop(1)
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+old = p.read_text(encoding="utf-8", errors="ignore") if p.exists() else None
+changed = old != s
+if changed:
+    t = d / f".tracker.{os.getpid()}.tmp"
+    t.write_text(s, encoding="utf-8")
+    t.chmod(0o700)
+    os.replace(t, p)
+if changed and cmd not in ("run", "stop"):
+    lk = d / "tracker.lock"
+    pf = d / "tracker.pid"
+    running = False
+    if lk.exists():
+        with lk.open("r") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except BlockingIOError:
+                running = True
+    if running and pf.exists():
+        try:
+            pid = int(pf.read_text().strip())
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(30):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.1)
+                except OSError:
+                    break
+        except Exception:
+            pass
+        if cmd != "start":
+            with (d / "tracker.log").open("ab") as log:
+                subprocess.Popen([sys.executable, str(p), "run"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+sys.argv[0] = str(p)
+runpy.run_path(str(p), run_name="__main__")
+"""
 
   source proc = cmd('p="$HOME/.local/state/doomscroll/tracker.py"; if [ -s "$p" ]; then exec python3 "$p" status; fi; echo "{\"running\":false,\"installed\":false}"') every 4s json
   source apps = android.apps
@@ -1475,6 +1549,9 @@ if __name__ == "__main__":
   let dividerCol = alpha(thInk, isLight ? 0.09 : 0.08)
 
   let running = proc.running == true
+  let trackerInstalled = proc.installed != false
+  let trackerVer = proc.tracker_version ?? "1.0.0"
+  let trackerOutdated = trackerInstalled && trackerVer != "1.1.0"
   let goal = max(10, int(proc.daily_goal ?? 100))
   let pollInterval = proc.poll_interval ?? 1.0
   let notifyGoal = proc.notify_goal != false
@@ -1508,21 +1585,23 @@ if __name__ == "__main__":
 
   let noPerm = status == "no_permission"
   let launcherDown = status == "launcher_down"
+  let isLocked = status == "locked"
   let isErr = status == "error"
   let trackingNow = running && (stats.active_app_id ?? "") != ""
 
-  let statusColor = !running ? inkMuted : (noPerm || launcherDown || isErr ? thBad : (trackingNow ? thGood : thAccent))
+  let statusColor = !running ? inkMuted : (noPerm || launcherDown || isErr ? thBad : (isLocked ? thWarn : (trackingNow ? thGood : thAccent)))
   let statusShort = !running
     ? (noPerm ? "access off" : "stopped")
     : (noPerm
       ? "access off"
       : (launcherDown
         ? "unavailable"
+        : (isLocked ? "paused · locked"
         : (isErr
           ? "error"
           : (trackingNow
             ? "tracking ${lower(activeAppName)}"
-            : (enabledCount > 0 ? "listening · ${enabledCount} apps" : "no apps active")))))
+            : (enabledCount > 0 ? "listening · ${enabledCount} apps" : "no apps active"))))))
 
   let overLimit = todayScrolls >= goal
   let pct = clamp(todayScrolls / goal, 0, 1)
@@ -1533,6 +1612,7 @@ if __name__ == "__main__":
   let curHour = int(fmtTime(now, "H"))
   let hourPeak = max(hourly)
   let hourTop = max(2, ceil(hourPeak * 1.15 / 2) * 2)
+  let peakHour = indexOf(hourly, hourPeak)
 
   let weekDays = range(7).map(i => {
     key: fmtTime(now - (6 - i) * 86400, "yyyy-MM-dd"),
@@ -1551,6 +1631,11 @@ if __name__ == "__main__":
   let swipeRatio = todaySwipes + todayFeed > 0 ? todaySwipes / mixTotal : 0
   let dirTotal = max(1, todayDown + todayUp)
   let downRatio = todayDown + todayUp > 0 ? todayDown / dirTotal : 0
+  let swipePct = todaySwipes + todayFeed > 0 ? round(swipeRatio * 100) : 0
+  let feedPct = todaySwipes + todayFeed > 0 ? (100 - swipePct) : 0
+  let downPct = todayDown + todayUp > 0 ? round(downRatio * 100) : 0
+  let upPct = todayDown + todayUp > 0 ? (100 - downPct) : 0
+  let nextNudge = notifyEvery > 0 ? (floor(todayScrolls / notifyEvery) + 1) * notifyEvery : 0
 
   let eventName = lastEventType == "swipe"
     ? "swipe"
@@ -2054,7 +2139,7 @@ if __name__ == "__main__":
                   ? "Enable Accessibility under Settings › Permissions › \"screen lock and agents\" so Doomscroll can count scrolls."
                   : (isErr && (stats.error ?? "") != ""
                     ? stats.error
-                    : "Tracker is paused. Start it here or run in a terminal window to keep it alive.")
+                    : "Tracker is paused. It checks every 60s when locked to save battery.")
                 fontSize: 11.5
                 color: noPerm || isErr ? ink : inkSub
                 maxLines: 3
@@ -2091,6 +2176,36 @@ if __name__ == "__main__":
                     Text { text: "Run in terminal"; fontSize: 12; fontWeight: 600; color: ink; align: center }
                   }
                 }
+              }
+            }
+          }
+
+          if trackerOutdated {
+            Row {
+              fill: width
+              gap: 10
+              align: center
+              padding: [12, 10]
+              background: alpha(thWarn, 0.12)
+              border: 1
+              borderColor: alpha(thWarn, 0.36)
+              radius: 13 * corners
+              Column {
+                weight: 1
+                gap: 1
+                Text { text: "Tracker update ready (v1.1.0)"; fontSize: 12; fontWeight: 700; color: ink }
+                Text { text: "Adds 60s locked pause & auto-restart"; fontSize: 10; color: inkSub }
+              }
+              Row {
+                padding: [11, 7]
+                radius: 8 * corners
+                background: thWarn
+                align: center
+                onTap: {
+                  haptic("light")
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+                }
+                Text { text: "Update"; fontSize: 11; fontWeight: 700; color: #191305; maxLines: 1 }
               }
             }
           }
@@ -2239,7 +2354,7 @@ if __name__ == "__main__":
                   Box { size: 7; radius: 3.5; background: thAlt }
                   Text { text: "Feed ${fmtNum(todayFeed)}"; font: mono; fontSize: 10; color: inkSub; maxLines: 1 }
                 }
-                Text { text: "↑${todayUp}  ↓${todayDown}"; font: mono; fontSize: 10; color: inkMuted; maxLines: 1 }
+                Text { text: notifyEvery > 0 && running ? "nudge @${nextNudge} · ↓${todayDown} ↑${todayUp}" : "↑${todayUp}  ↓${todayDown}"; font: mono; fontSize: 9.8; color: inkMuted; maxLines: 1 }
               }
             }
           }
@@ -2329,7 +2444,7 @@ if __name__ == "__main__":
                         Text { text: "Select ›"; fontSize: 10.5; fontWeight: 700; color: thAccent; maxLines: 1 }
                       } else {
                         Text {
-                          text: r.enabled ? "${fmtNum(r.scrolls)} · ${r.seconds > 0 ? fmtDuration(r.seconds) : '0m'}" : "paused"
+                          text: r.enabled ? "${fmtNum(r.scrolls)} · ${r.seconds > 0 ? fmtDuration(r.seconds) : '0m'}${todayScrolls > 0 && r.scrolls > 0 ? ' · ' + str(round(r.scrolls * 100 / todayScrolls)) + '%' : ''}" : "paused"
                           font: mono
                           fontSize: 10.5
                           color: r.enabled ? inkSub : inkMuted
@@ -2395,8 +2510,8 @@ if __name__ == "__main__":
               weight: 1
               gap: 2
               align: center
-              Text { text: fmtNum(weekPeak); fontSize: 20; fontWeight: 800; color: weekPeak >= goal ? thBad : thAccent; align: center }
-              Text { text: "PEAK DAY"; font: mono; fontSize: 8.8; letterSpacing: 0.7; color: inkMuted; align: center }
+              Text { text: "${underGoalDays}/7"; fontSize: 20; fontWeight: 800; color: underGoalDays >= 5 ? thGood : (underGoalDays >= 3 ? thWarn : thBad); align: center }
+              Text { text: "UNDER LIMIT"; font: mono; fontSize: 8.8; letterSpacing: 0.7; color: inkMuted; align: center }
             }
           }
 
@@ -2419,7 +2534,7 @@ if __name__ == "__main__":
                 radius: 8
                 background: alpha(thAccent, 0.16)
                 align: center
-                Text { text: "peak ${fmtNum(hourPeak)}"; font: mono; fontSize: 9.8; fontWeight: 700; color: thAccent; maxLines: 1 }
+                Text { text: hourPeak > 0 && peakHour >= 0 ? "peak ${fmtNum(hourPeak)} @ ${peakHour}h" : "peak 0"; font: mono; fontSize: 9.8; fontWeight: 700; color: thAccent; maxLines: 1 }
               }
             }
 
@@ -2454,6 +2569,9 @@ if __name__ == "__main__":
                 rect(x, y, barW, h, fill: col, radius: 2.5)
                 if isNow {
                   circle(x + barW / 2, max(padT, y - 5), 2.5, fill: thAccent)
+                  if v > 0 {
+                    text("${v}", x + barW / 2, max(padT, y - 14), size: 8.5, bold: true, color: ink, align: "center")
+                  }
                 }
               }
 
@@ -2548,7 +2666,7 @@ if __name__ == "__main__":
                 fill: width
                 align: center
                 Text { text: "Swipes vs Feed"; fontSize: 12.5; fontWeight: 600; color: ink; weight: 1 }
-                Text { text: "${todaySwipes} · ${todayFeed}"; font: mono; fontSize: 10.5; color: inkSub }
+                Text { text: todaySwipes + todayFeed > 0 ? "${todaySwipes} (${swipePct}%) · ${todayFeed} (${feedPct}%)" : "0 · 0"; font: mono; fontSize: 10; color: inkSub }
               }
               Canvas {
                 fill: width
@@ -2568,7 +2686,7 @@ if __name__ == "__main__":
                 fill: width
                 align: center
                 Text { text: "Down vs Up"; fontSize: 12.5; fontWeight: 600; color: ink; weight: 1 }
-                Text { text: "↓${todayDown} · ↑${todayUp}"; font: mono; fontSize: 10.5; color: inkSub }
+                Text { text: todayDown + todayUp > 0 ? "↓${todayDown} (${downPct}%) · ↑${todayUp} (${upPct}%)" : "↓0 · ↑0"; font: mono; fontSize: 10; color: inkSub }
               }
               Canvas {
                 fill: width
@@ -3047,8 +3165,14 @@ if __name__ == "__main__":
                 gap: 8
                 Row {
                   fill: width
+                  Text { text: "Tracker version"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text { text: "v${trackerVer}"; font: mono; fontSize: 11; color: trackerOutdated ? thWarn : ink }
+                }
+                Box { fill: width; height: 1; background: dividerCol }
+                Row {
+                  fill: width
                   Text { text: "Poll mode"; fontSize: 12; color: inkMuted; weight: 1 }
-                  Text { text: pollMode; font: mono; fontSize: 11; color: pollMode == "active" ? thAccent : ink }
+                  Text { text: pollMode == "locked" ? "locked (60s pause)" : pollMode; font: mono; fontSize: 11; color: pollMode == "active" ? thAccent : (pollMode == "locked" ? thWarn : ink) }
                 }
                 Box { fill: width; height: 1; background: dividerCol }
                 Row {
