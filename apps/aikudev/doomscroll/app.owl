@@ -445,6 +445,20 @@ def ensure_per_app(stats: dict[str, Any], apps: list[dict[str, Any]]) -> None:
     stats["per_app"] = per_app
 
 
+def safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_stats(apps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     dk = today_str()
     cfg_apps = apps if apps is not None else load_config()["apps"]
@@ -453,11 +467,27 @@ def load_stats(apps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     for k, v in stored.items():
         if k in stats:
             stats[k] = v
+    for k in (
+        "today_scrolls", "today_down", "today_up", "today_swipes", "today_feed",
+        "session_scrolls", "session_started_at", "total_scrolls", "last_event_at",
+        "last_poll_at", "heartbeat_at", "checks", "last_node_count", "last_scroll_nodes",
+        "last_milestone_count", "reset_nonce",
+    ):
+        stats[k] = safe_int(stats.get(k), 0)
+    for k in ("today_seconds", "session_seconds"):
+        stats[k] = max(0.0, safe_float(stats.get(k), 0.0))
     if not isinstance(stats.get("hourly"), list) or len(stats["hourly"]) != 24:
         stats["hourly"] = [0] * 24
+    else:
+        stats["hourly"] = [max(0, safe_int(x, 0)) for x in stats["hourly"]]
     if not isinstance(stats.get("history"), dict):
         stats["history"] = {}
     ensure_per_app(stats, cfg_apps)
+    for entry in stats["per_app"].values():
+        if isinstance(entry, dict):
+            for ek in ("scrolls", "swipes", "feed", "down", "up", "total_scrolls"):
+                entry[ek] = max(0, safe_int(entry.get(ek), 0))
+            entry["seconds"] = max(0.0, safe_float(entry.get("seconds"), 0.0))
     roll_day(stats, dk)
     return stats
 
@@ -609,9 +639,10 @@ def is_pid_alive(pid: int) -> bool:
     except OSError:
         return False
     try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore")
-        # Require actual python tracker process (avoid matching `bash -c '... doomscroll-tracker run'`)
-        return "doomscroll-tracker" in cmdline and "python" in cmdline.lower()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore").lower()
+        # Match both CLI install (doomscroll-tracker) and embedded store install (doomscroll/tracker.py)
+        is_tracker = "doomscroll-tracker" in cmdline or "doomscroll/tracker.py" in cmdline or "tracker.py" in cmdline
+        return is_tracker and "python" in cmdline
     except OSError:
         return False
 
@@ -850,7 +881,7 @@ def send_notification_async(title: str, body: str) -> None:
     def _send() -> None:
         try:
             subprocess.run(
-                ["omalauncher", "notify", title, body],
+                ["omalauncher", "notify", "--", title, body],
                 capture_output=True,
                 timeout=5,
                 check=False,
@@ -944,18 +975,20 @@ def cmd_run() -> int:
             cur_stats_mtime = file_mtime_ns(STATS_PATH)
             if cur_stats_mtime != last_written_stats_mtime and cur_stats_mtime > 0:
                 disk_stats = load_json(STATS_PATH, {})
-                disk_nonce = int(disk_stats.get("reset_nonce", 0))
-                if disk_nonce != seen_reset_nonce:
-                    stats = load_stats(cfg["apps"])
-                    stats["active_app_id"] = ""
-                    stats["active_app_name"] = ""
-                    stats["active_app_pkg"] = ""
-                    prev_snap = None
-                    recent_sigs = []
-                    last_active_ts = None
-                    active_id = ""
-                    seen_reset_nonce = disk_nonce
-                    last_written_stats_mtime = cur_stats_mtime
+                if "reset_nonce" in disk_stats:
+                    disk_nonce = safe_int(disk_stats.get("reset_nonce"), seen_reset_nonce)
+                    if disk_nonce != seen_reset_nonce:
+                        stats = load_stats(cfg["apps"])
+                        stats["tracker_version"] = TRACKER_VERSION
+                        stats["active_app_id"] = ""
+                        stats["active_app_name"] = ""
+                        stats["active_app_pkg"] = ""
+                        prev_snap = None
+                        recent_sigs = []
+                        last_active_ts = None
+                        active_id = ""
+                        seen_reset_nonce = disk_nonce
+                        last_written_stats_mtime = cur_stats_mtime
 
             ensure_per_app(stats, cfg["apps"])
             roll_day(stats, dk)
@@ -998,6 +1031,12 @@ def cmd_run() -> int:
                     stats["active_app_name"] = ""
                     stats["active_app_pkg"] = ""
                     left_since = now_mono
+                    dirty = True
+                if left_since is not None and (now_mono - left_since) > 120:
+                    stats["session_scrolls"] = 0
+                    stats["session_seconds"] = 0.0
+                    stats["session_started_at"] = 0
+                    left_since = None
                     dirty = True
                 if stats["status"] != "locked" or stats["poll_mode"] != "locked" or stats["error"]:
                     stats["status"] = "locked"
@@ -1157,6 +1196,11 @@ def cmd_run() -> int:
 
             STOP_EVENT.wait(interval)
     finally:
+        # Guard against overwriting a concurrent reset-today performed right before exit
+        disk_stats = load_json(STATS_PATH, {})
+        if "reset_nonce" in disk_stats and safe_int(disk_stats.get("reset_nonce"), seen_reset_nonce) != seen_reset_nonce:
+            stats = load_stats(cfg["apps"])
+        stats["tracker_version"] = TRACKER_VERSION
         stats["status"] = "stopped"
         stats["poll_mode"] = "stopped"
         stats["active_app_id"] = ""
@@ -1194,8 +1238,14 @@ def cmd_start() -> int:
             start_new_session=True,
             close_fds=True,
         )
-    time.sleep(0.35)
-    running = is_lock_held() or is_pid_alive(proc.pid)
+    running = False
+    for _ in range(15):
+        if is_lock_held() or is_pid_alive(proc.pid):
+            running = True
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
     print(json.dumps({"running": running, "pid": proc.pid if running else None}))
     return 0
 
@@ -1225,12 +1275,13 @@ def cmd_stop() -> int:
 
 
 def cmd_status() -> int:
-    pid = get_running_pid()
+    locked = is_lock_held()
+    pid = get_running_pid() if locked else None
     cfg = load_config()
     print(
         json.dumps(
             {
-                "running": pid is not None,
+                "running": locked,
                 "pid": pid,
                 "tracker_version": TRACKER_VERSION,
                 "daily_goal": cfg["daily_goal"],
@@ -1279,16 +1330,26 @@ def cmd_reset_today() -> int:
 
 
 def cmd_set_goal(raw: str) -> int:
+    try:
+        goal_val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        print(f"invalid goal: {raw}", file=sys.stderr)
+        return 2
     cfg = load_config()
-    cfg["daily_goal"] = max(10, min(2000, int(raw)))
+    cfg["daily_goal"] = max(10, min(2000, goal_val))
     save_config(cfg)
     print(json.dumps(cfg))
     return 0
 
 
 def cmd_set_interval(raw: str) -> int:
+    try:
+        iv_val = float(raw)
+    except (TypeError, ValueError):
+        print(f"invalid interval: {raw}", file=sys.stderr)
+        return 2
     cfg = load_config()
-    cfg["poll_interval"] = max(0.5, min(5.0, round(float(raw), 2)))
+    cfg["poll_interval"] = max(0.5, min(5.0, round(iv_val, 2)))
     save_config(cfg)
     print(json.dumps(cfg))
     return 0
@@ -1474,30 +1535,35 @@ if changed:
     t.write_text(s, encoding="utf-8")
     t.chmod(0o700)
     os.replace(t, p)
-if changed and cmd not in ("run", "stop"):
+if changed and cmd != "stop":
     lk = d / "tracker.lock"
     pf = d / "tracker.pid"
-    running = False
-    if lk.exists():
-        with lk.open("r") as fh:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except BlockingIOError:
-                running = True
-    if running and pf.exists():
+    def lock_busy():
+        if not lk.exists():
+            return False
         try:
-            pid = int(pf.read_text().strip())
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(30):
+            with lk.open("r") as fh:
                 try:
-                    os.kill(pid, 0)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+        except OSError:
+            return False
+    if lock_busy() and pf.exists():
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            cl = pathlib.Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore").lower()
+            if "python" in cl and ("doomscroll" in cl or "tracker.py" in cl):
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(35):
+                    if not lock_busy():
+                        break
                     time.sleep(0.1)
-                except OSError:
-                    break
-        except Exception:
+        except (OSError, ValueError):
             pass
-        if cmd != "start":
+        if cmd not in ("start", "run") and not lock_busy():
             with (d / "tracker.log").open("ab") as log:
                 subprocess.Popen([sys.executable, str(p), "run"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
 sys.argv[0] = str(p)
@@ -1695,7 +1761,7 @@ runpy.run_path(str(p), run_name="__main__")
     icon: (find(installedApps, x => lower(x.package) == lower(a.package))).icon
   })
   let missingCount = appsLoaded ? count(rawAppRows, r => !r.installed) : 0
-  let appRows = sortBy(rawAppRows, r => "${r.enabled ? '0' : '1'}_${pad(999999 - r.scrolls, 6, '0')}_${r.installed ? '0' : '1'}_${pad(999999 - r.seconds, 6, '0')}_${lower(r.name)}")
+  let appRows = sortBy(rawAppRows, r => "${r.enabled ? '0' : '1'}_${pad(max(0, 999999 - r.scrolls), 6, '0')}_${r.installed ? '0' : '1'}_${pad(max(0, 999999 - r.seconds), 6, '0')}_${lower(r.name)}")
   let maxAppScrolls = max(1, max(appRows.map(r => r.scrolls)))
 
   // Reusable crisp vector icons & controls
@@ -2137,11 +2203,13 @@ runpy.run_path(str(p), run_name="__main__")
               Text {
                 text: noPerm
                   ? "Enable Accessibility under Settings › Permissions › \"screen lock and agents\" so Doomscroll can count scrolls."
-                  : (isErr && (stats.error ?? "") != ""
-                    ? stats.error
-                    : "Tracker is paused. It checks every 60s when locked to save battery.")
+                  : (launcherDown
+                    ? "Launcher screen service is unavailable right now. Wait a moment and retry."
+                    : (isErr && (stats.error ?? "") != ""
+                      ? stats.error
+                      : "Tracker is paused. It checks every 60s when locked to save battery."))
                 fontSize: 11.5
-                color: noPerm || isErr ? ink : inkSub
+                color: noPerm || launcherDown || isErr ? ink : inkSub
                 maxLines: 3
               }
 
@@ -2155,26 +2223,32 @@ runpy.run_path(str(p), run_name="__main__")
                   background: thAccent
                   align: center
                   onTap: {
+                    haptic("light")
                     if noPerm {
                       launcher("settings")
                     } else {
                       run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
                     }
                   }
-                  Text { text: noPerm ? "Open Settings" : "Start tracker"; fontSize: 12; fontWeight: 700; color: thOnAccent; align: center }
+                  Text { text: noPerm ? "Open Settings" : (launcherDown ? "Retry start" : "Start tracker"); fontSize: 12; fontWeight: 700; color: thOnAccent; align: center }
                 }
-                if !noPerm {
-                  Box {
-                    weight: 1
-                    padding: [10, 8]
-                    radius: 9 * corners
-                    background: chipBg
-                    border: 1
-                    borderColor: chipBorder
-                    align: center
-                    onTap: terminal("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} run", "Doomscroll")
-                    Text { text: "Run in terminal"; fontSize: 12; fontWeight: 600; color: ink; align: center }
+                Box {
+                  weight: 1
+                  padding: [10, 8]
+                  radius: 9 * corners
+                  background: chipBg
+                  border: 1
+                  borderColor: chipBorder
+                  align: center
+                  onTap: {
+                    haptic("light")
+                    if noPerm {
+                      run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+                    } else {
+                      terminal("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} run", "Doomscroll")
+                    }
                   }
+                  Text { text: noPerm ? "Retry start" : "Run in terminal"; fontSize: 12; fontWeight: 600; color: ink; align: center }
                 }
               }
             }
@@ -2802,7 +2876,7 @@ runpy.run_path(str(p), run_name="__main__")
                   text: running ? "Stop tracker" : "Start tracker"
                   fontSize: 12.5
                   fontWeight: 700
-                  color: running ? thBad : background
+                  color: running ? thBad : thOnAccent
                   align: center
                 }
               }
