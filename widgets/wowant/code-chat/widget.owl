@@ -1,598 +1,8 @@
 widget "code chat" {
   size: 6x9
   minSize: 4x6
-  meta { owl: 33; description: "Chat with OpenCode 2, attach images, select models and manage or delete sessions. Starts the local service and saves chats on the device."; version: "1.0.3"; license: "MIT"; category: "dev" }
-  requires { pacman: ["bash", "util-linux", "coreutils", "python", "nodejs", "opencode"] }
-  let helper = """
-import fs from 'node:fs'
-import {normalize,isAbsolute,basename,dirname} from 'node:path'
-import {execFileSync} from 'node:child_process'
-import {homedir} from 'node:os'
-import {Buffer} from 'node:buffer'
-import {get} from 'node:http'
-
-process.umask(0o077)
-const home=homedir()
-const dir=home+'/.local/state/opencode'
-const file=dir+'/store-chat.json'
-const read=p=>JSON.parse(fs.readFileSync(p,'utf8'))
-const [action,arg]=process.argv.slice(2)
-const phone=(...args)=>execFileSync('omalauncher',args,{encoding:'utf8',timeout:12000,maxBuffer:16000000,stdio:['ignore','pipe','pipe']})
-const imageName=/\.(png|jpe?g|webp|gif)$/i
-const limit=20000000
-function entries(path){
-  const rows=JSON.parse(path?phone('ls','--',path):phone('folders'))
-  return rows.filter(r=>!path||r.dir||imageName.test(r.name))
-    .map(r=>({...r,dir:!path||r.dir,tooBig:r.size>limit}))
-}
-if(action==='browse'){
-  const page=Number(process.argv[4])||0
-  const result={path:arg,page,parent:arg.includes('/')?dirname(arg):''}
-  try{
-    const rows=entries(arg).sort((a,b)=>Number(b.dir)-Number(a.dir)||(b.modified-a.modified)||a.name.localeCompare(b.name))
-    result.items=rows.slice(page*100,page*100+100)
-    result.more=rows.length>(page+1)*100
-  }catch{result.error='browseError'}
-  console.log(JSON.stringify(result))
-  process.exitCode=0
-}else{
-await main()
-}
-function attachment(path,budget){
-  if(!path.includes('/')||path.split('/').some(p=>!p||p==='.'||p==='..')) throw Error('badPath')
-  const name=basename(path)
-  const row=entries(dirname(path)).find(r=>!r.dir&&r.name===name)
-  if(!row) throw Error('missingImage')
-  if(row.tooBig) throw Error('imageLimit')
-  const tmp=fs.mkdtempSync(dir+'/image-')
-  try{
-    phone('get','--',path,tmp)
-    const dest=tmp+'/'+name
-    const stat=fs.lstatSync(dest)
-    if(!stat.isFile()||stat.size>budget.remaining) throw Error('totalLimit')
-    budget.remaining-=stat.size
-    const bytes=fs.readFileSync(dest)
-    const sig=bytes.subarray(0,12).toString('hex')
-    const type=sig.startsWith('89504e470d0a1a0a')?'png':sig.startsWith('ffd8ff')?'jpeg':
-      /^47494638(37|39)61/.test(sig)?'gif':/^52494646.{8}57454250/.test(sig)?'webp':null
-    if(!type) throw Error('badFormat')
-    return {name,uri:`data:image/${type};base64,${bytes.toString('base64')}`}
-  }finally{fs.rmSync(tmp,{recursive:true,force:true})}
-}
-function display(text,files){
-  return [...(files??[]).map(f=>'📎 '+(f.name||'📎')),text].filter(Boolean).join('\n')
-}
-async function main(){
-const snapshot=fs.existsSync(file)?fs.readFileSync(file,'utf8'):null
-const state=snapshot===null?{messages:[],models:[]}:JSON.parse(snapshot)
-const image=action==='send'?process.argv[6]:undefined
-const save=()=>{
-  if(action==='poll'){
-    // Отбрасываем устаревший результат, если за время чтения чат изменился.
-    const fd=fs.openSync(dir+'/store-chat.lock','a')
-    try{
-      try{execFileSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]})}
-      catch{return}
-      if(fs.readFileSync(file,'utf8')!==snapshot) return
-      write()
-    }finally{fs.closeSync(fd)}
-    return
-  }
-  write()
-}
-const write=()=>{
-  fs.writeFileSync(file+'.tmp',JSON.stringify(state))
-  fs.renameSync(file+'.tmp',file)
-}
-let service
-async function api(path,body,page=false,method=body===undefined?'GET':'POST'){
-  if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(service.url)) throw Error('localOnly')
-  // Для частых чтений не загружаем реализацию fetch при каждом запуске Node.js.
-  if(method==='GET'&&['switch','sessions','poll','previews','idle-sync'].includes(action)){
-    const result=await new Promise((resolve,reject)=>{
-      const headers={Authorization:'Basic '+Buffer.from('opencode:'+service.password).toString('base64')}
-      get(service.url+'/api/'+path,{headers,signal:AbortSignal.timeout(action==='previews'?1800:action==='idle-sync'?2000:7000)},res=>{
-        res.on('error',reject)
-        if(res.statusCode<200||res.statusCode>=300){
-          res.resume()
-          reject(Object.assign(Error('httpError'),{status:res.statusCode}))
-          return
-        }
-        let text=''
-        res.setEncoding('utf8')
-        res.on('data',chunk=>{text+=chunk})
-        res.on('end',()=>{try{resolve(JSON.parse(text))}catch(e){reject(e)}})
-      }).on('error',reject)
-    })
-    return page?result:result.data
-  }
-  const response=await fetch(service.url+'/api/'+path,{
-    method,redirect:'error',signal:AbortSignal.timeout(7000),
-    headers:{Authorization:'Basic '+Buffer.from('opencode:'+service.password).toString('base64'),'Content-Type':'application/json'},
-    body:JSON.stringify(body)
-  })
-  const result=await response.json().catch(()=>({}))
-  if(!response.ok) throw Object.assign(Error('httpError'),{status:response.status})
-  return page?result:result.data
-}
-async function connect(){
-  try {service=read(dir+'/service.json'); await api('info')}
-  catch {
-    execFileSync('opencode',['service','start'],{stdio:'ignore',timeout:14000})
-    service=read(dir+'/service.json')
-    await api('info')
-  }
-}
-const ref=({id,providerID,variant})=>({id,providerID,variant})
-const key=m=>m.providerID+'/'+m.id
-async function models(){
-  const list=await api('model')
-  const recent=(fs.existsSync(dir+'/model.json') ? read(dir+'/model.json').recent??[] : []).map(m=>m.providerID+'/'+m.modelID)
-  const order=m=>recent.includes(key(m))?recent.indexOf(key(m)):999
-  state.models=list.filter(m=>m.enabled!==false&&m.type==='chat').sort((a,b)=>order(a)-order(b))
-    .map(m=>{
-      const levels=(m.variants??[]).map(v=>v.id)
-      const variant=state.models.find(old=>old.key===key(m))?.variant
-      return {id:m.id,providerID:m.providerID,name:m.name,key:key(m),levels,
-        variant:levels.includes(variant)?variant:undefined}
-    })
-  state.model=state.models.find(m=>m.key===state.model?.key)??state.models[0]
-  if(!state.model) throw Error('noModels')
-}
-function makeCard(permissions,forms){
-  const p=permissions.find(x=>x.sessionID===state.sid)
-  const f=forms.find(x=>x.sessionID===state.sid)
-  if(p) return {sid:state.sid,id:p.id,kind:'permission',title:'allowAction',
-    detail:[p.action,p.message,...p.resources,p.metadata?.command,p.metadata?.diff]
-      .filter((x,i,a)=>typeof x==='string'&&x&&a.indexOf(x)===i).join('\n\n'),
-    choices:[{label:'rejectAction',value:'reject'},{label:'allowOnce',value:'once'}]}
-  if(!f) return null
-  const field=f.fields[0]
-  const card={sid:state.sid,id:f.id,kind:'form',title:'questionTitle',
-    detail:[f.title,field?.title,field?.description].filter(Boolean).join('\n'),choices:[]}
-  if(f.fields.length===1&&!field.hidden&&!field.when?.length){
-    card.key=field.key
-    if(field.type==='boolean') card.choices=[{label:'negative',value:false},{label:'positive',value:true}]
-    if(field.type==='string'&&field.options?.length<=40) card.choices=field.options
-  }
-  return card
-}
-async function reply(){
-  const card=state.card
-  const choice=card?.choices[Number(process.argv[5])]
-  if(!choice||card.sid!==state.sid||arg!==state.sid||card.id!==process.argv[4])
-    throw Error('refreshRequest')
-  const base='session/'+encodeURIComponent(arg)+'/'+card.kind
-  const list=await api(base)
-  const live=makeCard(card.kind==='permission'?list:[],card.kind==='form'?list:[])
-  if(JSON.stringify(live)!==JSON.stringify(card)){
-    await update()
-    throw Error('checkRequest')
-  }
-  const body=card.kind==='permission'?{decision:choice.value}:{answer:{[card.key]:choice.value}}
-  await api(base+'/'+encodeURIComponent(card.id)+'/reply',body)
-  state.card=null
-  await update()
-}
-function activity(status,turn){
-  if(!status) return ''
-  if(status.type?.startsWith('retry')) return 'retry'
-  const messages=turn.filter(m=>m.type==='assistant')
-  if(messages.some(m=>m.content.some(c=>c.type==='tool'&&['running','pending'].includes(c.state?.status)))) return 'tool'
-  const part=messages[0]?.content.at(-1)
-  if(!part) return 'waiting'
-  if(part.type==='text') return 'writing'
-  if(part.type==='retry') return 'retry'
-  if(part.type==='reasoning'||part.type==='tool') return 'thinking'
-  return 'working'
-}
-async function loadSessions(){
-  const list=[]
-  let path='session?archived=false&parentID=null&limit=100&order=desc'
-  while(path){
-    const page=await api(path,undefined,true)
-    list.push(...page.data)
-    path=page.cursor?.next?'session?cursor='+encodeURIComponent(page.cursor.next):null
-  }
-  state.sessions=list.filter(s=>!s.parentID).map(s=>({
-    id:s.id,title:s.title||'',updated:s.time.updated/1000,path:s.location.directory
-  }))
-  const current=state.sessions.find(s=>s.id===state.sid)
-  if(current){
-    state.title=current.title
-  }else if(state.sid){
-    // Диалог удалён или архивирован в другом клиенте: убираем устаревший кеш.
-    Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:'',busy:false,sending:false,card:null})
-  }
-}
-async function update(){
-  const base='session/'+state.sid
-  const [active,list,permissions,forms]=await Promise.all([
-    api('session/active'),api(base+'/message?order=desc&limit=200'),api(base+'/permission'),api(base+'/form')
-  ])
-  state.card=makeCard(permissions,forms)
-  state.busy=!!active[state.sid]||!!state.card
-  const lastUser=list.findIndex(m=>m.type==='user')
-  state.activity=activity(active[state.sid],lastUser<0?list:list.slice(0,lastUser))
-  state.sending=state.busy && (active[state.sid]?.type?.startsWith('retry') ||
-    (lastUser>=0 && !list.slice(0,lastUser).some(m=>m.type==='assistant' && m.content?.length)))
-  state.attention=''
-  state.messages=chatMessages(list)
-}
-function chatMessages(list){
-  return list.map(m=>({
-    id:m.id,user:m.type==='user',
-    text:m.type==='user'?display(m.text,m.files):m.type==='assistant'?m.content.filter(c=>c.type==='text').map(c=>c.text).join('\n'):
-      m.type==='idle'&&m.outcome==='failed'?m.error?.message||'':'',failed:m.type==='idle'&&m.outcome==='failed'
-  })).filter(m=>m.text||m.failed).slice(0,100).map(m=>({...m,text:m.text.slice(-15000)}))
-}
-if(action==='previews'){
-  // Только чтение уже запущенного сервиса. Не меняем чат и таймер простоя.
-  const previews=[]
-  try{
-    service=read(dir+'/service.json')
-    const ids=[...new Set(JSON.parse(arg))].filter(id=>state.sessions?.some(s=>s.id===id)).slice(0,7)
-    const deadline=Date.now()+3000
-    const load=async id=>{
-      try{
-        const list=await api('session/'+encodeURIComponent(id)+'/message?order=desc&limit=24')
-        const messages=chatMessages(list).slice(0,12)
-        while(messages.length>1&&Buffer.byteLength(JSON.stringify(messages))>96000) messages.pop()
-        return {id,updated:state.sessions.find(s=>s.id===id).updated,messages}
-      }catch{return null}
-    }
-    for(let i=0;i<ids.length&&Date.now()<deadline;i+=2){
-      previews.push(...(await Promise.all(ids.slice(i,i+2).map(load))).filter(Boolean))
-    }
-  }catch{}
-  console.log(JSON.stringify(previews))
-  return
-}
-// Вызывается под общей блокировкой чата. Не запускаем сервис при сбое связи.
-async function syncBeforeStop(){
-  if(!state.sid) return
-  try{
-    await update()
-  }catch(e){
-    // Удалённый в другом клиенте диалог не должен удерживать сервис.
-    if(e.status!==404) throw e
-    const missing=await api('session/'+encodeURIComponent(state.sid)).then(()=>false,err=>err.status===404)
-    if(!missing) throw e
-    state.busy=false
-    state.sending=false
-    state.card=null
-    Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:''})
-    state.errorKey='refreshSessions'
-    state.error='refreshSessions'
-    state.errorAction='sync'
-  }
-  if(state.busy) throw Error('activeTasks')
-  if(state.errorAction==='poll'){
-    Object.assign(state,{error:'',errorKey:'',status:null})
-    delete state.errorAction
-  }
-  if(JSON.stringify(state)!==snapshot) save()
-}
-if(action==='idle-sync'){
-  try{
-    service=read(dir+'/service.json')
-    if(String(service.pid)!==arg) throw Error('stopFailed')
-    await syncBeforeStop()
-  }catch{process.exitCode=1}
-  return
-}
-try {
-  state.error='';state.errorKey='';state.status=null
-  delete state.errorAction
-  const paths=image?.startsWith('[')?JSON.parse(image):image?[image]:[]
-  if(action==='shutdown'){
-    if(fs.existsSync(dir+'/service.json')){
-      try{
-        service=read(dir+'/service.json')
-        const check=async()=>{
-          if((await api('info',undefined,true)).pid!==service.pid) throw Error('stopFailed')
-          if(Object.keys(await api('session/active')).length) throw Error('activeTasks')
-        }
-        await check()
-        for(const path of ['experimental/job?status=running','form','permission/request','pty','shell']){
-          if((await api(path)).length) throw Error('activeTasks')
-        }
-        if((await api('experimental/automation')).some(a=>a.status==='active')) throw Error('activeTasks')
-        await syncBeforeStop()
-        await check()
-        if(read(dir+'/service.json').pid!==service.pid) throw Error('stopFailed')
-        execFileSync('opencode',['service','stop'],{stdio:'ignore',timeout:14000})
-      }catch(e){throw Error(e.message==='activeTasks'?'activeTasks':'stopFailed')}
-    }
-    Object.assign(state,{offline:true,busy:false,sending:false,card:null})
-  }else if(action==='poll'){
-    // Опрос не должен запускать сервис во время его остановки.
-    if(state.offline||!state.busy||!state.sid) return
-    service=read(dir+'/service.json')
-    await update()
-  }
-  else if(action==='new'){
-    state.request=process.argv[4]
-    const directory=normalize(arg||home).replace(/\/+$/,'')||'/'
-    if(!isAbsolute(directory)||!fs.statSync(directory,{throwIfNoEntry:false})?.isDirectory())
-      throw Error('badFolder')
-    Object.assign(state,{sid:null,directory,title:'',messages:[],attention:'',draft:'',busy:false,sending:false})
-  }else if(action==='level'){
-    const model=state.models.find(m=>m.key===state.model.key)
-    if(arg==='auto'||model.levels.includes(arg)){
-      model.variant=arg==='auto'?undefined:arg
-      state.model=model
-    }
-  }else if(action==='choose'){
-    const model=state.models.find(m=>m.key===arg)
-    if(model) state.model=model
-  }else{
-    if(action==='send'&&arg?.trim()){state.draft=arg;save()}
-    await connect()
-    state.offline=false
-    if(!state.model||action==='models') await models()
-    if(action==='reply'){
-      await reply()
-    }else if(action==='sessions'){
-      await loadSessions()
-    }else if(action==='delete'){
-      if(!arg || !state.sessions?.some(s=>s.id===arg)){
-        await loadSessions()
-        if(!arg || !state.sessions.some(s=>s.id===arg)) throw Error('refreshSessions')
-      }
-      if((await api('session/active'))[arg]) throw Error('stopFirst')
-      await api('session/'+encodeURIComponent(arg),undefined,false,'DELETE')
-      state.sessions=state.sessions.filter(s=>s.id!==arg)
-      if(state.sid===arg) Object.assign(state,{sid:null,title:'',messages:[],attention:'',draft:'',busy:false})
-    }else if(action==='switch'){
-      if(!state.sessions?.some(s=>s.id===arg)){
-        await loadSessions()
-        if(!state.sessions.some(s=>s.id===arg)) throw Error('refreshSessions')
-      }
-      const session=await api('session/'+arg)
-      const model=state.models.find(m=>session.model&&m.key===key(session.model))
-      if(!model) throw Error('missingModel')
-      const previous={...state}
-      Object.assign(state,{sid:arg,directory:session.location.directory,title:session.title,messages:[],draft:'',attention:'',model})
-      try{await update()}catch(e){Object.assign(state,previous);throw e}
-    }else if((action==='send')&&(arg?.trim()||paths.length)){
-      if(process.argv[4]!==undefined && process.argv[4]!== (state.sid??'')) throw Error('changedChat')
-      const budget={remaining:limit}
-      const files=paths.length?paths.map(path=>attachment(path,budget)):undefined
-      const model=ref(state.model)
-      if(!state.sid){
-        const directory=state.directory||home
-        if(!fs.statSync(directory,{throwIfNoEntry:false})?.isDirectory()) throw Error('missingFolder')
-        const session=await api('session',{title:arg.trim().split('\n')[0].slice(0,65)||basename(paths[0]),model,location:{directory}})
-        state.sid=session.id
-        state.directory=directory
-        state.title=session.title
-        save()
-      }else await api('session/'+state.sid+'/model',{model})
-      await api('session/'+state.sid+'/prompt',{text:arg,files})
-      state.messages.unshift({id:'sending-'+(process.argv[5]??Date.now()),user:true,text:display(arg,files)})
-      state.sentReceipt=process.argv[5]
-      Object.assign(state,{busy:true,sending:true,attention:'',activity:'waiting'})
-      state.draft=''
-    }else if(state.sid){
-      if(action==='stop') await api('session/'+state.sid+'/interrupt',{})
-      await update()
-    }
-  }
-}catch(e){
-  state.errorAction=action
-  state.errorKey=e.message||'failed'
-  state.status=e.status
-  state.error=state.errorKey
-  if(!['new','switch','sessions','delete','shutdown'].includes(action)) state.busy=false
-}
-if(state.card?.sid!==state.sid) state.card=null
-if(action==='switch') state.request=process.argv[4]
-if(action==='reply') state.replyReceipt=process.argv[6]
-if(action==='send') state.sendReceipt=process.argv[5]
-save()
-}
-"""
-  let idle = """
-import base64
-import fcntl
-import http.client
-import json
-import os
-from pathlib import Path
-import re
-import shutil
-import subprocess
-import sys
-import time
-
-STATE = Path.home() / ".local/state/opencode"
-SERVICE = STATE / "service.json"
-NODE = "node"
-CHAT_HELPER = STATE / "code-chat-4.mjs"
-OPENCODE = shutil.which("opencode") or str(Path.home() / ".local/share/mise/shims/opencode")
-OMALAUNCHER = shutil.which("omalauncher") or "/usr/local/bin/omalauncher"
-CONFIG = STATE / "idle-settings.json"
-OPTIONS = {"minutes": (0, 1, 2, 5, 10, 15, 30), "mode": ("auto", "on", "off")}
-
-
-def settings():
-    values = {"minutes": 0, "mode": "auto"}
-    if CONFIG.exists():
-        saved = json.loads(CONFIG.read_text())
-        for key in OPTIONS:
-            if saved.get(key) in OPTIONS[key]:
-                values[key] = saved[key]
-    return values
-
-
-def configure(key, value):
-    if key == "minutes":
-        value = int(value)
-    if value not in OPTIONS[key]:
-        raise ValueError(key)
-    with (STATE / "idle-settings.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        new = settings()
-        new[key] = value
-        tmp = CONFIG.with_suffix(".tmp")
-        tmp.write_text(json.dumps(new))
-        tmp.replace(CONFIG)
-
-
-def timeout(config, battery):
-    base = config["minutes"] * 60
-    if not base:
-        if battery.get("charging") or battery.get("plugged"):
-            base = 900
-        else:
-            level = battery.get("level")
-            if not isinstance(level, (int, float)) or level < 0:
-                level = 100
-            base = 30 if level < 15 else 120 if level < 30 else 300
-    if config["mode"] == "on":
-        return 30
-    if config["mode"] == "off" or battery.get("charging") or battery.get("plugged"):
-        return base
-    return 30 if battery.get("saver") else base
-
-
-def limit_now(config):
-    battery = {}
-    if config["mode"] == "auto" or not config["minutes"]:
-        try:
-            battery = json.loads(subprocess.check_output(
-                [OMALAUNCHER, "battery"], timeout=4))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-    return timeout(config, battery)
-
-
-def last_use():
-    return max(p.stat().st_mtime for p in
-               (SERVICE, STATE / "idle-activity", STATE / "store-chat.json") if p.exists())
-
-
-def status():
-    result = {}
-    try:
-        os.kill(json.loads(SERVICE.read_text())["pid"], 0)
-        result["up"] = True
-        with (STATE / "idle.lock").open() as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                result["lastUse"] = last_use()
-    except (FileNotFoundError, ProcessLookupError):
-        result.setdefault("up", False)
-    except (OSError, ValueError, KeyError):
-        pass
-    print(json.dumps(result))
-
-
-def api(service, path):
-    port = re.fullmatch(r"http://127\.0\.0\.1:(\d+)", service["url"])[1]
-    token = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
-    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=2)
-    try:
-        conn.request("GET", "/api/" + path, headers={"Authorization": "Basic " + token})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError(response.status)
-        result = json.load(response)
-        return result if path == "info" else result["data"]
-    finally:
-        conn.close()
-
-
-def delay(service, limit):
-    def get(path):
-        return api(service, path)
-
-    if get("info")["pid"] != service["pid"]:
-        return 60
-    if get("session/active") != {}:
-        return 60
-    recent = get("session?limit=1&order=desc")
-    if recent:
-        times = recent[0]["time"]
-        last = max(times["updated"], times.get("idle", 0)) / 1000
-        remaining = limit + last - time.time()
-        if remaining > 0:
-            return min(limit, remaining)
-    for path in ("experimental/job?status=running", "form", "permission/request", "pty", "shell"):
-        if get(path) != []:
-            return 60
-    if any(a["status"] == "active" for a in get("experimental/automation")):
-        return limit
-    return 0
-
-
-def check():
-    service = json.loads(SERVICE.read_text())
-    os.kill(service["pid"], 0)
-    earliest = 30 + last_use() - time.time()
-    if earliest > 0:
-        return earliest
-    config = settings()
-    limit = limit_now(config)
-    remaining = limit + last_use() - time.time()
-    if remaining > 0:
-        return min(limit, remaining)
-    wait = delay(service, limit)
-    if wait:
-        return wait
-    with (STATE / "store-chat.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if api(service, "session/active") != {} or time.time() - last_use() < limit or config != settings():
-            return 60
-        if json.loads(SERVICE.read_text()) != service:
-            return 60
-        # Пока держим блокировку, сохраняем ответ без повторного запуска сервиса.
-        if (STATE / "store-chat.json").exists():
-            subprocess.run([str(NODE), str(CHAT_HELPER), "idle-sync", str(service["pid"])],
-                           check=True, timeout=6)
-            # Сохранение чата меняет его время записи. Учитываем отдельно действия пользователя.
-            activity = STATE / "idle-activity"
-            if (delay(service, limit) or config != settings()
-                    or (activity.exists() and time.time() - activity.stat().st_mtime < limit)
-                    or json.loads(SERVICE.read_text()) != service):
-                return 60
-        try:
-            subprocess.run([OPENCODE, "service", "stop"],
-                           check=True, timeout=10)
-        finally:
-            # Даже при ошибке остановки просим виджет заново проверить процесс.
-            try:
-                (STATE / "idle-stop.signal").write_text(str(time.time_ns()))
-            except OSError:
-                pass
-        return 0
-
-
-def main():
-    time.sleep(30)
-    while SERVICE.exists():
-        try:
-            wait = check()
-            if not wait:
-                break
-        except ProcessLookupError:
-            break
-        except Exception as error:
-            (STATE / "idle-error").write_text(time.ctime() + " " + type(error).__name__)
-            wait = 60
-        time.sleep(max(1, min(30, wait)))
-
-
-if __name__ == "__main__":
-    if len(sys.argv) == 1:
-        main()
-    elif sys.argv[1] == "status":
-        status()
-    elif sys.argv[1] == "set":
-        configure(*sys.argv[2:])
-"""
+  meta { owl: 33; description: "Chat with OpenCode 2, attach images, select models and manage or delete sessions. Starts the local service and saves chats on the device."; version: "1.1.0"; license: "MIT"; category: "dev" }
+  requires { pacman: ["bash", "util-linux", "coreutils", "sed", "python", "nodejs", "opencode"] }
   strings {
     en {
       sharedFolders: "Shared folders"
@@ -634,6 +44,7 @@ if __name__ == "__main__":
       copyCode: "Copy"
       swipeTable: "↔ Swipe to see all columns"
       sending: "Sending message…"
+      starting: "Starting service…"
       waitModel: "Waiting for the model…"
       thinking: "Model is thinking…"
       writing: "Writing a reply…"
@@ -732,6 +143,7 @@ if __name__ == "__main__":
       copyCode: "Копировать"
       swipeTable: "↔ Листайте таблицу вбок"
       sending: "Отправка сообщения…"
+      starting: "Запускаю сервис…"
       waitModel: "Жду ответа модели…"
       thinking: "Модель думает…"
       writing: "Модель пишет ответ…"
@@ -803,7 +215,9 @@ if __name__ == "__main__":
       Text { text: label; fontSize: 14; color: tint; maxLines: 1 }
     }
   }
-  source oc = file("~/.local/state/opencode/store-chat.json") json
+  // Состояние чата идёт потоком по stdout: не зависим от inotify/FileObserver на store-chat.json.
+  // При запуске виджет сам восстанавливает/обновляет свои скрипты на телефоне.
+  source oc = stream("python3 -c \"import base64,os,pathlib;d=pathlib.Path.home()/'.local/state/opencode/code-chat';d.mkdir(parents=True,exist_ok=True);m={'oc-home': 'IyEvYmluL2Jhc2gKdW1hc2sgMDc3CiMgbm9kZSDQvNC+0LbQtdGCINC/0YDQuNC50YLQuCDQuNC3IHBhY21hbiAoL3Vzci9iaW4pINC40LvQuCDQuNC3IG1pc2Ug4oCUINCx0LXRgNGR0Lwg0L/QtdGA0LLRi9C5INC00L7RgdGC0YPQv9C90YvQuSDQsiBQQVRILgpub2RlPSIke09DX05PREU6LSQoY29tbWFuZCAtdiBub2RlIDI+L2Rldi9udWxsIHx8IHRydWUpfSIKW1sgLW4gIiRub2RlIiBdXSB8fCBub2RlPS91c3IvYmluL25vZGUKW1sgLXggIiRub2RlIiBdXSB8fCB7IGVjaG8gIm9jLWhvbWU6IG5vZGUg0L3QtSDQvdCw0LnQtNC10L0iID4mMjsgZXhpdCAxMjc7IH0KY2FzZSAiJDEiIGluCiAgICBwcmV2aWV3cykgZXhlYyAiJG5vZGUiICIkSE9NRS8ubG9jYWwvc3RhdGUvb3BlbmNvZGUvY29kZS1jaGF0L29jLWhvbWUubWpzIiAiJEAiIDs7CiAgICBicm93c2V8dXBkYXRlfHBvbGx8c2h1dGRvd24pIDs7CiAgICAqKSAiJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlL2NvZGUtY2hhdC9vYy1pZGxlLWFybSIgOzsKZXNhYwp3YWl0PSgtdyAzMCkKbG9jaz0iJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlL3N0b3JlLWNoYXQubG9jayIKaWYgW1sgJDEgPT0gdXBkYXRlIHx8ICQxID09IHBvbGwgXV07IHRoZW4gd2FpdD0oLW4pOyBmaQojINCk0L7QvdC+0LLQvtC1INGH0YLQtdC90LjQtSDQvdC1INC30LDQtNC10YDQttC40LLQsNC10YIg0L3QsNCy0LjQs9Cw0YbQuNGOLiDQl9Cw0L/QuNGB0Ywg0LfQsNGJ0LjRidC10L3QsCDQsiBvYy1ob21lLm1qcy4KaWYgW1sgJDEgPT0gcG9sbCBdXTsgdGhlbiBsb2NrPSIkSE9NRS8ubG9jYWwvc3RhdGUvb3BlbmNvZGUvc3RvcmUtY2hhdC1wb2xsLmxvY2siOyBmaQpzdGFydD0kKGRhdGUgKyVzJTNOKQppZiBbWyAkMSA9PSBzeW5jIF1dOyB0aGVuCiAgICAiJG5vZGUiICIkSE9NRS8ubG9jYWwvc3RhdGUvb3BlbmNvZGUvY29kZS1jaGF0L29jLWhvbWUubWpzIiAiJEAiCiAgICByYz0kPwogICAgIiRIT01FLy5sb2NhbC9zdGF0ZS9vcGVuY29kZS9jb2RlLWNoYXQvb2MtZXZlbnRzLWFybSIKICAgIGV4aXQgJHJjCmZpCmZsb2NrICIke3dhaXRbQF19IiAiJGxvY2siICIkbm9kZSIgIiRIT01FLy5sb2NhbC9zdGF0ZS9vcGVuY29kZS9jb2RlLWNoYXQvb2MtaG9tZS5tanMiICIkQCIKcmM9JD8KZW5kPSQoZGF0ZSArJXMlM04pCmlmICgoIGVuZCAtIHN0YXJ0ID4gMTUwMCApKTsgdGhlbgogICAgcHJpbnRmICclcyAlcyByYz0lcyBtcz0lc1xuJyAiJChkYXRlICcrJUYgJVQnKSIgIiR7MTotfSIgIiRyYyIgIiQoKGVuZC1zdGFydCkpIiA+PiAiJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlL3N0b3JlLWNoYXQubG9nIgpmaQppZiBbWyAkMSAhPSBzaHV0ZG93biAmJiAkMSAhPSB3YXRjaCBdXTsgdGhlbiAiJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlL2NvZGUtY2hhdC9vYy1ldmVudHMtYXJtIjsgZmkKZXhpdCAkcmMK', 'oc-home.mjs': 'aW1wb3J0IGZzIGZyb20gJ25vZGU6ZnMnCmltcG9ydCB7bm9ybWFsaXplLGlzQWJzb2x1dGUsYmFzZW5hbWUsZGlybmFtZX0gZnJvbSAnbm9kZTpwYXRoJwppbXBvcnQge2V4ZWNGaWxlU3luY30gZnJvbSAnbm9kZTpjaGlsZF9wcm9jZXNzJwppbXBvcnQge2hvbWVkaXJ9IGZyb20gJ25vZGU6b3MnCmltcG9ydCB7QnVmZmVyfSBmcm9tICdub2RlOmJ1ZmZlcicKaW1wb3J0IHtnZXR9IGZyb20gJ25vZGU6aHR0cCcKCnByb2Nlc3MudW1hc2soMG8wNzcpCmNvbnN0IGhvbWU9aG9tZWRpcigpCmNvbnN0IGRpcj1ob21lKycvLmxvY2FsL3N0YXRlL29wZW5jb2RlJwpjb25zdCBmaWxlPWRpcisnL3N0b3JlLWNoYXQuanNvbicKY29uc3QgcmVhZD1wPT5KU09OLnBhcnNlKGZzLnJlYWRGaWxlU3luYyhwLCd1dGY4JykpCmNvbnN0IFthY3Rpb24sYXJnXT1wcm9jZXNzLmFyZ3Yuc2xpY2UoMikKY29uc3Qgb3BlbmNvZGU9J29wZW5jb2RlJwpjb25zdCBwaG9uZT0oLi4uYXJncyk9PmV4ZWNGaWxlU3luYygnb21hbGF1bmNoZXInLGFyZ3Mse2VuY29kaW5nOid1dGY4Jyx0aW1lb3V0OjEyMDAwLG1heEJ1ZmZlcjoxNjAwMDAwMCxzdGRpbzpbJ2lnbm9yZScsJ3BpcGUnLCdwaXBlJ119KQpjb25zdCBpbWFnZU5hbWU9L1wuKHBuZ3xqcGU/Z3x3ZWJwfGdpZikkL2kKY29uc3QgbGltaXQ9MjAwMDAwMDAKZnVuY3Rpb24gZW50cmllcyhwYXRoKXsKICBjb25zdCByb3dzPUpTT04ucGFyc2UocGF0aD9waG9uZSgnbHMnLCctLScscGF0aCk6cGhvbmUoJ2ZvbGRlcnMnKSkKICByZXR1cm4gcm93cy5maWx0ZXIocj0+IXBhdGh8fHIuZGlyfHxpbWFnZU5hbWUudGVzdChyLm5hbWUpKQogICAgLm1hcChyPT4oey4uLnIsZGlyOiFwYXRofHxyLmRpcix0b29CaWc6ci5zaXplPmxpbWl0fSkpCn0KaWYoYWN0aW9uPT09J2Jyb3dzZScpewogIGNvbnN0IHBhZ2U9TnVtYmVyKHByb2Nlc3MuYXJndls0XSl8fDAKICBjb25zdCByZXN1bHQ9e3BhdGg6YXJnLHBhZ2UscGFyZW50OmFyZy5pbmNsdWRlcygnLycpP2Rpcm5hbWUoYXJnKTonJ30KICB0cnl7CiAgICBjb25zdCByb3dzPWVudHJpZXMoYXJnKS5zb3J0KChhLGIpPT5OdW1iZXIoYi5kaXIpLU51bWJlcihhLmRpcil8fChiLm1vZGlmaWVkLWEubW9kaWZpZWQpfHxhLm5hbWUubG9jYWxlQ29tcGFyZShiLm5hbWUpKQogICAgcmVzdWx0Lml0ZW1zPXJvd3Muc2xpY2UocGFnZSoxMDAscGFnZSoxMDArMTAwKQogICAgcmVzdWx0Lm1vcmU9cm93cy5sZW5ndGg+KHBhZ2UrMSkqMTAwCiAgfWNhdGNoe3Jlc3VsdC5lcnJvcj0nYnJvd3NlRXJyb3InfQogIGNvbnNvbGUubG9nKEpTT04uc3RyaW5naWZ5KHJlc3VsdCkpCiAgcHJvY2Vzcy5leGl0Q29kZT0wCn1lbHNlewphd2FpdCBtYWluKCkKfQpmdW5jdGlvbiBhdHRhY2htZW50KHBhdGgsYnVkZ2V0KXsKICBpZighcGF0aC5pbmNsdWRlcygnLycpfHxwYXRoLnNwbGl0KCcvJykuc29tZShwPT4hcHx8cD09PScuJ3x8cD09PScuLicpKSB0aHJvdyBFcnJvcignYmFkUGF0aCcpCiAgY29uc3QgbmFtZT1iYXNlbmFtZShwYXRoKQogIGNvbnN0IHJvdz1lbnRyaWVzKGRpcm5hbWUocGF0aCkpLmZpbmQocj0+IXIuZGlyJiZyLm5hbWU9PT1uYW1lKQogIGlmKCFyb3cpIHRocm93IEVycm9yKCdtaXNzaW5nSW1hZ2UnKQogIGlmKHJvdy50b29CaWcpIHRocm93IEVycm9yKCdpbWFnZUxpbWl0JykKICBjb25zdCB0bXA9ZnMubWtkdGVtcFN5bmMoZGlyKycvaW1hZ2UtJykKICB0cnl7CiAgICBwaG9uZSgnZ2V0JywnLS0nLHBhdGgsdG1wKQogICAgY29uc3QgZGVzdD10bXArJy8nK25hbWUKICAgIGNvbnN0IHN0YXQ9ZnMubHN0YXRTeW5jKGRlc3QpCiAgICBpZighc3RhdC5pc0ZpbGUoKXx8c3RhdC5zaXplPmJ1ZGdldC5yZW1haW5pbmcpIHRocm93IEVycm9yKCd0b3RhbExpbWl0JykKICAgIGJ1ZGdldC5yZW1haW5pbmctPXN0YXQuc2l6ZQogICAgY29uc3QgYnl0ZXM9ZnMucmVhZEZpbGVTeW5jKGRlc3QpCiAgICBjb25zdCBzaWc9Ynl0ZXMuc3ViYXJyYXkoMCwxMikudG9TdHJpbmcoJ2hleCcpCiAgICBjb25zdCB0eXBlPXNpZy5zdGFydHNXaXRoKCc4OTUwNGU0NzBkMGExYTBhJyk/J3BuZyc6c2lnLnN0YXJ0c1dpdGgoJ2ZmZDhmZicpPydqcGVnJzoKICAgICAgL140NzQ5NDYzOCgzN3wzOSk2MS8udGVzdChzaWcpPydnaWYnOi9eNTI0OTQ2NDYuezh9NTc0NTQyNTAvLnRlc3Qoc2lnKT8nd2VicCc6bnVsbAogICAgaWYoIXR5cGUpIHRocm93IEVycm9yKCdiYWRGb3JtYXQnKQogICAgcmV0dXJuIHtuYW1lLHVyaTpgZGF0YTppbWFnZS8ke3R5cGV9O2Jhc2U2NCwke2J5dGVzLnRvU3RyaW5nKCdiYXNlNjQnKX1gfQogIH1maW5hbGx5e2ZzLnJtU3luYyh0bXAse3JlY3Vyc2l2ZTp0cnVlLGZvcmNlOnRydWV9KX0KfQpmdW5jdGlvbiBkaXNwbGF5KHRleHQsZmlsZXMpewogIHJldHVybiBbLi4uKGZpbGVzPz9bXSkubWFwKGY9Pifwn5OOICcrKGYubmFtZXx8J/Cfk44nKSksdGV4dF0uZmlsdGVyKEJvb2xlYW4pLmpvaW4oJ1xuJykKfQphc3luYyBmdW5jdGlvbiBtYWluKCl7CmNvbnN0IHNuYXBzaG90PWZzLmV4aXN0c1N5bmMoZmlsZSk/ZnMucmVhZEZpbGVTeW5jKGZpbGUsJ3V0ZjgnKTpudWxsCmNvbnN0IHN0YXRlPXNuYXBzaG90PT09bnVsbD97bWVzc2FnZXM6W10sbW9kZWxzOltdfTpKU09OLnBhcnNlKHNuYXBzaG90KQpjb25zdCBpbWFnZT1hY3Rpb249PT0nc2VuZCc/cHJvY2Vzcy5hcmd2WzZdOnVuZGVmaW5lZApjb25zdCBzYXZlPSgpPT57CiAgaWYoYWN0aW9uPT09J3BvbGwnKXsKICAgIC8vINCe0YLQsdGA0LDRgdGL0LLQsNC10Lwg0YPRgdGC0LDRgNC10LLRiNC40Lkg0YDQtdC30YPQu9GM0YLQsNGCLCDQtdGB0LvQuCDQt9CwINCy0YDQtdC80Y8g0YfRgtC10L3QuNGPINGH0LDRgiDQuNC30LzQtdC90LjQu9GB0Y8uCiAgICBjb25zdCBmZD1mcy5vcGVuU3luYyhkaXIrJy9zdG9yZS1jaGF0LmxvY2snLCdhJykKICAgIHRyeXsKICAgICAgdHJ5e2V4ZWNGaWxlU3luYygnZmxvY2snLFsnLW4nLCczJ10se3N0ZGlvOlsnaWdub3JlJywnaWdub3JlJywnaWdub3JlJyxmZF19KX0KICAgICAgY2F0Y2h7cmV0dXJufQogICAgICBpZihmcy5yZWFkRmlsZVN5bmMoZmlsZSwndXRmOCcpIT09c25hcHNob3QpIHJldHVybgogICAgICB3cml0ZSgpCiAgICB9ZmluYWxseXtmcy5jbG9zZVN5bmMoZmQpfQogICAgcmV0dXJuCiAgfQogIHdyaXRlKCkKfQpjb25zdCB3cml0ZT0oKT0+ewogIGZzLndyaXRlRmlsZVN5bmMoZmlsZSsnLnRtcCcsSlNPTi5zdHJpbmdpZnkoc3RhdGUpKQogIGZzLnJlbmFtZVN5bmMoZmlsZSsnLnRtcCcsZmlsZSkKfQpsZXQgc2VydmljZQphc3luYyBmdW5jdGlvbiBhcGkocGF0aCxib2R5LHBhZ2U9ZmFsc2UsbWV0aG9kPWJvZHk9PT11bmRlZmluZWQ/J0dFVCc6J1BPU1QnKXsKICBpZighL15odHRwOlwvXC8xMjdcLjBcLjBcLjE6XGQrJC8udGVzdChzZXJ2aWNlLnVybCkpIHRocm93IEVycm9yKCdsb2NhbE9ubHknKQogIC8vINCU0LvRjyDRh9Cw0YHRgtGL0YUg0YfRgtC10L3QuNC5INC90LUg0LfQsNCz0YDRg9C20LDQtdC8INGA0LXQsNC70LjQt9Cw0YbQuNGOIGZldGNoINC/0YDQuCDQutCw0LbQtNC+0Lwg0LfQsNC/0YPRgdC60LUgTm9kZS5qcy4KICBpZihtZXRob2Q9PT0nR0VUJyYmWydzd2l0Y2gnLCdzZXNzaW9ucycsJ3BvbGwnLCdwcmV2aWV3cycsJ2lkbGUtc3luYycsJ3N5bmMnXS5pbmNsdWRlcyhhY3Rpb24pKXsKICAgIGNvbnN0IHJlc3VsdD1hd2FpdCBuZXcgUHJvbWlzZSgocmVzb2x2ZSxyZWplY3QpPT57CiAgICAgIGNvbnN0IGhlYWRlcnM9e0F1dGhvcml6YXRpb246J0Jhc2ljICcrQnVmZmVyLmZyb20oJ29wZW5jb2RlOicrc2VydmljZS5wYXNzd29yZCkudG9TdHJpbmcoJ2Jhc2U2NCcpfQogICAgICBnZXQoc2VydmljZS51cmwrJy9hcGkvJytwYXRoLHtoZWFkZXJzLHNpZ25hbDpBYm9ydFNpZ25hbC50aW1lb3V0KGFjdGlvbj09PSdwcmV2aWV3cyc/MTgwMDphY3Rpb249PT0naWRsZS1zeW5jJz8yMDAwOjcwMDApfSxyZXM9PnsKICAgICAgICByZXMub24oJ2Vycm9yJyxyZWplY3QpCiAgICAgICAgaWYocmVzLnN0YXR1c0NvZGU8MjAwfHxyZXMuc3RhdHVzQ29kZT49MzAwKXsKICAgICAgICAgIHJlcy5yZXN1bWUoKQogICAgICAgICAgcmVqZWN0KE9iamVjdC5hc3NpZ24oRXJyb3IoJ2h0dHBFcnJvcicpLHtzdGF0dXM6cmVzLnN0YXR1c0NvZGV9KSkKICAgICAgICAgIHJldHVybgogICAgICAgIH0KICAgICAgICBsZXQgdGV4dD0nJwogICAgICAgIHJlcy5zZXRFbmNvZGluZygndXRmOCcpCiAgICAgICAgcmVzLm9uKCdkYXRhJyxjaHVuaz0+e3RleHQrPWNodW5rfSkKICAgICAgICByZXMub24oJ2VuZCcsKCk9Pnt0cnl7cmVzb2x2ZShKU09OLnBhcnNlKHRleHQpKX1jYXRjaChlKXtyZWplY3QoZSl9fSkKICAgICAgfSkub24oJ2Vycm9yJyxyZWplY3QpCiAgICB9KQogICAgcmV0dXJuIHBhZ2U/cmVzdWx0OnJlc3VsdC5kYXRhCiAgfQogIGNvbnN0IHJlc3BvbnNlPWF3YWl0IGZldGNoKHNlcnZpY2UudXJsKycvYXBpLycrcGF0aCx7CiAgICBtZXRob2QscmVkaXJlY3Q6J2Vycm9yJyxzaWduYWw6QWJvcnRTaWduYWwudGltZW91dCg3MDAwKSwKICAgIGhlYWRlcnM6e0F1dGhvcml6YXRpb246J0Jhc2ljICcrQnVmZmVyLmZyb20oJ29wZW5jb2RlOicrc2VydmljZS5wYXNzd29yZCkudG9TdHJpbmcoJ2Jhc2U2NCcpLCdDb250ZW50LVR5cGUnOidhcHBsaWNhdGlvbi9qc29uJ30sCiAgICBib2R5OkpTT04uc3RyaW5naWZ5KGJvZHkpCiAgfSkKICBjb25zdCByZXN1bHQ9YXdhaXQgcmVzcG9uc2UuanNvbigpLmNhdGNoKCgpPT4oe30pKQogIGlmKCFyZXNwb25zZS5vaykgdGhyb3cgT2JqZWN0LmFzc2lnbihFcnJvcignaHR0cEVycm9yJykse3N0YXR1czpyZXNwb25zZS5zdGF0dXN9KQogIHJldHVybiBwYWdlP3Jlc3VsdDpyZXN1bHQuZGF0YQp9CmFzeW5jIGZ1bmN0aW9uIGNvbm5lY3QoKXsKICB0cnkge3NlcnZpY2U9cmVhZChkaXIrJy9zZXJ2aWNlLmpzb24nKTsgYXdhaXQgYXBpKCdpbmZvJyl9CiAgY2F0Y2ggewogICAgZXhlY0ZpbGVTeW5jKG9wZW5jb2RlLFsnc2VydmljZScsJ3N0YXJ0J10se3N0ZGlvOidpZ25vcmUnLHRpbWVvdXQ6MTQwMDB9KQogICAgc2VydmljZT1yZWFkKGRpcisnL3NlcnZpY2UuanNvbicpCiAgICBhd2FpdCBhcGkoJ2luZm8nKQogIH0KfQpjb25zdCByZWY9KHtpZCxwcm92aWRlcklELHZhcmlhbnR9KT0+KHtpZCxwcm92aWRlcklELHZhcmlhbnR9KQpjb25zdCBrZXk9bT0+bS5wcm92aWRlcklEKycvJyttLmlkCmFzeW5jIGZ1bmN0aW9uIG1vZGVscygpewogIGNvbnN0IGxpc3Q9YXdhaXQgYXBpKCdtb2RlbCcpCiAgLy8g0JIgT3BlbkNvZGUgMi4xLngg0YTQsNC50Lsg0L3QtdC00LDQstC90LjRhSDQvNC+0LTQtdC70LXQuSDQvNC+0LbQtdGCINC10YnQtSDQvdC1INGB0YPRidC10YHRgtCy0L7QstCw0YLRjC4KICBjb25zdCByZWNlbnRQYXRoPWRpcisnL21vZGVsLmpzb24nCiAgY29uc3Qgc2F2ZWQ9ZnMuZXhpc3RzU3luYyhyZWNlbnRQYXRoKT9yZWFkKHJlY2VudFBhdGgpOm51bGwKICBjb25zdCByZWNlbnQ9KHNhdmVkPy5yZWNlbnQ/P1tdKS5tYXAobT0+bS5wcm92aWRlcklEKycvJyttLm1vZGVsSUQpCiAgY29uc3Qgb3JkZXI9bT0+cmVjZW50LmluY2x1ZGVzKGtleShtKSk/cmVjZW50LmluZGV4T2Yoa2V5KG0pKTo5OTkKICBzdGF0ZS5tb2RlbHM9bGlzdC5maWx0ZXIobT0+bS5lbmFibGVkIT09ZmFsc2UmJihtLnR5cGU9PW51bGx8fG0udHlwZT09PSdjaGF0JykpLnNvcnQoKGEsYik9Pm9yZGVyKGEpLW9yZGVyKGIpKQogICAgLm1hcChtPT57CiAgICAgIGNvbnN0IGxldmVscz0obS52YXJpYW50cz8/W10pLm1hcCh2PT52LmlkKQogICAgICBjb25zdCB2YXJpYW50PXN0YXRlLm1vZGVscy5maW5kKG9sZD0+b2xkLmtleT09PWtleShtKSk/LnZhcmlhbnQKICAgICAgcmV0dXJuIHtpZDptLmlkLHByb3ZpZGVySUQ6bS5wcm92aWRlcklELG5hbWU6bS5uYW1lLGtleTprZXkobSksbGV2ZWxzLAogICAgICAgIHZhcmlhbnQ6bGV2ZWxzLmluY2x1ZGVzKHZhcmlhbnQpP3ZhcmlhbnQ6dW5kZWZpbmVkfQogICAgfSkKICBzdGF0ZS5tb2RlbD1zdGF0ZS5tb2RlbHMuZmluZChtPT5tLmtleT09PXN0YXRlLm1vZGVsPy5rZXkpPz9zdGF0ZS5tb2RlbHNbMF0KICBpZighc3RhdGUubW9kZWwpIHRocm93IEVycm9yKCdub01vZGVscycpCn0KZnVuY3Rpb24gbWFrZUNhcmQocGVybWlzc2lvbnMsZm9ybXMpewogIGNvbnN0IHA9cGVybWlzc2lvbnMuZmluZCh4PT54LnNlc3Npb25JRD09PXN0YXRlLnNpZCkKICBjb25zdCBmPWZvcm1zLmZpbmQoeD0+eC5zZXNzaW9uSUQ9PT1zdGF0ZS5zaWQpCiAgaWYocCkgcmV0dXJuIHtzaWQ6c3RhdGUuc2lkLGlkOnAuaWQsa2luZDoncGVybWlzc2lvbicsdGl0bGU6J2FsbG93QWN0aW9uJywKICAgIGRldGFpbDpbcC5hY3Rpb24scC5tZXNzYWdlLC4uLnAucmVzb3VyY2VzLHAubWV0YWRhdGE/LmNvbW1hbmQscC5tZXRhZGF0YT8uZGlmZl0KICAgICAgLmZpbHRlcigoeCxpLGEpPT50eXBlb2YgeD09PSdzdHJpbmcnJiZ4JiZhLmluZGV4T2YoeCk9PT1pKS5qb2luKCdcblxuJyksCiAgICBjaG9pY2VzOlt7bGFiZWw6J3JlamVjdEFjdGlvbicsdmFsdWU6J3JlamVjdCd9LHtsYWJlbDonYWxsb3dPbmNlJyx2YWx1ZTonb25jZSd9XX0KICBpZighZikgcmV0dXJuIG51bGwKICBjb25zdCBmaWVsZD1mLmZpZWxkc1swXQogIGNvbnN0IGNhcmQ9e3NpZDpzdGF0ZS5zaWQsaWQ6Zi5pZCxraW5kOidmb3JtJyx0aXRsZToncXVlc3Rpb25UaXRsZScsCiAgICBkZXRhaWw6W2YudGl0bGUsZmllbGQ/LnRpdGxlLGZpZWxkPy5kZXNjcmlwdGlvbl0uZmlsdGVyKEJvb2xlYW4pLmpvaW4oJ1xuJyksY2hvaWNlczpbXX0KICBpZihmLmZpZWxkcy5sZW5ndGg9PT0xJiYhZmllbGQuaGlkZGVuJiYhZmllbGQud2hlbj8ubGVuZ3RoKXsKICAgIGNhcmQua2V5PWZpZWxkLmtleQogICAgaWYoZmllbGQudHlwZT09PSdib29sZWFuJykgY2FyZC5jaG9pY2VzPVt7bGFiZWw6J25lZ2F0aXZlJyx2YWx1ZTpmYWxzZX0se2xhYmVsOidwb3NpdGl2ZScsdmFsdWU6dHJ1ZX1dCiAgICBpZihmaWVsZC50eXBlPT09J3N0cmluZycmJmZpZWxkLm9wdGlvbnM/Lmxlbmd0aDw9NDApIGNhcmQuY2hvaWNlcz1maWVsZC5vcHRpb25zCiAgfQogIHJldHVybiBjYXJkCn0KYXN5bmMgZnVuY3Rpb24gcmVwbHkoKXsKICBjb25zdCBjYXJkPXN0YXRlLmNhcmQKICBjb25zdCBjaG9pY2U9Y2FyZD8uY2hvaWNlc1tOdW1iZXIocHJvY2Vzcy5hcmd2WzVdKV0KICBpZighY2hvaWNlfHxjYXJkLnNpZCE9PXN0YXRlLnNpZHx8YXJnIT09c3RhdGUuc2lkfHxjYXJkLmlkIT09cHJvY2Vzcy5hcmd2WzRdKQogICAgdGhyb3cgRXJyb3IoJ3JlZnJlc2hSZXF1ZXN0JykKICBjb25zdCBiYXNlPSdzZXNzaW9uLycrZW5jb2RlVVJJQ29tcG9uZW50KGFyZykrJy8nK2NhcmQua2luZAogIGNvbnN0IGxpc3Q9YXdhaXQgYXBpKGJhc2UpCiAgY29uc3QgbGl2ZT1tYWtlQ2FyZChjYXJkLmtpbmQ9PT0ncGVybWlzc2lvbic/bGlzdDpbXSxjYXJkLmtpbmQ9PT0nZm9ybSc/bGlzdDpbXSkKICBpZihKU09OLnN0cmluZ2lmeShsaXZlKSE9PUpTT04uc3RyaW5naWZ5KGNhcmQpKXsKICAgIGF3YWl0IHVwZGF0ZSgpCiAgICB0aHJvdyBFcnJvcignY2hlY2tSZXF1ZXN0JykKICB9CiAgY29uc3QgYm9keT1jYXJkLmtpbmQ9PT0ncGVybWlzc2lvbic/e2RlY2lzaW9uOmNob2ljZS52YWx1ZX06e2Fuc3dlcjp7W2NhcmQua2V5XTpjaG9pY2UudmFsdWV9fQogIGF3YWl0IGFwaShiYXNlKycvJytlbmNvZGVVUklDb21wb25lbnQoY2FyZC5pZCkrJy9yZXBseScsYm9keSkKICBzdGF0ZS5jYXJkPW51bGwKICBhd2FpdCB1cGRhdGUoKQp9CmZ1bmN0aW9uIGFjdGl2aXR5KHN0YXR1cyx0dXJuKXsKICBpZighc3RhdHVzKSByZXR1cm4gJycKICBpZihzdGF0dXMudHlwZT8uc3RhcnRzV2l0aCgncmV0cnknKSkgcmV0dXJuICdyZXRyeScKICBjb25zdCBtZXNzYWdlcz10dXJuLmZpbHRlcihtPT5tLnR5cGU9PT0nYXNzaXN0YW50JykKICBpZihtZXNzYWdlcy5zb21lKG09Pm0uY29udGVudC5zb21lKGM9PmMudHlwZT09PSd0b29sJyYmWydydW5uaW5nJywncGVuZGluZyddLmluY2x1ZGVzKGMuc3RhdGU/LnN0YXR1cykpKSkgcmV0dXJuICd0b29sJwogIGNvbnN0IHBhcnQ9bWVzc2FnZXNbMF0/LmNvbnRlbnQuYXQoLTEpCiAgaWYoIXBhcnQpIHJldHVybiAnd2FpdGluZycKICBpZihwYXJ0LnR5cGU9PT0ndGV4dCcpIHJldHVybiAnd3JpdGluZycKICBpZihwYXJ0LnR5cGU9PT0ncmV0cnknKSByZXR1cm4gJ3JldHJ5JwogIGlmKHBhcnQudHlwZT09PSdyZWFzb25pbmcnfHxwYXJ0LnR5cGU9PT0ndG9vbCcpIHJldHVybiAndGhpbmtpbmcnCiAgcmV0dXJuICd3b3JraW5nJwp9CmFzeW5jIGZ1bmN0aW9uIGxvYWRTZXNzaW9ucygpewogIGNvbnN0IGxpc3Q9W10KICBsZXQgcGF0aD0nc2Vzc2lvbj9hcmNoaXZlZD1mYWxzZSZwYXJlbnRJRD1udWxsJmxpbWl0PTEwMCZvcmRlcj1kZXNjJwogIHdoaWxlKHBhdGgpewogICAgY29uc3QgcGFnZT1hd2FpdCBhcGkocGF0aCx1bmRlZmluZWQsdHJ1ZSkKICAgIGxpc3QucHVzaCguLi5wYWdlLmRhdGEpCiAgICBwYXRoPXBhZ2UuY3Vyc29yPy5uZXh0PydzZXNzaW9uP2N1cnNvcj0nK2VuY29kZVVSSUNvbXBvbmVudChwYWdlLmN1cnNvci5uZXh0KTpudWxsCiAgfQogIHN0YXRlLnNlc3Npb25zPWxpc3QuZmlsdGVyKHM9PiFzLnBhcmVudElEKS5tYXAocz0+KHsKICAgIGlkOnMuaWQsdGl0bGU6cy50aXRsZXx8JycsdXBkYXRlZDpzLnRpbWUudXBkYXRlZC8xMDAwLHBhdGg6cy5sb2NhdGlvbi5kaXJlY3RvcnkKICB9KSkKICBjb25zdCBjdXJyZW50PXN0YXRlLnNlc3Npb25zLmZpbmQocz0+cy5pZD09PXN0YXRlLnNpZCkKICBpZihjdXJyZW50KXsKICAgIHN0YXRlLnRpdGxlPWN1cnJlbnQudGl0bGUKICB9ZWxzZSBpZihzdGF0ZS5zaWQpewogICAgLy8g0JTQuNCw0LvQvtCzINGD0LTQsNC70ZHQvSDQuNC70Lgg0LDRgNGF0LjQstC40YDQvtCy0LDQvSDQsiDQtNGA0YPQs9C+0Lwg0LrQu9C40LXQvdGC0LU6INGD0LHQuNGA0LDQtdC8INGD0YHRgtCw0YDQtdCy0YjQuNC5INC60LXRiC4KICAgIE9iamVjdC5hc3NpZ24oc3RhdGUse3NpZDpudWxsLHRpdGxlOicnLG1lc3NhZ2VzOltdLGF0dGVudGlvbjonJyxkcmFmdDonJyxidXN5OmZhbHNlLHNlbmRpbmc6ZmFsc2UsY2FyZDpudWxsfSkKICB9Cn0KYXN5bmMgZnVuY3Rpb24gdXBkYXRlKCl7CiAgY29uc3QgYmFzZT0nc2Vzc2lvbi8nK3N0YXRlLnNpZAogIGNvbnN0IFthY3RpdmUsbGlzdCxwZXJtaXNzaW9ucyxmb3Jtc109YXdhaXQgUHJvbWlzZS5hbGwoWwogICAgYXBpKCdzZXNzaW9uL2FjdGl2ZScpLGFwaShiYXNlKycvbWVzc2FnZT9vcmRlcj1kZXNjJmxpbWl0PTEwMCcpLGFwaShiYXNlKycvcGVybWlzc2lvbicpLGFwaShiYXNlKycvZm9ybScpCiAgXSkKICBzdGF0ZS5jYXJkPW1ha2VDYXJkKHBlcm1pc3Npb25zLGZvcm1zKQogIHN0YXRlLmJ1c3k9ISFhY3RpdmVbc3RhdGUuc2lkXXx8ISFzdGF0ZS5jYXJkCiAgY29uc3QgbGFzdFVzZXI9bGlzdC5maW5kSW5kZXgobT0+bS50eXBlPT09J3VzZXInKQogIHN0YXRlLmFjdGl2aXR5PWFjdGl2aXR5KGFjdGl2ZVtzdGF0ZS5zaWRdLGxhc3RVc2VyPDA/bGlzdDpsaXN0LnNsaWNlKDAsbGFzdFVzZXIpKQogIHN0YXRlLnNlbmRpbmc9c3RhdGUuYnVzeSAmJiAoYWN0aXZlW3N0YXRlLnNpZF0/LnR5cGU/LnN0YXJ0c1dpdGgoJ3JldHJ5JykgfHwKICAgIChsYXN0VXNlcj49MCAmJiAhbGlzdC5zbGljZSgwLGxhc3RVc2VyKS5zb21lKG09Pm0udHlwZT09PSdhc3Npc3RhbnQnICYmIG0uY29udGVudD8ubGVuZ3RoKSkpCiAgc3RhdGUuYXR0ZW50aW9uPScnCiAgc3RhdGUubWVzc2FnZXM9Y2hhdE1lc3NhZ2VzKGxpc3QpCn0KZnVuY3Rpb24gY2hhdE1lc3NhZ2VzKGxpc3QpewogIHJldHVybiBsaXN0Lm1hcChtPT4oewogICAgaWQ6bS5pZCx1c2VyOm0udHlwZT09PSd1c2VyJywKICAgIHRleHQ6bS50eXBlPT09J3VzZXInP2Rpc3BsYXkobS50ZXh0LG0uZmlsZXMpOm0udHlwZT09PSdhc3Npc3RhbnQnP20uY29udGVudC5maWx0ZXIoYz0+Yy50eXBlPT09J3RleHQnKS5tYXAoYz0+Yy50ZXh0KS5qb2luKCdcbicpOgogICAgICBtLnR5cGU9PT0naWRsZScmJm0ub3V0Y29tZT09PSdmYWlsZWQnP20uZXJyb3I/Lm1lc3NhZ2V8fCcnOicnLGZhaWxlZDptLnR5cGU9PT0naWRsZScmJm0ub3V0Y29tZT09PSdmYWlsZWQnCiAgfSkpLmZpbHRlcihtPT5tLnRleHR8fG0uZmFpbGVkKS5zbGljZSgwLDEwMCkubWFwKG09Pih7Li4ubSx0ZXh0Om0udGV4dC5zbGljZSgtMTUwMDApfSkpCn0KaWYoYWN0aW9uPT09J3ByZXZpZXdzJyl7CiAgLy8g0KLQvtC70YzQutC+INGH0YLQtdC90LjQtSDRg9C20LUg0LfQsNC/0YPRidC10L3QvdC+0LPQviDRgdC10YDQstC40YHQsC4g0J3QtSDQvNC10L3Rj9C10Lwg0YfQsNGCINC4INGC0LDQudC80LXRgCDQv9GA0L7RgdGC0L7Rjy4KICBjb25zdCBwcmV2aWV3cz1bXQogIHRyeXsKICAgIHNlcnZpY2U9cmVhZChkaXIrJy9zZXJ2aWNlLmpzb24nKQogICAgY29uc3QgaWRzPVsuLi5uZXcgU2V0KEpTT04ucGFyc2UoYXJnKSldLmZpbHRlcihpZD0+c3RhdGUuc2Vzc2lvbnM/LnNvbWUocz0+cy5pZD09PWlkKSkuc2xpY2UoMCw3KQogICAgY29uc3QgZGVhZGxpbmU9RGF0ZS5ub3coKSszMDAwCiAgICBjb25zdCBsb2FkPWFzeW5jIGlkPT57CiAgICAgIHRyeXsKICAgICAgICBjb25zdCBsaXN0PWF3YWl0IGFwaSgnc2Vzc2lvbi8nK2VuY29kZVVSSUNvbXBvbmVudChpZCkrJy9tZXNzYWdlP29yZGVyPWRlc2MmbGltaXQ9MjQnKQogICAgICAgIGNvbnN0IG1lc3NhZ2VzPWNoYXRNZXNzYWdlcyhsaXN0KS5zbGljZSgwLDIwKQogICAgICAgIHdoaWxlKG1lc3NhZ2VzLmxlbmd0aD4xJiZCdWZmZXIuYnl0ZUxlbmd0aChKU09OLnN0cmluZ2lmeShtZXNzYWdlcykpPjk2MDAwKSBtZXNzYWdlcy5wb3AoKQogICAgICAgIHJldHVybiB7aWQsdXBkYXRlZDpzdGF0ZS5zZXNzaW9ucy5maW5kKHM9PnMuaWQ9PT1pZCkudXBkYXRlZCxtZXNzYWdlc30KICAgICAgfWNhdGNoe3JldHVybiBudWxsfQogICAgfQogICAgZm9yKGxldCBpPTA7aTxpZHMubGVuZ3RoJiZEYXRlLm5vdygpPGRlYWRsaW5lO2krPTIpewogICAgICBwcmV2aWV3cy5wdXNoKC4uLihhd2FpdCBQcm9taXNlLmFsbChpZHMuc2xpY2UoaSxpKzIpLm1hcChsb2FkKSkpLmZpbHRlcihCb29sZWFuKSkKICAgIH0KICB9Y2F0Y2h7fQogIGNvbnNvbGUubG9nKEpTT04uc3RyaW5naWZ5KHByZXZpZXdzKSkKICByZXR1cm4KfQovLyDQktGL0LfRi9Cy0LDQtdGC0YHRjyDQv9C+0LQg0L7QsdGJ0LXQuSDQsdC70L7QutC40YDQvtCy0LrQvtC5INGH0LDRgtCwLiDQndC1INC30LDQv9GD0YHQutCw0LXQvCDRgdC10YDQstC40YEg0L/RgNC4INGB0LHQvtC1INGB0LLRj9C30LguCmFzeW5jIGZ1bmN0aW9uIHN5bmNCZWZvcmVTdG9wKCl7CiAgaWYoIXN0YXRlLnNpZCkgcmV0dXJuCiAgdHJ5ewogICAgYXdhaXQgdXBkYXRlKCkKICB9Y2F0Y2goZSl7CiAgICAvLyDQo9C00LDQu9GR0L3QvdGL0Lkg0LIg0LTRgNGD0LPQvtC8INC60LvQuNC10L3RgtC1INC00LjQsNC70L7QsyDQvdC1INC00L7Qu9C20LXQvSDRg9C00LXRgNC20LjQstCw0YLRjCDRgdC10YDQstC40YEuCiAgICBpZihlLnN0YXR1cyE9PTQwNCkgdGhyb3cgZQogICAgY29uc3QgbWlzc2luZz1hd2FpdCBhcGkoJ3Nlc3Npb24vJytlbmNvZGVVUklDb21wb25lbnQoc3RhdGUuc2lkKSkudGhlbigoKT0+ZmFsc2UsZXJyPT5lcnIuc3RhdHVzPT09NDA0KQogICAgaWYoIW1pc3NpbmcpIHRocm93IGUKICAgIHN0YXRlLmJ1c3k9ZmFsc2UKICAgIHN0YXRlLnNlbmRpbmc9ZmFsc2UKICAgIHN0YXRlLmNhcmQ9bnVsbAogICAgT2JqZWN0LmFzc2lnbihzdGF0ZSx7c2lkOm51bGwsdGl0bGU6JycsbWVzc2FnZXM6W10sYXR0ZW50aW9uOicnLGRyYWZ0OicnfSkKICAgIHN0YXRlLmVycm9yS2V5PSdyZWZyZXNoU2Vzc2lvbnMnCiAgICBzdGF0ZS5lcnJvcj0ncmVmcmVzaFNlc3Npb25zJwogICAgc3RhdGUuZXJyb3JBY3Rpb249J3N5bmMnCiAgfQogIGlmKHN0YXRlLmJ1c3kpIHRocm93IEVycm9yKCdhY3RpdmVUYXNrcycpCiAgaWYoc3RhdGUuZXJyb3JBY3Rpb249PT0ncG9sbCcpewogICAgT2JqZWN0LmFzc2lnbihzdGF0ZSx7ZXJyb3I6JycsZXJyb3JLZXk6Jycsc3RhdHVzOm51bGx9KQogICAgZGVsZXRlIHN0YXRlLmVycm9yQWN0aW9uCiAgfQogIGlmKEpTT04uc3RyaW5naWZ5KHN0YXRlKSE9PXNuYXBzaG90KSBzYXZlKCkKfQppZihhY3Rpb249PT0naWRsZS1zeW5jJyl7CiAgdHJ5ewogICAgc2VydmljZT1yZWFkKGRpcisnL3NlcnZpY2UuanNvbicpCiAgICBpZihTdHJpbmcoc2VydmljZS5waWQpIT09YXJnKSB0aHJvdyBFcnJvcignc3RvcEZhaWxlZCcpCiAgICBhd2FpdCBzeW5jQmVmb3JlU3RvcCgpCiAgfWNhdGNoe3Byb2Nlc3MuZXhpdENvZGU9MX0KICByZXR1cm4KfQovLyDQntC00L3QvtC60YDQsNGC0L3QviDQvtCx0L3QvtCy0LvRj9C10Lwg0YfQsNGCINC/0L4g0YHQvtCx0YvRgtC40Y4g0L7RgiBTU0Ut0L3QsNCx0LvRjtC00LDRgtC10LvRjy4KYXN5bmMgZnVuY3Rpb24gc3luY09uY2UoKXsKICBpZighZnMuZXhpc3RzU3luYyhmaWxlKSlyZXR1cm4KICBjb25zdCBkaXNrPWZzLnJlYWRGaWxlU3luYyhmaWxlLCd1dGY4JykKICBmb3IoY29uc3QgayBvZiBPYmplY3Qua2V5cyhzdGF0ZSkpZGVsZXRlIHN0YXRlW2tdCiAgT2JqZWN0LmFzc2lnbihzdGF0ZSxKU09OLnBhcnNlKGRpc2spKQogIGlmKCFzdGF0ZS5zaWQpcmV0dXJuCiAgbGV0IHN2YwogIHRyeXtzdmM9cmVhZChkaXIrJy9zZXJ2aWNlLmpzb24nKX1jYXRjaHtyZXR1cm59CiAgaWYoIXN2Yz8ucGlkfHwhc3ZjPy51cmwpcmV0dXJuCiAgdHJ5e3Byb2Nlc3Mua2lsbChzdmMucGlkLDApfWNhdGNoe3JldHVybn0KICBzZXJ2aWNlPXN2YwogIGNvbnN0IGJhc2VsaW5lPWZzLnJlYWRGaWxlU3luYyhmaWxlLCd1dGY4JykKICBzdGF0ZS5lcnJvcj0nJztzdGF0ZS5lcnJvcktleT0nJztzdGF0ZS5zdGF0dXM9bnVsbDtkZWxldGUgc3RhdGUuZXJyb3JBY3Rpb24KICBhd2FpdCB1cGRhdGUoKQogIHRyeXsKICAgIGNvbnN0IGluZm89YXdhaXQgYXBpKCdzZXNzaW9uLycrZW5jb2RlVVJJQ29tcG9uZW50KHN0YXRlLnNpZCkpCiAgICBpZih0eXBlb2YgaW5mbz8udGl0bGU9PT0nc3RyaW5nJylzdGF0ZS50aXRsZT1pbmZvLnRpdGxlCiAgfWNhdGNoe30KICBpZihzdGF0ZS5jYXJkPy5zaWQhPT1zdGF0ZS5zaWQpc3RhdGUuY2FyZD1udWxsCiAgY29uc3QgZmQ9ZnMub3BlblN5bmMoZGlyKycvc3RvcmUtY2hhdC5sb2NrJywnYScpCiAgdHJ5ewogICAgdHJ5e2V4ZWNGaWxlU3luYygnZmxvY2snLFsnLW4nLCczJ10se3N0ZGlvOlsnaWdub3JlJywnaWdub3JlJywnaWdub3JlJyxmZF19KX0KICAgIGNhdGNoe3JldHVybn0KICAgIGlmKGZzLnJlYWRGaWxlU3luYyhmaWxlLCd1dGY4JykhPT1iYXNlbGluZSlyZXR1cm4KICAgIGlmKEpTT04uc3RyaW5naWZ5KHN0YXRlKSE9PWJhc2VsaW5lKXdyaXRlKCkKICB9ZmluYWxseXtmcy5jbG9zZVN5bmMoZmQpfQp9CmlmKGFjdGlvbj09PSdzeW5jJyl7dHJ5e2F3YWl0IHN5bmNPbmNlKCl9Y2F0Y2h7cHJvY2Vzcy5leGl0Q29kZT0xfXJldHVybn0KbGV0IG9wdGltaXN0aWNOZXc9ZmFsc2UKbGV0IHJlcXVlc3RlZFNpZD1udWxsCnRyeSB7CiAgc3RhdGUuZXJyb3I9Jyc7c3RhdGUuZXJyb3JLZXk9Jyc7c3RhdGUuc3RhdHVzPW51bGwKICBkZWxldGUgc3RhdGUuZXJyb3JBY3Rpb24KICBjb25zdCBwYXRocz1pbWFnZT8uc3RhcnRzV2l0aCgnWycpP0pTT04ucGFyc2UoaW1hZ2UpOmltYWdlP1tpbWFnZV06W10KICBpZihhY3Rpb249PT0nc2h1dGRvd24nKXsKICAgIGlmKGZzLmV4aXN0c1N5bmMoZGlyKycvc2VydmljZS5qc29uJykpewogICAgICB0cnl7CiAgICAgICAgc2VydmljZT1yZWFkKGRpcisnL3NlcnZpY2UuanNvbicpCiAgICAgICAgY29uc3QgY2hlY2s9YXN5bmMoKT0+ewogICAgICAgICAgaWYoKGF3YWl0IGFwaSgnaW5mbycsdW5kZWZpbmVkLHRydWUpKS5waWQhPT1zZXJ2aWNlLnBpZCkgdGhyb3cgRXJyb3IoJ3N0b3BGYWlsZWQnKQogICAgICAgICAgaWYoT2JqZWN0LmtleXMoYXdhaXQgYXBpKCdzZXNzaW9uL2FjdGl2ZScpKS5sZW5ndGgpIHRocm93IEVycm9yKCdhY3RpdmVUYXNrcycpCiAgICAgICAgfQogICAgICAgIGF3YWl0IGNoZWNrKCkKICAgICAgICBmb3IoY29uc3QgcGF0aCBvZiBbJ2V4cGVyaW1lbnRhbC9qb2I/c3RhdHVzPXJ1bm5pbmcnLCdmb3JtJywncGVybWlzc2lvbi9yZXF1ZXN0JywncHR5Jywnc2hlbGwnXSl7CiAgICAgICAgICBsZXQgcm93cwogICAgICAgICAgdHJ5e3Jvd3M9YXdhaXQgYXBpKHBhdGgpfQogICAgICAgICAgY2F0Y2goZSl7CiAgICAgICAgICAgIC8vINCSIE9wZW5Db2RlIDIuMS54INC90LXRgiDRh9Cw0YHRgtC4IGV4cGVyaW1lbnRhbC3RjdC90LTQv9C+0LjQvdGC0L7Qsi4KICAgICAgICAgICAgaWYoZS5zdGF0dXM9PT00MDQmJnBhdGguc3RhcnRzV2l0aCgnZXhwZXJpbWVudGFsLycpKSBjb250aW51ZQogICAgICAgICAgICB0aHJvdyBlCiAgICAgICAgICB9CiAgICAgICAgICBpZihyb3dzLmxlbmd0aCkgdGhyb3cgRXJyb3IoJ2FjdGl2ZVRhc2tzJykKICAgICAgICB9CiAgICAgICAgY29uc3QgYXV0b21hdGlvbnM9YXdhaXQgYXBpKCdleHBlcmltZW50YWwvYXV0b21hdGlvbicpLmNhdGNoKGU9PnsKICAgICAgICAgIGlmKGUuc3RhdHVzPT09NDA0KSByZXR1cm4gW10KICAgICAgICAgIHRocm93IGUKICAgICAgICB9KQogICAgICAgIGlmKGF1dG9tYXRpb25zLnNvbWUoYT0+YS5zdGF0dXM9PT0nYWN0aXZlJykpIHRocm93IEVycm9yKCdhY3RpdmVUYXNrcycpCiAgICAgICAgYXdhaXQgc3luY0JlZm9yZVN0b3AoKQogICAgICAgIGF3YWl0IGNoZWNrKCkKICAgICAgICBpZihyZWFkKGRpcisnL3NlcnZpY2UuanNvbicpLnBpZCE9PXNlcnZpY2UucGlkKSB0aHJvdyBFcnJvcignc3RvcEZhaWxlZCcpCiAgICAgICAgZXhlY0ZpbGVTeW5jKG9wZW5jb2RlLFsnc2VydmljZScsJ3N0b3AnXSx7c3RkaW86J2lnbm9yZScsdGltZW91dDoxNDAwMH0pCiAgICAgIH1jYXRjaChlKXt0aHJvdyBFcnJvcihlLm1lc3NhZ2U9PT0nYWN0aXZlVGFza3MnPydhY3RpdmVUYXNrcyc6J3N0b3BGYWlsZWQnKX0KICAgIH0KICAgIE9iamVjdC5hc3NpZ24oc3RhdGUse29mZmxpbmU6dHJ1ZSxidXN5OmZhbHNlLHNlbmRpbmc6ZmFsc2UsY2FyZDpudWxsfSkKICB9ZWxzZSBpZihhY3Rpb249PT0ncG9sbCcpewogICAgLy8g0J7Qv9GA0L7RgSDQvdC1INC00L7Qu9C20LXQvSDQt9Cw0L/Rg9GB0LrQsNGC0Ywg0YHQtdGA0LLQuNGBINCy0L4g0LLRgNC10LzRjyDQtdCz0L4g0L7RgdGC0LDQvdC+0LLQutC4LgogICAgaWYoc3RhdGUub2ZmbGluZXx8IXN0YXRlLmJ1c3l8fCFzdGF0ZS5zaWQpIHJldHVybgogICAgc2VydmljZT1yZWFkKGRpcisnL3NlcnZpY2UuanNvbicpCiAgICBhd2FpdCB1cGRhdGUoKQogIH0KICBlbHNlIGlmKGFjdGlvbj09PSduZXcnKXsKICAgIHN0YXRlLnJlcXVlc3Q9cHJvY2Vzcy5hcmd2WzRdCiAgICBjb25zdCBkaXJlY3Rvcnk9bm9ybWFsaXplKGFyZ3x8aG9tZSkucmVwbGFjZSgvXC8rJC8sJycpfHwnLycKICAgIGlmKCFpc0Fic29sdXRlKGRpcmVjdG9yeSl8fCFmcy5zdGF0U3luYyhkaXJlY3Rvcnkse3Rocm93SWZOb0VudHJ5OmZhbHNlfSk/LmlzRGlyZWN0b3J5KCkpCiAgICAgIHRocm93IEVycm9yKCdiYWRGb2xkZXInKQogICAgY29uc3QgbmV3U2lkPSdzZXNfJytEYXRlLm5vdygpLnRvU3RyaW5nKDM2KStNYXRoLnJhbmRvbSgpLnRvU3RyaW5nKDM2KS5zbGljZSgyLDEyKQogICAgT2JqZWN0LmFzc2lnbihzdGF0ZSx7c2lkOm51bGwsbmV3U2lkLGRpcmVjdG9yeSx0aXRsZTonJyxtZXNzYWdlczpbXSxhdHRlbnRpb246JycsZHJhZnQ6JycsYnVzeTpmYWxzZSxzZW5kaW5nOmZhbHNlfSkKICB9ZWxzZSBpZihhY3Rpb249PT0nbGV2ZWwnKXsKICAgIGNvbnN0IG1vZGVsPXN0YXRlLm1vZGVscy5maW5kKG09Pm0ua2V5PT09c3RhdGUubW9kZWwua2V5KQogICAgaWYoYXJnPT09J2F1dG8nfHxtb2RlbC5sZXZlbHMuaW5jbHVkZXMoYXJnKSl7CiAgICAgIG1vZGVsLnZhcmlhbnQ9YXJnPT09J2F1dG8nP3VuZGVmaW5lZDphcmcKICAgICAgc3RhdGUubW9kZWw9bW9kZWwKICAgIH0KICB9ZWxzZSBpZihhY3Rpb249PT0nY2hvb3NlJyl7CiAgICBjb25zdCBtb2RlbD1zdGF0ZS5tb2RlbHMuZmluZChtPT5tLmtleT09PWFyZykKICAgIGlmKG1vZGVsKSBzdGF0ZS5tb2RlbD1tb2RlbAogIH1lbHNlewogICAgcmVxdWVzdGVkU2lkPXN0YXRlLnNpZD8/JycKICAgIGlmKGFjdGlvbj09PSdzZW5kJyYmKGFyZz8udHJpbSgpfHxwYXRocy5sZW5ndGgpKXsKICAgICAgaWYocHJvY2Vzcy5hcmd2WzRdIT09dW5kZWZpbmVkJiZwcm9jZXNzLmFyZ3ZbNF0hPT1yZXF1ZXN0ZWRTaWQpdGhyb3cgRXJyb3IoJ2NoYW5nZWRDaGF0JykKICAgICAgaWYoYXJnPy50cmltKCkpc3RhdGUuZHJhZnQ9YXJnCiAgICAgIGlmKCFzdGF0ZS5zaWQpewogICAgICAgIC8vINCh0YDQsNC30YMg0L/QtdGA0LXQutC70Y7Rh9Cw0LXQvCDQstC40LTQttC10YIg0L3QsCDQvdC+0LLRi9C5INGH0LDRgiwg0L3QtSDQtNC+0LbQuNC00LDRj9GB0Ywg0L7RgtCy0LXRgtCwINGB0LXRgNCy0LXRgNCwLgogICAgICAgIGNvbnN0IG5ld1NpZD1zdGF0ZS5uZXdTaWR8fCgnc2VzXycrRGF0ZS5ub3coKS50b1N0cmluZygzNikrTWF0aC5yYW5kb20oKS50b1N0cmluZygzNikuc2xpY2UoMiwxMikpCiAgICAgICAgT2JqZWN0LmFzc2lnbihzdGF0ZSx7c2lkOm5ld1NpZCxuZXdTaWQsZGlyZWN0b3J5Om5vcm1hbGl6ZShzdGF0ZS5kaXJlY3Rvcnl8fGhvbWUpLnJlcGxhY2UoL1wvKyQvLCcnKXx8Jy8nLHRpdGxlOicnLG1lc3NhZ2VzOltdLGJ1c3k6dHJ1ZSxzZW5kaW5nOnRydWUsYWN0aXZpdHk6J3dhaXRpbmcnfSkKICAgICAgICBvcHRpbWlzdGljTmV3PXRydWUKICAgICAgfQogICAgICBzYXZlKCkKICAgIH0KICAgIGF3YWl0IGNvbm5lY3QoKQogICAgc3RhdGUub2ZmbGluZT1mYWxzZQogICAgaWYoIXN0YXRlLm1vZGVsfHxhY3Rpb249PT0nbW9kZWxzJykgYXdhaXQgbW9kZWxzKCkKICAgIGlmKGFjdGlvbj09PSdyZXBseScpewogICAgICBhd2FpdCByZXBseSgpCiAgICB9ZWxzZSBpZihhY3Rpb249PT0nc2Vzc2lvbnMnKXsKICAgICAgYXdhaXQgbG9hZFNlc3Npb25zKCkKICAgIH1lbHNlIGlmKGFjdGlvbj09PSdkZWxldGUnKXsKICAgICAgaWYoIWFyZyB8fCAhc3RhdGUuc2Vzc2lvbnM/LnNvbWUocz0+cy5pZD09PWFyZykpewogICAgICAgIGF3YWl0IGxvYWRTZXNzaW9ucygpCiAgICAgICAgaWYoIWFyZyB8fCAhc3RhdGUuc2Vzc2lvbnMuc29tZShzPT5zLmlkPT09YXJnKSkgdGhyb3cgRXJyb3IoJ3JlZnJlc2hTZXNzaW9ucycpCiAgICAgIH0KICAgICAgaWYoKGF3YWl0IGFwaSgnc2Vzc2lvbi9hY3RpdmUnKSlbYXJnXSkgdGhyb3cgRXJyb3IoJ3N0b3BGaXJzdCcpCiAgICAgIGF3YWl0IGFwaSgnc2Vzc2lvbi8nK2VuY29kZVVSSUNvbXBvbmVudChhcmcpLHVuZGVmaW5lZCxmYWxzZSwnREVMRVRFJykKICAgICAgc3RhdGUuc2Vzc2lvbnM9c3RhdGUuc2Vzc2lvbnMuZmlsdGVyKHM9PnMuaWQhPT1hcmcpCiAgICAgIGlmKHN0YXRlLnNpZD09PWFyZykgT2JqZWN0LmFzc2lnbihzdGF0ZSx7c2lkOm51bGwsbmV3U2lkOicnLHRpdGxlOicnLG1lc3NhZ2VzOltdLGF0dGVudGlvbjonJyxkcmFmdDonJyxidXN5OmZhbHNlfSkKICAgIH1lbHNlIGlmKGFjdGlvbj09PSdzd2l0Y2gnKXsKICAgICAgaWYoIXN0YXRlLnNlc3Npb25zPy5zb21lKHM9PnMuaWQ9PT1hcmcpKXsKICAgICAgICBhd2FpdCBsb2FkU2Vzc2lvbnMoKQogICAgICAgIGlmKCFzdGF0ZS5zZXNzaW9ucy5zb21lKHM9PnMuaWQ9PT1hcmcpKSB0aHJvdyBFcnJvcigncmVmcmVzaFNlc3Npb25zJykKICAgICAgfQogICAgICBjb25zdCBzZXNzaW9uPWF3YWl0IGFwaSgnc2Vzc2lvbi8nK2FyZykKICAgICAgY29uc3QgbW9kZWw9c3RhdGUubW9kZWxzLmZpbmQobT0+c2Vzc2lvbi5tb2RlbCYmbS5rZXk9PT1rZXkoc2Vzc2lvbi5tb2RlbCkpCiAgICAgIGlmKCFtb2RlbCkgdGhyb3cgRXJyb3IoJ21pc3NpbmdNb2RlbCcpCiAgICAgIGNvbnN0IHByZXZpb3VzPXsuLi5zdGF0ZX0KICAgICAgT2JqZWN0LmFzc2lnbihzdGF0ZSx7c2lkOmFyZyxuZXdTaWQ6JycsZGlyZWN0b3J5OnNlc3Npb24ubG9jYXRpb24uZGlyZWN0b3J5LHRpdGxlOnNlc3Npb24udGl0bGUsbWVzc2FnZXM6W10sZHJhZnQ6JycsYXR0ZW50aW9uOicnLG1vZGVsfSkKICAgICAgdHJ5e2F3YWl0IHVwZGF0ZSgpfWNhdGNoKGUpe09iamVjdC5hc3NpZ24oc3RhdGUscHJldmlvdXMpO3Rocm93IGV9CiAgICB9ZWxzZSBpZihhY3Rpb249PT0nc2VuZCcmJihhcmc/LnRyaW0oKXx8cGF0aHMubGVuZ3RoKSl7CiAgICAgIGNvbnN0IGNoZWNrU2lkPXJlcXVlc3RlZFNpZCE9PW51bGw/cmVxdWVzdGVkU2lkOihzdGF0ZS5zaWQ/PycnKQogICAgICBpZihwcm9jZXNzLmFyZ3ZbNF0hPT11bmRlZmluZWQgJiYgcHJvY2Vzcy5hcmd2WzRdIT09IGNoZWNrU2lkKSB0aHJvdyBFcnJvcignY2hhbmdlZENoYXQnKQogICAgICBjb25zdCBidWRnZXQ9e3JlbWFpbmluZzpsaW1pdH0KICAgICAgY29uc3QgZmlsZXM9cGF0aHMubGVuZ3RoP3BhdGhzLm1hcChwYXRoPT5hdHRhY2htZW50KHBhdGgsYnVkZ2V0KSk6dW5kZWZpbmVkCiAgICAgIGNvbnN0IG1vZGVsPXJlZihzdGF0ZS5tb2RlbCkKICAgICAgY29uc3QgZnJlc2g9b3B0aW1pc3RpY05ldwogICAgICBpZihmcmVzaCl7CiAgICAgICAgY29uc3QgZGlyZWN0b3J5PXN0YXRlLmRpcmVjdG9yeXx8aG9tZQogICAgICAgIGlmKCFmcy5zdGF0U3luYyhkaXJlY3Rvcnkse3Rocm93SWZOb0VudHJ5OmZhbHNlfSk/LmlzRGlyZWN0b3J5KCkpIHRocm93IEVycm9yKCdtaXNzaW5nRm9sZGVyJykKICAgICAgICBjb25zdCBzaWQ9b3B0aW1pc3RpY05ldz9zdGF0ZS5zaWQ6dW5kZWZpbmVkCiAgICAgICAgY29uc3Qgc2Vzc2lvbj1hd2FpdCBhcGkoJ3Nlc3Npb24nLHsuLi4oc2lkP3tpZDpzaWR9Ont9KSx0aXRsZTphcmcudHJpbSgpLnNwbGl0KCdcbicpWzBdLnNsaWNlKDAsNjUpfHxiYXNlbmFtZShwYXRoc1swXSksbW9kZWwsbG9jYXRpb246e2RpcmVjdG9yeX19KQogICAgICAgIHN0YXRlLnNpZD1zZXNzaW9uLmlkCiAgICAgICAgc3RhdGUuZGlyZWN0b3J5PWRpcmVjdG9yeQogICAgICAgIHN0YXRlLnRpdGxlPXNlc3Npb24udGl0bGU/PycnCiAgICAgICAgYXdhaXQgYXBpKCdzZXNzaW9uLycrc3RhdGUuc2lkKycvbW9kZWwnLHttb2RlbH0pCiAgICAgICAgc2F2ZSgpCiAgICAgIH1lbHNlIGF3YWl0IGFwaSgnc2Vzc2lvbi8nK3N0YXRlLnNpZCsnL21vZGVsJyx7bW9kZWx9KQogICAgICBjb25zdCBzZW5kSWQ9cHJvY2Vzcy5hcmd2WzVdPz9EYXRlLm5vdygpCiAgICAgIC8vINCh0YDQsNC30YMg0L/QvtC60LDQt9GL0LLQsNC10Lwg0YHQvtC+0LHRidC10L3QuNC1INC4INC/0L7QtNGC0LLQtdGA0LbQtNCw0LXQvCDQv9GA0LjRkdC8LCDQvdC1INC00L7QttC40LTQsNGP0YHRjCDQvtGC0LLQtdGC0LAgSFRUUCAvcHJvbXB0LgogICAgICBzdGF0ZS5tZXNzYWdlcy51bnNoaWZ0KHtpZDonc2VuZGluZy0nK3NlbmRJZCx1c2VyOnRydWUsdGV4dDpkaXNwbGF5KGFyZyxmaWxlcyl9KQogICAgICBzdGF0ZS5zZW5kUmVjZWlwdD1wcm9jZXNzLmFyZ3ZbNV0KICAgICAgT2JqZWN0LmFzc2lnbihzdGF0ZSx7YnVzeTp0cnVlLHNlbmRpbmc6dHJ1ZSxhdHRlbnRpb246JycsYWN0aXZpdHk6J3dhaXRpbmcnLGRyYWZ0OicnfSkKICAgICAgaWYoZnJlc2gpIHN0YXRlLm5ld1NpZD0nJwogICAgICBzYXZlKCkKICAgICAgdHJ5ewogICAgICAgIGF3YWl0IGFwaSgnc2Vzc2lvbi8nK3N0YXRlLnNpZCsnL3Byb21wdCcse3RleHQ6YXJnLGZpbGVzfSkKICAgICAgfWNhdGNoKGUpewogICAgICAgIHN0YXRlLm1lc3NhZ2VzPXN0YXRlLm1lc3NhZ2VzLmZpbHRlcihtPT5tLmlkIT09J3NlbmRpbmctJytzZW5kSWQpCiAgICAgICAgc3RhdGUuZHJhZnQ9YXJnCiAgICAgICAgdGhyb3cgZQogICAgICB9CiAgICAgIHN0YXRlLnNlbnRSZWNlaXB0PXByb2Nlc3MuYXJndls1XQogICAgfWVsc2UgaWYoc3RhdGUuc2lkKXsKICAgICAgaWYoYWN0aW9uPT09J3N0b3AnKSBhd2FpdCBhcGkoJ3Nlc3Npb24vJytzdGF0ZS5zaWQrJy9pbnRlcnJ1cHQnLHt9KQogICAgICBhd2FpdCB1cGRhdGUoKQogICAgfQogIH0KfWNhdGNoKGUpewogIHN0YXRlLmVycm9yQWN0aW9uPWFjdGlvbgogIHN0YXRlLmVycm9yS2V5PWUubWVzc2FnZXx8J2ZhaWxlZCcKICBzdGF0ZS5zdGF0dXM9ZS5zdGF0dXMKICAvLyDQodGC0LDRgNC+0LUg0LzQtdC90Y4g0L/RgNC40LvQvtC20LXQvdC40Lkg0L/QvtC60LDQt9GL0LLQsNC10YIg0YLQtdC60YHRgiDQvtGI0LjQsdC60Lgg0L3QsNC/0YDRj9C80YPRji4KICBzdGF0ZS5lcnJvcj1zdGF0ZS5lcnJvcktleQogIHRyeXsKICAgIGNvbnN0IGxhYmVscz1yZWFkKGhvbWUrJy8ubG9jYWwvc3RhdGUvb3BlbmNvZGUvY29kZS1jaGF0L29jLWVycm9ycy1ydS5qc29uJykKICAgIHN0YXRlLmVycm9yPWxhYmVsc1tzdGF0ZS5lcnJvcktleV0/P2xhYmVscy5mYWlsZWQKICB9Y2F0Y2h7fQogIGlmKCFbJ25ldycsJ3N3aXRjaCcsJ3Nlc3Npb25zJywnZGVsZXRlJywnc2h1dGRvd24nXS5pbmNsdWRlcyhhY3Rpb24pKSBzdGF0ZS5idXN5PWZhbHNlCiAgaWYob3B0aW1pc3RpY05ldykgT2JqZWN0LmFzc2lnbihzdGF0ZSx7c2lkOm51bGwsdGl0bGU6JycsbWVzc2FnZXM6W10sYnVzeTpmYWxzZSxzZW5kaW5nOmZhbHNlLGFjdGl2aXR5OicnfSkKfQppZihzdGF0ZS5jYXJkPy5zaWQhPT1zdGF0ZS5zaWQpIHN0YXRlLmNhcmQ9bnVsbAppZihhY3Rpb249PT0nc3dpdGNoJykgc3RhdGUucmVxdWVzdD1wcm9jZXNzLmFyZ3ZbNF0KaWYoYWN0aW9uPT09J3JlcGx5Jykgc3RhdGUucmVwbHlSZWNlaXB0PXByb2Nlc3MuYXJndls2XQppZihhY3Rpb249PT0nc2VuZCcpewogIHN0YXRlLnNlbmRSZWNlaXB0PXByb2Nlc3MuYXJndls1XQogIC8vINCd0LUg0LfQsNGC0LjRgNCw0LXQvCDQvtGC0LLQtdGCINC4INGE0LvQsNCz0LgsINC60L7RgtC+0YDRi9C1IFNTRS3QvdCw0LHQu9GO0LTQsNGC0LXQu9GMINC80L7QsyDRg9C20LUg0LfQsNC/0LjRgdCw0YLRjCDQsiDRhNCw0LnQuy4KICBpZighc3RhdGUuZXJyb3IpewogICAgdHJ5ewogICAgICBjb25zdCBsYXRlc3Q9cmVhZChmaWxlKQogICAgICBsYXRlc3Quc2VuZFJlY2VpcHQ9cHJvY2Vzcy5hcmd2WzVdCiAgICAgIGxhdGVzdC5zZW50UmVjZWlwdD1wcm9jZXNzLmFyZ3ZbNV0KICAgICAgZm9yKGNvbnN0IGsgb2YgT2JqZWN0LmtleXMoc3RhdGUpKWRlbGV0ZSBzdGF0ZVtrXQogICAgICBPYmplY3QuYXNzaWduKHN0YXRlLGxhdGVzdCkKICAgIH1jYXRjaHt9CiAgfQp9CnNhdmUoKQp9Cg==', 'oc-watch.py': 'IyEvdXNyL2Jpbi9weXRob24zCiMg0J/QvtGC0L7QuiDRgdC+0YHRgtC+0Y/QvdC40Y8g0YfQsNGC0LAg0LTQu9GPINCy0LjQtNC20LXRgtCwOiDQv9C10YfQsNGC0LDQtdGCIEpTT04t0YHRgtGA0L7QutGDINC/0YDQuCDQutCw0LbQtNC+0Lwg0LjQt9C80LXQvdC10L3QuNC4IHN0b3JlLWNoYXQuanNvbi4KIyDQndC1INC30LDQstC40YHQuNGCINC+0YIgQW5kcm9pZCBGaWxlT2JzZXJ2ZXI6INC+0L/RgNCw0YjQuNCy0LDQtdGCINGE0LDQudC7IDEyINGA0LDQtyDQsiDRgdC10LrRg9C90LTRgyDQuCDRgdGA0LDQt9GDINC+0YLQtNCw0ZHRgiDQvdC+0LLQvtC1INGB0L7RgdGC0L7Rj9C90LjQtS4KaW1wb3J0IGpzb24KaW1wb3J0IG9zCmltcG9ydCBzeXMKaW1wb3J0IHRpbWUKZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCgpDSEFUID0gUGF0aC5ob21lKCkgLyAiLmxvY2FsIiAvICJzdGF0ZSIgLyAib3BlbmNvZGUiIC8gInN0b3JlLWNoYXQuanNvbiIKSU5URVJWQUwgPSAwLjA4CgoKZGVmIHJlYWRfc3RhdGUoKToKICAgIHRyeToKICAgICAgICByYXcgPSBDSEFULnJlYWRfdGV4dCgpCiAgICAgICAgaWYgIlxuIiBpbiByYXc6CiAgICAgICAgICAgIHJldHVybiBqc29uLmR1bXBzKGpzb24ubG9hZHMocmF3KSwgZW5zdXJlX2FzY2lpPUZhbHNlLCBzZXBhcmF0b3JzPSgiLCIsICI6IikpCiAgICAgICAgZGF0YSA9IHJhdy5zdHJpcCgpCiAgICAgICAgcmV0dXJuIGRhdGEgaWYgZGF0YS5zdGFydHN3aXRoKCJ7IikgZWxzZSBOb25lCiAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IpOgogICAgICAgIHJldHVybiBOb25lCgoKZGVmIHN0YW1wKCk6CiAgICB0cnk6CiAgICAgICAgc3QgPSBDSEFULnN0YXQoKQogICAgICAgIHJldHVybiBzdC5zdF9pbm8sIHN0LnN0X210aW1lX25zLCBzdC5zdF9zaXplCiAgICBleGNlcHQgT1NFcnJvcjoKICAgICAgICByZXR1cm4gTm9uZQoKCmRlZiBtYWluKCk6CiAgICBvcy5lbnZpcm9uLnNldGRlZmF1bHQoIlBZVEhPTlVOQlVGRkVSRUQiLCAiMSIpCiAgICBsYXN0X2tleSA9ICgiaW5pdCIsKQogICAgbGFzdF90ZXh0ID0gTm9uZQogICAgd2hpbGUgVHJ1ZToKICAgICAgICBrZXkgPSBzdGFtcCgpCiAgICAgICAgaWYga2V5ICE9IGxhc3Rfa2V5OgogICAgICAgICAgICBsYXN0X2tleSA9IGtleQogICAgICAgICAgICB0ZXh0ID0gcmVhZF9zdGF0ZSgpCiAgICAgICAgICAgIGlmIHRleHQgaXMgbm90IE5vbmUgYW5kIHRleHQgIT0gbGFzdF90ZXh0OgogICAgICAgICAgICAgICAgbGFzdF90ZXh0ID0gdGV4dAogICAgICAgICAgICAgICAgc3lzLnN0ZG91dC53cml0ZSh0ZXh0ICsgIlxuIikKICAgICAgICAgICAgICAgIHN5cy5zdGRvdXQuZmx1c2goKQogICAgICAgICAgICBlbGlmIHRleHQgaXMgTm9uZSBhbmQgbGFzdF90ZXh0IGlzIE5vbmU6CiAgICAgICAgICAgICAgICBzeXMuc3Rkb3V0LndyaXRlKCJ7fVxuIikKICAgICAgICAgICAgICAgIHN5cy5zdGRvdXQuZmx1c2goKQogICAgICAgIHRpbWUuc2xlZXAoSU5URVJWQUwpCgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIG1haW4oKQo=', 'oc-idle.py': 'aW1wb3J0IGJhc2U2NAppbXBvcnQgZmNudGwKaW1wb3J0IGh0dHAuY2xpZW50CmltcG9ydCBqc29uCmltcG9ydCBvcwpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKaW1wb3J0IHJlCmltcG9ydCBzaHV0aWwKaW1wb3J0IHN1YnByb2Nlc3MKaW1wb3J0IHN5cwppbXBvcnQgdGltZQoKU1RBVEUgPSBQYXRoLmhvbWUoKSAvICIubG9jYWwvc3RhdGUvb3BlbmNvZGUiClNFUlZJQ0UgPSBTVEFURSAvICJzZXJ2aWNlLmpzb24iCk5PREUgPSBzaHV0aWwud2hpY2goIm5vZGUiKSBvciAiL3Vzci9iaW4vbm9kZSIKQ0hBVF9IRUxQRVIgPSBQYXRoLmhvbWUoKSAvICIubG9jYWwvc3RhdGUvb3BlbmNvZGUvY29kZS1jaGF0L29jLWhvbWUubWpzIgpPUEVOQ09ERSA9IFBhdGgoc2h1dGlsLndoaWNoKCJvcGVuY29kZSIpIG9yICIvdXNyL2Jpbi9vcGVuY29kZSIpCk9NQUxBVU5DSEVSID0gc2h1dGlsLndoaWNoKCJvbWFsYXVuY2hlciIpIG9yICIvdXNyL2xvY2FsL2Jpbi9vbWFsYXVuY2hlciIKQ09ORklHID0gU1RBVEUgLyAiaWRsZS1zZXR0aW5ncy5qc29uIgpPUFRJT05TID0geyJtaW51dGVzIjogKDAsIDEsIDIsIDUsIDEwLCAxNSwgMzApLCAibW9kZSI6ICgiYXV0byIsICJvbiIsICJvZmYiKX0KCgpkZWYgc2V0dGluZ3MoKToKICAgIHZhbHVlcyA9IHsibWludXRlcyI6IDAsICJtb2RlIjogImF1dG8ifQogICAgaWYgQ09ORklHLmV4aXN0cygpOgogICAgICAgIHNhdmVkID0ganNvbi5sb2FkcyhDT05GSUcucmVhZF90ZXh0KCkpCiAgICAgICAgZm9yIGtleSBpbiBPUFRJT05TOgogICAgICAgICAgICBpZiBzYXZlZC5nZXQoa2V5KSBpbiBPUFRJT05TW2tleV06CiAgICAgICAgICAgICAgICB2YWx1ZXNba2V5XSA9IHNhdmVkW2tleV0KICAgIHJldHVybiB2YWx1ZXMKCgpkZWYgY29uZmlndXJlKGtleSwgdmFsdWUpOgogICAgaWYga2V5ID09ICJtaW51dGVzIjoKICAgICAgICB2YWx1ZSA9IGludCh2YWx1ZSkKICAgIGlmIHZhbHVlIG5vdCBpbiBPUFRJT05TW2tleV06CiAgICAgICAgcmFpc2UgVmFsdWVFcnJvcihrZXkpCiAgICB3aXRoIChTVEFURSAvICJpZGxlLXNldHRpbmdzLmxvY2siKS5vcGVuKCJhIikgYXMgbG9jazoKICAgICAgICBmY250bC5mbG9jayhsb2NrLCBmY250bC5MT0NLX0VYKQogICAgICAgIG5ldyA9IHNldHRpbmdzKCkKICAgICAgICBuZXdba2V5XSA9IHZhbHVlCiAgICAgICAgdG1wID0gQ09ORklHLndpdGhfc3VmZml4KCIudG1wIikKICAgICAgICB0bXAud3JpdGVfdGV4dChqc29uLmR1bXBzKG5ldykpCiAgICAgICAgdG1wLnJlcGxhY2UoQ09ORklHKQoKCmRlZiB0aW1lb3V0KGNvbmZpZywgYmF0dGVyeSk6CiAgICBiYXNlID0gY29uZmlnWyJtaW51dGVzIl0gKiA2MAogICAgaWYgbm90IGJhc2U6CiAgICAgICAgaWYgYmF0dGVyeS5nZXQoImNoYXJnaW5nIikgb3IgYmF0dGVyeS5nZXQoInBsdWdnZWQiKToKICAgICAgICAgICAgYmFzZSA9IDkwMAogICAgICAgIGVsc2U6CiAgICAgICAgICAgIGxldmVsID0gYmF0dGVyeS5nZXQoImxldmVsIikKICAgICAgICAgICAgaWYgbm90IGlzaW5zdGFuY2UobGV2ZWwsIChpbnQsIGZsb2F0KSkgb3IgbGV2ZWwgPCAwOgogICAgICAgICAgICAgICAgbGV2ZWwgPSAxMDAKICAgICAgICAgICAgYmFzZSA9IDMwIGlmIGxldmVsIDwgMTUgZWxzZSAxMjAgaWYgbGV2ZWwgPCAzMCBlbHNlIDMwMAogICAgaWYgY29uZmlnWyJtb2RlIl0gPT0gIm9uIjoKICAgICAgICByZXR1cm4gMzAKICAgIGlmIGNvbmZpZ1sibW9kZSJdID09ICJvZmYiIG9yIGJhdHRlcnkuZ2V0KCJjaGFyZ2luZyIpIG9yIGJhdHRlcnkuZ2V0KCJwbHVnZ2VkIik6CiAgICAgICAgcmV0dXJuIGJhc2UKICAgIHJldHVybiAzMCBpZiBiYXR0ZXJ5LmdldCgic2F2ZXIiKSBlbHNlIGJhc2UKCgpkZWYgbGltaXRfbm93KGNvbmZpZyk6CiAgICBiYXR0ZXJ5ID0ge30KICAgIGlmIGNvbmZpZ1sibW9kZSJdID09ICJhdXRvIiBvciBub3QgY29uZmlnWyJtaW51dGVzIl06CiAgICAgICAgdHJ5OgogICAgICAgICAgICBiYXR0ZXJ5ID0ganNvbi5sb2FkcyhzdWJwcm9jZXNzLmNoZWNrX291dHB1dCgKICAgICAgICAgICAgICAgIFtPTUFMQVVOQ0hFUiwgImJhdHRlcnkiXSwgdGltZW91dD00KSkKICAgICAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IsIHN1YnByb2Nlc3MuU3VicHJvY2Vzc0Vycm9yKToKICAgICAgICAgICAgcGFzcwogICAgcmV0dXJuIHRpbWVvdXQoY29uZmlnLCBiYXR0ZXJ5KQoKCmRlZiBsYXN0X3VzZSgpOgogICAgcmV0dXJuIG1heChwLnN0YXQoKS5zdF9tdGltZSBmb3IgcCBpbgogICAgICAgICAgICAgICAoU0VSVklDRSwgU1RBVEUgLyAiaWRsZS1hY3Rpdml0eSIsIFNUQVRFIC8gInN0b3JlLWNoYXQuanNvbiIpIGlmIHAuZXhpc3RzKCkpCgoKZGVmIHN0YXR1cygpOgogICAgcmVzdWx0ID0ge30KICAgIHRyeToKICAgICAgICBvcy5raWxsKGpzb24ubG9hZHMoU0VSVklDRS5yZWFkX3RleHQoKSlbInBpZCJdLCAwKQogICAgICAgIHJlc3VsdFsidXAiXSA9IFRydWUKICAgICAgICB3aXRoIChTVEFURSAvICJpZGxlLmxvY2siKS5vcGVuKCkgYXMgbG9jazoKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgZmNudGwuZmxvY2sobG9jaywgZmNudGwuTE9DS19TSCB8IGZjbnRsLkxPQ0tfTkIpCiAgICAgICAgICAgIGV4Y2VwdCBCbG9ja2luZ0lPRXJyb3I6CiAgICAgICAgICAgICAgICByZXN1bHRbImxhc3RVc2UiXSA9IGxhc3RfdXNlKCkKICAgIGV4Y2VwdCAoRmlsZU5vdEZvdW5kRXJyb3IsIFByb2Nlc3NMb29rdXBFcnJvcik6CiAgICAgICAgcmVzdWx0LnNldGRlZmF1bHQoInVwIiwgRmFsc2UpCiAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IsIEtleUVycm9yKToKICAgICAgICBwYXNzCiAgICBwcmludChqc29uLmR1bXBzKHJlc3VsdCkpCgoKZGVmIGFwaShzZXJ2aWNlLCBwYXRoKToKICAgIHBvcnQgPSByZS5mdWxsbWF0Y2gociJodHRwOi8vMTI3XC4wXC4wXC4xOihcZCspIiwgc2VydmljZVsidXJsIl0pWzFdCiAgICB0b2tlbiA9IGJhc2U2NC5iNjRlbmNvZGUoKCJvcGVuY29kZToiICsgc2VydmljZVsicGFzc3dvcmQiXSkuZW5jb2RlKCkpLmRlY29kZSgpCiAgICBjb25uID0gaHR0cC5jbGllbnQuSFRUUENvbm5lY3Rpb24oIjEyNy4wLjAuMSIsIGludChwb3J0KSwgdGltZW91dD0yKQogICAgdHJ5OgogICAgICAgIGNvbm4ucmVxdWVzdCgiR0VUIiwgIi9hcGkvIiArIHBhdGgsIGhlYWRlcnM9eyJBdXRob3JpemF0aW9uIjogIkJhc2ljICIgKyB0b2tlbn0pCiAgICAgICAgcmVzcG9uc2UgPSBjb25uLmdldHJlc3BvbnNlKCkKICAgICAgICBpZiByZXNwb25zZS5zdGF0dXMgIT0gMjAwOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKHJlc3BvbnNlLnN0YXR1cykKICAgICAgICByZXN1bHQgPSBqc29uLmxvYWQocmVzcG9uc2UpCiAgICAgICAgcmV0dXJuIHJlc3VsdCBpZiBwYXRoID09ICJpbmZvIiBlbHNlIHJlc3VsdFsiZGF0YSJdCiAgICBmaW5hbGx5OgogICAgICAgIGNvbm4uY2xvc2UoKQoKCmRlZiBkZWxheShzZXJ2aWNlLCBsaW1pdCk6CiAgICAjINCX0LDQv9GA0L7RgdGLINC40LTRg9GCINC/0YDRj9C80L4g0Log0LfQsNC/0YPRidC10L3QvdC+0LzRgyDRgdC10YDQstC10YDRgzog0L/RgNC+0LLQtdGA0LrQsCDQvdC1INC30LDQv9GD0YHQutCw0LXRgiDQtdCz0L4g0LLQvdC+0LLRjC4KICAgIGRlZiBnZXQocGF0aCk6CiAgICAgICAgcmV0dXJuIGFwaShzZXJ2aWNlLCBwYXRoKQoKICAgIGlmIGdldCgiaW5mbyIpWyJwaWQiXSAhPSBzZXJ2aWNlWyJwaWQiXToKICAgICAgICByZXR1cm4gNjAKICAgIGlmIGdldCgic2Vzc2lvbi9hY3RpdmUiKSAhPSB7fToKICAgICAgICByZXR1cm4gNjAKICAgIHJlY2VudCA9IGdldCgic2Vzc2lvbj9saW1pdD0xJm9yZGVyPWRlc2MiKQogICAgaWYgcmVjZW50OgogICAgICAgIHRpbWVzID0gcmVjZW50WzBdWyJ0aW1lIl0KICAgICAgICBsYXN0ID0gbWF4KHRpbWVzWyJ1cGRhdGVkIl0sIHRpbWVzLmdldCgiaWRsZSIsIDApKSAvIDEwMDAKICAgICAgICByZW1haW5pbmcgPSBsaW1pdCArIGxhc3QgLSB0aW1lLnRpbWUoKQogICAgICAgIGlmIHJlbWFpbmluZyA+IDA6CiAgICAgICAgICAgIHJldHVybiBtaW4obGltaXQsIHJlbWFpbmluZykKICAgIGZvciBwYXRoIGluICgiZXhwZXJpbWVudGFsL2pvYj9zdGF0dXM9cnVubmluZyIsICJmb3JtIiwgInBlcm1pc3Npb24vcmVxdWVzdCIsICJwdHkiLCAic2hlbGwiKToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHJvd3MgPSBnZXQocGF0aCkKICAgICAgICBleGNlcHQgVmFsdWVFcnJvciBhcyBlcnJvcjoKICAgICAgICAgICAgIyDQkiBPcGVuQ29kZSAyLjEueCDRh9Cw0YHRgtGMIGV4cGVyaW1lbnRhbC3RjdC90LTQv9C+0LjQvdGC0L7QsiDQvtGC0YHRg9GC0YHRgtCy0YPQtdGCLgogICAgICAgICAgICBpZiBwYXRoLnN0YXJ0c3dpdGgoImV4cGVyaW1lbnRhbC8iKSBhbmQgc3RyKGVycm9yKSA9PSAiNDA0IjoKICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgIHJhaXNlCiAgICAgICAgaWYgcm93cyAhPSBbXToKICAgICAgICAgICAgcmV0dXJuIDYwCiAgICB0cnk6CiAgICAgICAgYXV0b21hdGlvbnMgPSBnZXQoImV4cGVyaW1lbnRhbC9hdXRvbWF0aW9uIikKICAgIGV4Y2VwdCBWYWx1ZUVycm9yIGFzIGVycm9yOgogICAgICAgIGlmIHN0cihlcnJvcikgIT0gIjQwNCI6CiAgICAgICAgICAgIHJhaXNlCiAgICAgICAgYXV0b21hdGlvbnMgPSBbXQogICAgaWYgYW55KGFbInN0YXR1cyJdID09ICJhY3RpdmUiIGZvciBhIGluIGF1dG9tYXRpb25zKToKICAgICAgICByZXR1cm4gbGltaXQKICAgIHJldHVybiAwCgoKZGVmIGNoZWNrKCk6CiAgICBzZXJ2aWNlID0ganNvbi5sb2FkcyhTRVJWSUNFLnJlYWRfdGV4dCgpKQogICAgb3Mua2lsbChzZXJ2aWNlWyJwaWQiXSwgMCkKICAgICMg0JLQviDQstGA0LXQvNGPINC/0LXRgNC10L/QuNGB0LrQuCDQvtCx0YXQvtC00LjQvNGB0Y8g0L/RgNC+0LLQtdGA0LrQvtC5INCy0YDQtdC80LXQvdC4INC40LfQvNC10L3QtdC90LjRjyDRhNCw0LnQu9CwLgogICAgZWFybGllc3QgPSAzMCArIGxhc3RfdXNlKCkgLSB0aW1lLnRpbWUoKQogICAgaWYgZWFybGllc3QgPiAwOgogICAgICAgIHJldHVybiBlYXJsaWVzdAogICAgY29uZmlnID0gc2V0dGluZ3MoKQogICAgbGltaXQgPSBsaW1pdF9ub3coY29uZmlnKQogICAgcmVtYWluaW5nID0gbGltaXQgKyBsYXN0X3VzZSgpIC0gdGltZS50aW1lKCkKICAgIGlmIHJlbWFpbmluZyA+IDA6CiAgICAgICAgcmV0dXJuIG1pbihsaW1pdCwgcmVtYWluaW5nKQogICAgd2FpdCA9IGRlbGF5KHNlcnZpY2UsIGxpbWl0KQogICAgaWYgd2FpdDoKICAgICAgICByZXR1cm4gd2FpdAogICAgIyDQndC1INC+0YHRgtCw0L3QsNCy0LvQuNCy0LDQtdC8INGB0LXRgNCy0LjRgSDQstC+INCy0YDQtdC80Y8g0L7RgtC/0YDQsNCy0LrQuCDRgdC+0L7QsdGJ0LXQvdC40Y8g0LjQtyDQstC40LTQttC10YLQsC4KICAgIHdpdGggKFNUQVRFIC8gInN0b3JlLWNoYXQubG9jayIpLm9wZW4oImEiKSBhcyBsb2NrOgogICAgICAgIGZjbnRsLmZsb2NrKGxvY2ssIGZjbnRsLkxPQ0tfRVggfCBmY250bC5MT0NLX05CKQogICAgICAgIGlmIGFwaShzZXJ2aWNlLCAic2Vzc2lvbi9hY3RpdmUiKSAhPSB7fSBvciB0aW1lLnRpbWUoKSAtIGxhc3RfdXNlKCkgPCBsaW1pdCBvciBjb25maWcgIT0gc2V0dGluZ3MoKToKICAgICAgICAgICAgcmV0dXJuIDYwCiAgICAgICAgaWYganNvbi5sb2FkcyhTRVJWSUNFLnJlYWRfdGV4dCgpKSAhPSBzZXJ2aWNlOgogICAgICAgICAgICByZXR1cm4gNjAKICAgICAgICAjINCf0L7QutCwINC00LXRgNC20LjQvCDQsdC70L7QutC40YDQvtCy0LrRgywg0YHQvtGF0YDQsNC90Y/QtdC8INC+0YLQstC10YIg0LHQtdC3INC/0L7QstGC0L7RgNC90L7Qs9C+INC30LDQv9GD0YHQutCwINGB0LXRgNCy0LjRgdCwLgogICAgICAgIGlmIChTVEFURSAvICJzdG9yZS1jaGF0Lmpzb24iKS5leGlzdHMoKToKICAgICAgICAgICAgc3VicHJvY2Vzcy5ydW4oW3N0cihOT0RFKSwgc3RyKENIQVRfSEVMUEVSKSwgImlkbGUtc3luYyIsIHN0cihzZXJ2aWNlWyJwaWQiXSldLAogICAgICAgICAgICAgICAgICAgICAgICAgICBjaGVjaz1UcnVlLCB0aW1lb3V0PTYpCiAgICAgICAgICAgICMg0KHQvtGF0YDQsNC90LXQvdC40LUg0YfQsNGC0LAg0LzQtdC90Y/QtdGCINC10LPQviDQstGA0LXQvNGPINC30LDQv9C40YHQuC4g0KPRh9C40YLRi9Cy0LDQtdC8INC+0YLQtNC10LvRjNC90L4g0LTQtdC50YHRgtCy0LjRjyDQv9C+0LvRjNC30L7QstCw0YLQtdC70Y8uCiAgICAgICAgICAgIGFjdGl2aXR5ID0gU1RBVEUgLyAiaWRsZS1hY3Rpdml0eSIKICAgICAgICAgICAgaWYgKGRlbGF5KHNlcnZpY2UsIGxpbWl0KSBvciBjb25maWcgIT0gc2V0dGluZ3MoKQogICAgICAgICAgICAgICAgICAgIG9yIChhY3Rpdml0eS5leGlzdHMoKSBhbmQgdGltZS50aW1lKCkgLSBhY3Rpdml0eS5zdGF0KCkuc3RfbXRpbWUgPCBsaW1pdCkKICAgICAgICAgICAgICAgICAgICBvciBqc29uLmxvYWRzKFNFUlZJQ0UucmVhZF90ZXh0KCkpICE9IHNlcnZpY2UpOgogICAgICAgICAgICAgICAgcmV0dXJuIDYwCiAgICAgICAgdHJ5OgogICAgICAgICAgICBzdWJwcm9jZXNzLnJ1bihbc3RyKE9QRU5DT0RFKSwgInNlcnZpY2UiLCAic3RvcCJdLAogICAgICAgICAgICAgICAgICAgICAgICAgICBjaGVjaz1UcnVlLCB0aW1lb3V0PTEwKQogICAgICAgIGZpbmFsbHk6CiAgICAgICAgICAgICMg0JTQsNC20LUg0L/RgNC4INC+0YjQuNCx0LrQtSDQvtGB0YLQsNC90L7QstC60Lgg0L/RgNC+0YHQuNC8INCy0LjQtNC20LXRgiDQt9Cw0L3QvtCy0L4g0L/RgNC+0LLQtdGA0LjRgtGMINC/0YDQvtGG0LXRgdGBLgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAoU1RBVEUgLyAiaWRsZS1zdG9wLnNpZ25hbCIpLndyaXRlX3RleHQoc3RyKHRpbWUudGltZV9ucygpKSkKICAgICAgICAgICAgZXhjZXB0IE9TRXJyb3I6CiAgICAgICAgICAgICAgICBwYXNzCiAgICAgICAgcmV0dXJuIDAKCgpkZWYgbWFpbigpOgogICAgdGltZS5zbGVlcCgzMCkKICAgIHdoaWxlIFNFUlZJQ0UuZXhpc3RzKCk6CiAgICAgICAgdHJ5OgogICAgICAgICAgICB3YWl0ID0gY2hlY2soKQogICAgICAgICAgICBpZiBub3Qgd2FpdDoKICAgICAgICAgICAgICAgIGJyZWFrCiAgICAgICAgZXhjZXB0IFByb2Nlc3NMb29rdXBFcnJvcjoKICAgICAgICAgICAgYnJlYWsKICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGVycm9yOgogICAgICAgICAgICAjINCf0YDQuCDQvdC10LTQvtGB0YLRg9C/0L3QvtGB0YLQuCBBUEkg0L7RgdGC0LDQstC70Y/QtdC8INGB0LXRgNCy0LXRgCDQsiDQv9C+0LrQvtC1LgogICAgICAgICAgICAoU1RBVEUgLyAiaWRsZS1lcnJvciIpLndyaXRlX3RleHQodGltZS5jdGltZSgpICsgIiAiICsgdHlwZShlcnJvcikuX19uYW1lX18pCiAgICAgICAgICAgIHdhaXQgPSA2MAogICAgICAgIHRpbWUuc2xlZXAobWF4KDEsIG1pbigzMCwgd2FpdCkpKQoKCmlmIF9fbmFtZV9fID09ICJfX21haW5fXyI6CiAgICBpZiBsZW4oc3lzLmFyZ3YpID09IDE6CiAgICAgICAgbWFpbigpCiAgICBlbGlmIHN5cy5hcmd2WzFdID09ICJzdGF0dXMiOgogICAgICAgIHN0YXR1cygpCiAgICBlbGlmIHN5cy5hcmd2WzFdID09ICJzZXQiOgogICAgICAgIGNvbmZpZ3VyZSgqc3lzLmFyZ3ZbMjpdKQo=', 'oc-events.py': 'IyEvdXNyL2Jpbi9weXRob24zCiMg0KHQu9GD0YjQsNC10Lwg0L/QvtGC0L7QuiDRgdC+0LHRi9GC0LjQuSBPcGVuQ29kZSDQuCDRgdGA0LDQt9GDINC+0LHQvdC+0LLQu9GP0LXQvCDRgdC+0YHRgtC+0Y/QvdC40LUg0YfQsNGC0LAg0LLQuNC00LbQtdGC0LAg0L/QviBIVFRQLgppbXBvcnQgYmFzZTY0CmltcG9ydCBmY250bAppbXBvcnQgaHR0cC5jbGllbnQKaW1wb3J0IGpzb24KaW1wb3J0IG9zCmltcG9ydCBzaWduYWwKaW1wb3J0IHRocmVhZGluZwppbXBvcnQgdGltZQpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKZnJvbSB1cmxsaWIucGFyc2UgaW1wb3J0IHVybGVuY29kZSwgdXJsc3BsaXQKCkhPTUUgPSBQYXRoLmhvbWUoKQpTVEFURSA9IEhPTUUgLyAiLmxvY2FsL3N0YXRlL29wZW5jb2RlIgpTRVJWSUNFID0gU1RBVEUgLyAic2VydmljZS5qc29uIgpDSEFUID0gU1RBVEUgLyAic3RvcmUtY2hhdC5qc29uIgpDSEFUX0xPQ0sgPSBTVEFURSAvICJzdG9yZS1jaGF0LmxvY2siClBJREZJTEUgPSBTVEFURSAvICJzdG9yZS1ldmVudHMtd2F0Y2gucGlkIgpMT0dGSUxFID0gU1RBVEUgLyAic3RvcmUtZXZlbnRzLmxvZyIKCm9zLnVtYXNrKDBvMDc3KQpzeW5jX2xvY2sgPSB0aHJlYWRpbmcuTG9jaygpCmxhc3Rfc3luYyA9IDAuMAoKCmRlZiBsb2cobWVzc2FnZSk6CiAgICB0cnk6CiAgICAgICAgaWYgTE9HRklMRS5leGlzdHMoKSBhbmQgTE9HRklMRS5zdGF0KCkuc3Rfc2l6ZSA+IDEwMDAwMDoKICAgICAgICAgICAgTE9HRklMRS53cml0ZV90ZXh0KCIiKQogICAgICAgIHdpdGggTE9HRklMRS5vcGVuKCJhIikgYXMgZjoKICAgICAgICAgICAgZi53cml0ZSh0aW1lLnN0cmZ0aW1lKCIlWS0lbS0lZCAlSDolTTolUyAiKSArIG1lc3NhZ2UgKyAiXG4iKQogICAgZXhjZXB0IE9TRXJyb3I6CiAgICAgICAgcGFzcwoKCiMg0KHQvtCx0YvRgtC40Y8sINC/0L7RgdC70LUg0LrQvtGC0L7RgNGL0YUg0YHRgNCw0LfRgyDQvtCx0L3QvtCy0LvRj9C10Lwg0YfQsNGCOyDQsdC10Lcg0L/QvtGC0L7QutC+0LLRi9GFIGRlbHRhLdGB0L7QsdGL0YLQuNC5LgpGSU5BTF9FVkVOVFMgPSB7CiAgICAic2Vzc2lvbi5pZGxlIiwKICAgICJzZXNzaW9uLmV4ZWN1dGlvbi5zdWNjZWVkZWQiLAogICAgInNlc3Npb24uZXhlY3V0aW9uLmZhaWxlZCIsCiAgICAic2Vzc2lvbi5leGVjdXRpb24uaW50ZXJydXB0ZWQiLAogICAgInNlc3Npb24udGV4dC5lbmRlZCIsCiAgICAic2Vzc2lvbi5zdGVwLmVuZGVkIiwKICAgICJzZXNzaW9uLnN0ZXAuZmFpbGVkIiwKICAgICJzZXNzaW9uLnRvb2wuc3VjY2VzcyIsCiAgICAic2Vzc2lvbi50b29sLmZhaWxlZCIsCiAgICAic2Vzc2lvbi5yZXRyeS5zY2hlZHVsZWQiLAogICAgInNlc3Npb24uY29tcGFjdGlvbi5lbmRlZCIsCiAgICAic2Vzc2lvbi5yZW5hbWVkIiwKICAgICJzZXNzaW9uLmNyZWF0ZWQiLAogICAgInNlc3Npb24uZGVsZXRlZCIsCiAgICAic2Vzc2lvbi5hcmNoaXZlZCIsCiAgICAic2Vzc2lvbi51bmFyY2hpdmVkIiwKICAgICJwZXJtaXNzaW9uLmFza2VkIiwKICAgICJwZXJtaXNzaW9uLnJlcGxpZWQiLAogICAgImZvcm0uY3JlYXRlZCIsCiAgICAiZm9ybS5yZXBsaWVkIiwKICAgICJmb3JtLmNhbmNlbGxlZCIsCn0KUVVJQ0tfRVZFTlRTID0gewogICAgInNlc3Npb24uc3RhdHVzIiwKICAgICJzZXNzaW9uLmluYm94LmVucXVldWVkIiwKICAgICJzZXNzaW9uLmluYm94LmRlbGl2ZXJlZCIsCiAgICAic2Vzc2lvbi5pbmJveC5jYW5jZWxsZWQiLAogICAgInNlc3Npb24uaW5ib3guZGVsaXZlcnkuY2hhbmdlZCIsCiAgICAic2Vzc2lvbi5leGVjdXRpb24uc3RhcnRlZCIsCiAgICAic2Vzc2lvbi5zdGVwLnN0YXJ0ZWQiLAogICAgInNlc3Npb24udG9vbC5jYWxsZWQiLAogICAgInNlc3Npb24udG9vbC5kdXJhYmxlIiwKICAgICJzZXNzaW9uLnRleHQuc3RhcnRlZCIsCiAgICAic2Vzc2lvbi5yZWFzb25pbmcuc3RhcnRlZCIsCiAgICAic2Vzc2lvbi5yZWFzb25pbmcuZW5kZWQiLAp9CkVWRU5UX1RZUEVTID0gdHVwbGUoc29ydGVkKEZJTkFMX0VWRU5UUyB8IFFVSUNLX0VWRU5UUykpCgoKZGVmIGxvYWRfc2VydmljZSgpOgogICAgdHJ5OgogICAgICAgIHN2YyA9IGpzb24ubG9hZHMoU0VSVklDRS5yZWFkX3RleHQoKSkKICAgICAgICBwaWQgPSBpbnQoc3ZjWyJwaWQiXSkKICAgICAgICBvcy5raWxsKHBpZCwgMCkKICAgICAgICBpZiBub3Qgc3ZjLmdldCgidXJsIik6CiAgICAgICAgICAgIHJldHVybiBOb25lCiAgICAgICAgcmV0dXJuIHN2YwogICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yLCBLZXlFcnJvciwgVHlwZUVycm9yKToKICAgICAgICByZXR1cm4gTm9uZQoKCmRlZiBhcGkoc3ZjLCBwYXRoKToKICAgIHBhcnRzID0gdXJsc3BsaXQoc3ZjWyJ1cmwiXSkKICAgIHRva2VuID0gYmFzZTY0LmI2NGVuY29kZSgoIm9wZW5jb2RlOiIgKyBzdmMuZ2V0KCJwYXNzd29yZCIsICIiKSkuZW5jb2RlKCkpLmRlY29kZSgpCiAgICBjb25uID0gaHR0cC5jbGllbnQuSFRUUENvbm5lY3Rpb24ocGFydHMuaG9zdG5hbWUsIHBhcnRzLnBvcnQgb3IgODAsIHRpbWVvdXQ9NykKICAgIHRyeToKICAgICAgICBjb25uLnJlcXVlc3QoIkdFVCIsICIvYXBpLyIgKyBwYXRoLCBoZWFkZXJzPXsiQXV0aG9yaXphdGlvbiI6ICJCYXNpYyAiICsgdG9rZW59KQogICAgICAgIHJlc3BvbnNlID0gY29ubi5nZXRyZXNwb25zZSgpCiAgICAgICAgZGF0YSA9IHJlc3BvbnNlLnJlYWQoKQogICAgICAgIGlmIHJlc3BvbnNlLnN0YXR1cyA8IDIwMCBvciByZXNwb25zZS5zdGF0dXMgPj0gMzAwOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKHJlc3BvbnNlLnN0YXR1cykKICAgICAgICByZXN1bHQgPSBqc29uLmxvYWRzKGRhdGEpCiAgICAgICAgcmV0dXJuIHJlc3VsdCBpZiBwYXRoID09ICJpbmZvIiBlbHNlIHJlc3VsdC5nZXQoImRhdGEiLCByZXN1bHQpCiAgICBmaW5hbGx5OgogICAgICAgIGNvbm4uY2xvc2UoKQoKCmRlZiBkaXNwbGF5KHRleHQsIGZpbGVzKToKICAgIHBhcnRzID0gWyLwn5OOICIgKyAoKGYuZ2V0KCJuYW1lIikgaWYgaXNpbnN0YW5jZShmLCBkaWN0KSBlbHNlIE5vbmUpIG9yICLwn5OOIikKICAgICAgICAgICAgIGZvciBmIGluIChmaWxlcyBvciBbXSldCiAgICBpZiB0ZXh0OgogICAgICAgIHBhcnRzLmFwcGVuZCh0ZXh0KQogICAgcmV0dXJuICJcbiIuam9pbihwIGZvciBwIGluIHBhcnRzIGlmIHApCgoKZGVmIGNoYXRfbWVzc2FnZXMoaXRlbXMpOgogICAgcmVzdWx0ID0gW10KICAgIGZvciBtIGluIGl0ZW1zOgogICAgICAgIGtpbmQgPSBtLmdldCgidHlwZSIpCiAgICAgICAgZmFpbGVkID0ga2luZCA9PSAiaWRsZSIgYW5kIG0uZ2V0KCJvdXRjb21lIikgPT0gImZhaWxlZCIKICAgICAgICBpZiBraW5kID09ICJ1c2VyIjoKICAgICAgICAgICAgdGV4dCA9IGRpc3BsYXkobS5nZXQoInRleHQiKSwgbS5nZXQoImZpbGVzIikpCiAgICAgICAgZWxpZiBraW5kID09ICJhc3Npc3RhbnQiOgogICAgICAgICAgICBjb250ZW50ID0gbS5nZXQoImNvbnRlbnQiKSBvciBbXQogICAgICAgICAgICB0ZXh0ID0gIlxuIi5qb2luKGMuZ2V0KCJ0ZXh0Iikgb3IgIiIgZm9yIGMgaW4gY29udGVudCBpZiBjLmdldCgidHlwZSIpID09ICJ0ZXh0IikKICAgICAgICBlbGlmIGZhaWxlZDoKICAgICAgICAgICAgdGV4dCA9IChtLmdldCgiZXJyb3IiKSBvciB7fSkuZ2V0KCJtZXNzYWdlIikgb3IgIiIKICAgICAgICBlbHNlOgogICAgICAgICAgICB0ZXh0ID0gIiIKICAgICAgICBpZiB0ZXh0IG9yIGZhaWxlZDoKICAgICAgICAgICAgcmVzdWx0LmFwcGVuZCh7CiAgICAgICAgICAgICAgICAiaWQiOiBtLmdldCgiaWQiKSwKICAgICAgICAgICAgICAgICJ1c2VyIjoga2luZCA9PSAidXNlciIsCiAgICAgICAgICAgICAgICAidGV4dCI6IHRleHQsCiAgICAgICAgICAgICAgICAiZmFpbGVkIjogZmFpbGVkLAogICAgICAgICAgICB9KQogICAgcmV0dXJuIFtkaWN0KG0sIHRleHQ9bVsidGV4dCJdWy0xNTAwMDpdKSBmb3IgbSBpbiByZXN1bHRbOjEwMF1dCgoKZGVmIG1ha2VfY2FyZChwZXJtaXNzaW9ucywgZm9ybXMsIHNpZCk6CiAgICBwID0gbmV4dCgoeCBmb3IgeCBpbiBwZXJtaXNzaW9ucyBpZiB4LmdldCgic2Vzc2lvbklEIikgPT0gc2lkKSwgTm9uZSkKICAgIGYgPSBuZXh0KCh4IGZvciB4IGluIGZvcm1zIGlmIHguZ2V0KCJzZXNzaW9uSUQiKSA9PSBzaWQpLCBOb25lKQogICAgaWYgcDoKICAgICAgICBtZXRhID0gcC5nZXQoIm1ldGFkYXRhIikgb3Ige30KICAgICAgICBzdHJpbmdzID0gWwogICAgICAgICAgICBwLmdldCgiYWN0aW9uIiksIHAuZ2V0KCJtZXNzYWdlIiksICoocC5nZXQoInJlc291cmNlcyIpIG9yIFtdKSwKICAgICAgICAgICAgbWV0YS5nZXQoImNvbW1hbmQiKSwgbWV0YS5nZXQoImRpZmYiKSwKICAgICAgICBdCiAgICAgICAgZGV0YWlsID0gW10KICAgICAgICBmb3IgeCBpbiBzdHJpbmdzOgogICAgICAgICAgICBpZiBpc2luc3RhbmNlKHgsIHN0cikgYW5kIHggYW5kIHggbm90IGluIGRldGFpbDoKICAgICAgICAgICAgICAgIGRldGFpbC5hcHBlbmQoeCkKICAgICAgICByZXR1cm4gewogICAgICAgICAgICAic2lkIjogc2lkLCAiaWQiOiBwLmdldCgiaWQiKSwgImtpbmQiOiAicGVybWlzc2lvbiIsICJ0aXRsZSI6ICJhbGxvd0FjdGlvbiIsCiAgICAgICAgICAgICJkZXRhaWwiOiAiXG5cbiIuam9pbihkZXRhaWwpLAogICAgICAgICAgICAiY2hvaWNlcyI6IFsKICAgICAgICAgICAgICAgIHsibGFiZWwiOiAicmVqZWN0QWN0aW9uIiwgInZhbHVlIjogInJlamVjdCJ9LAogICAgICAgICAgICAgICAgeyJsYWJlbCI6ICJhbGxvd09uY2UiLCAidmFsdWUiOiAib25jZSJ9LAogICAgICAgICAgICBdLAogICAgICAgIH0KICAgIGlmIG5vdCBmOgogICAgICAgIHJldHVybiBOb25lCiAgICBmaWVsZHMgPSBmLmdldCgiZmllbGRzIikgb3IgW10KICAgIGZpZWxkID0gZmllbGRzWzBdIGlmIGZpZWxkcyBlbHNlIE5vbmUKICAgIGNhcmQgPSB7CiAgICAgICAgInNpZCI6IHNpZCwgImlkIjogZi5nZXQoImlkIiksICJraW5kIjogImZvcm0iLCAidGl0bGUiOiAicXVlc3Rpb25UaXRsZSIsCiAgICAgICAgImRldGFpbCI6ICJcbiIuam9pbih4IGZvciB4IGluIFsKICAgICAgICAgICAgZi5nZXQoInRpdGxlIiksIGZpZWxkLmdldCgidGl0bGUiKSBpZiBmaWVsZCBlbHNlIE5vbmUsCiAgICAgICAgICAgIGZpZWxkLmdldCgiZGVzY3JpcHRpb24iKSBpZiBmaWVsZCBlbHNlIE5vbmUsCiAgICAgICAgXSBpZiB4KSwKICAgICAgICAiY2hvaWNlcyI6IFtdLAogICAgfQogICAgaWYgbGVuKGZpZWxkcykgPT0gMSBhbmQgZmllbGQgYW5kIG5vdCBmaWVsZC5nZXQoImhpZGRlbiIpIGFuZCBub3QgZmllbGQuZ2V0KCJ3aGVuIik6CiAgICAgICAgY2FyZFsia2V5Il0gPSBmaWVsZC5nZXQoImtleSIpCiAgICAgICAgaWYgZmllbGQuZ2V0KCJ0eXBlIikgPT0gImJvb2xlYW4iOgogICAgICAgICAgICBjYXJkWyJjaG9pY2VzIl0gPSBbCiAgICAgICAgICAgICAgICB7ImxhYmVsIjogIm5lZ2F0aXZlIiwgInZhbHVlIjogRmFsc2V9LAogICAgICAgICAgICAgICAgeyJsYWJlbCI6ICJwb3NpdGl2ZSIsICJ2YWx1ZSI6IFRydWV9LAogICAgICAgICAgICBdCiAgICAgICAgb3B0aW9ucyA9IGZpZWxkLmdldCgib3B0aW9ucyIpIG9yIFtdCiAgICAgICAgaWYgZmllbGQuZ2V0KCJ0eXBlIikgPT0gInN0cmluZyIgYW5kIGxlbihvcHRpb25zKSA8PSA0MDoKICAgICAgICAgICAgY2FyZFsiY2hvaWNlcyJdID0gb3B0aW9ucwogICAgcmV0dXJuIGNhcmQKCgpkZWYgYWN0aXZpdHkoc3RhdHVzLCB0dXJuKToKICAgIGlmIG5vdCBzdGF0dXM6CiAgICAgICAgcmV0dXJuICIiCiAgICBpZiBzdHIoc3RhdHVzLmdldCgidHlwZSIpIG9yICIiKS5zdGFydHN3aXRoKCJyZXRyeSIpOgogICAgICAgIHJldHVybiAicmV0cnkiCiAgICBtZXNzYWdlcyA9IFttIGZvciBtIGluIHR1cm4gaWYgbS5nZXQoInR5cGUiKSA9PSAiYXNzaXN0YW50Il0KICAgIGZvciBtIGluIG1lc3NhZ2VzOgogICAgICAgIGZvciBjIGluIG0uZ2V0KCJjb250ZW50Iikgb3IgW106CiAgICAgICAgICAgIGlmIGMuZ2V0KCJ0eXBlIikgPT0gInRvb2wiIGFuZCAoYy5nZXQoInN0YXRlIikgb3Ige30pLmdldCgic3RhdHVzIikgaW4gKCJydW5uaW5nIiwgInBlbmRpbmciKToKICAgICAgICAgICAgICAgIHJldHVybiAidG9vbCIKICAgIGNvbnRlbnQgPSAobWVzc2FnZXNbMF0uZ2V0KCJjb250ZW50Iikgb3IgW10pIGlmIG1lc3NhZ2VzIGVsc2UgW10KICAgIHBhcnQgPSBjb250ZW50Wy0xXSBpZiBjb250ZW50IGVsc2UgTm9uZQogICAgaWYgbm90IHBhcnQ6CiAgICAgICAgcmV0dXJuICJ3YWl0aW5nIgogICAga2luZCA9IHBhcnQuZ2V0KCJ0eXBlIikKICAgIGlmIGtpbmQgPT0gInRleHQiOgogICAgICAgIHJldHVybiAid3JpdGluZyIKICAgIGlmIGtpbmQgPT0gInJldHJ5IjoKICAgICAgICByZXR1cm4gInJldHJ5IgogICAgaWYga2luZCBpbiAoInJlYXNvbmluZyIsICJ0b29sIik6CiAgICAgICAgcmV0dXJuICJ0aGlua2luZyIKICAgIHJldHVybiAid29ya2luZyIKCgpkZWYgdXBkYXRlX3N0YXRlKHN0YXRlLCBzdmMsIHNpZCk6CiAgICBhY3RpdmUgPSBhcGkoc3ZjLCAic2Vzc2lvbi9hY3RpdmUiKSBvciB7fQogICAgbWVzc2FnZXMgPSBhcGkoc3ZjLCBmInNlc3Npb24ve3NpZH0vbWVzc2FnZT9vcmRlcj1kZXNjJmxpbWl0PTEwMCIpIG9yIFtdCiAgICBwZXJtaXNzaW9ucyA9IGFwaShzdmMsIGYic2Vzc2lvbi97c2lkfS9wZXJtaXNzaW9uIikgb3IgW10KICAgIGZvcm1zID0gYXBpKHN2YywgZiJzZXNzaW9uL3tzaWR9L2Zvcm0iKSBvciBbXQogICAgc3RhdHVzID0gYWN0aXZlLmdldChzaWQpCiAgICBjYXJkID0gbWFrZV9jYXJkKHBlcm1pc3Npb25zLCBmb3Jtcywgc2lkKQogICAgc3RhdGVbImNhcmQiXSA9IGNhcmQKICAgIHN0YXRlWyJidXN5Il0gPSBib29sKHN0YXR1cykgb3IgYm9vbChjYXJkKQogICAgbGFzdF91c2VyID0gbmV4dCgoaSBmb3IgaSwgbSBpbiBlbnVtZXJhdGUobWVzc2FnZXMpIGlmIG0uZ2V0KCJ0eXBlIikgPT0gInVzZXIiKSwgLTEpCiAgICB0dXJuID0gbWVzc2FnZXMgaWYgbGFzdF91c2VyIDwgMCBlbHNlIG1lc3NhZ2VzWzpsYXN0X3VzZXJdCiAgICBzdGF0ZVsiYWN0aXZpdHkiXSA9IGFjdGl2aXR5KHN0YXR1cywgdHVybikKICAgIHN0YXRlWyJzZW5kaW5nIl0gPSBib29sKHN0YXRlWyJidXN5Il0pIGFuZCAoCiAgICAgICAgc3RyKChzdGF0dXMgb3Ige30pLmdldCgidHlwZSIpIG9yICIiKS5zdGFydHN3aXRoKCJyZXRyeSIpIG9yCiAgICAgICAgKGxhc3RfdXNlciA+PSAwIGFuZCBub3QgYW55KAogICAgICAgICAgICBtLmdldCgidHlwZSIpID09ICJhc3Npc3RhbnQiIGFuZCAobS5nZXQoImNvbnRlbnQiKSBvciBbXSkKICAgICAgICAgICAgZm9yIG0gaW4gbWVzc2FnZXNbOmxhc3RfdXNlcl0KICAgICAgICApKQogICAgKQogICAgc3RhdGVbImF0dGVudGlvbiJdID0gIiIKICAgIHN0YXRlWyJtZXNzYWdlcyJdID0gY2hhdF9tZXNzYWdlcyhtZXNzYWdlcykKICAgIHRyeToKICAgICAgICBpbmZvID0gYXBpKHN2YywgInNlc3Npb24vIiArIHNpZCkKICAgICAgICBpZiBpc2luc3RhbmNlKGluZm8sIGRpY3QpIGFuZCBpc2luc3RhbmNlKGluZm8uZ2V0KCJ0aXRsZSIpLCBzdHIpOgogICAgICAgICAgICBzdGF0ZVsidGl0bGUiXSA9IGluZm9bInRpdGxlIl0KICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgcGFzcwogICAgaWYgKHN0YXRlLmdldCgiY2FyZCIpIG9yIHt9KS5nZXQoInNpZCIpICE9IHN0YXRlLmdldCgic2lkIik6CiAgICAgICAgc3RhdGVbImNhcmQiXSA9IE5vbmUKCgpkZWYgc3luY19vbmNlKCk6CiAgICBnbG9iYWwgbGFzdF9zeW5jCiAgICB3aXRoIHN5bmNfbG9jazoKICAgICAgICBsYXN0X3N5bmMgPSB0aW1lLm1vbm90b25pYygpCiAgICAgICAgIyDQltC00ZHQvCDQvtC60L7QvdGH0LDQvdC40Y8g0LfQsNC/0LjRgdC4INC40Lcgb2MtaG9tZSAoZmxvY2spINC4INC/0LXRgNC10YfQuNGC0YvQstCw0LXQvCDRhNCw0LnQuywg0LXRgdC70Lgg0L7QvSDQuNC30LzQtdC90LjQu9GB0Y8uCiAgICAgICAgZm9yIGF0dGVtcHQgaW4gcmFuZ2UoNjApOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBiYXNlbGluZSA9IENIQVQucmVhZF90ZXh0KCkKICAgICAgICAgICAgICAgIGRpc2sgPSBqc29uLmxvYWRzKGJhc2VsaW5lKQogICAgICAgICAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IpOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIHNpZCA9IGRpc2suZ2V0KCJzaWQiKQogICAgICAgICAgICBpZiBub3Qgc2lkOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIHN2YyA9IGxvYWRfc2VydmljZSgpCiAgICAgICAgICAgIGlmIG5vdCBzdmM6CiAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgc3RhdGUgPSBkaWN0KGRpc2spCiAgICAgICAgICAgICAgICBzdGF0ZVsiZXJyb3IiXSA9ICIiCiAgICAgICAgICAgICAgICBzdGF0ZVsiZXJyb3JLZXkiXSA9ICIiCiAgICAgICAgICAgICAgICBzdGF0ZVsic3RhdHVzIl0gPSBOb25lCiAgICAgICAgICAgICAgICBzdGF0ZS5wb3AoImVycm9yQWN0aW9uIiwgTm9uZSkKICAgICAgICAgICAgICAgIHVwZGF0ZV9zdGF0ZShzdGF0ZSwgc3ZjLCBzaWQpCiAgICAgICAgICAgICAgICBuZXdfdGV4dCA9IGpzb24uZHVtcHMoc3RhdGUsIGVuc3VyZV9hc2NpaT1GYWxzZSwgc2VwYXJhdG9ycz0oIiwiLCAiOiIpKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIGlmIG5ld190ZXh0ID09IGJhc2VsaW5lOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGZkID0gb3Mub3BlbihDSEFUX0xPQ0ssIG9zLk9fV1JPTkxZIHwgb3MuT19DUkVBVCwgMG82MDApCiAgICAgICAgICAgIGV4Y2VwdCBPU0Vycm9yOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGxvY2tlZCA9IEZhbHNlCiAgICAgICAgICAgICAgICAjINCW0LTRkdC8INC+0YHQstC+0LHQvtC20LTQtdC90LjRjyBmbG9jaywg0L3QtSDQv9C+0LLRgtC+0YDRj9GPIEhUVFAt0L7QsdC90L7QstC70LXQvdC40LUg0L3QsCDQutCw0LbQtNC+0Lwg0YjQsNCz0LUuCiAgICAgICAgICAgICAgICBmb3IgXyBpbiByYW5nZSg2MCk6CiAgICAgICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgICAgICBmY250bC5mbG9jayhmZCwgZmNudGwuTE9DS19FWCB8IGZjbnRsLkxPQ0tfTkIpCiAgICAgICAgICAgICAgICAgICAgICAgIGxvY2tlZCA9IFRydWUKICAgICAgICAgICAgICAgICAgICAgICAgYnJlYWsKICAgICAgICAgICAgICAgICAgICBleGNlcHQgQmxvY2tpbmdJT0Vycm9yOgogICAgICAgICAgICAgICAgICAgICAgICB0aW1lLnNsZWVwKDAuMDUpCiAgICAgICAgICAgICAgICBpZiBub3QgbG9ja2VkOgogICAgICAgICAgICAgICAgICAgIHJldHVybgogICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgIGlmIENIQVQucmVhZF90ZXh0KCkgIT0gYmFzZWxpbmU6CiAgICAgICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgICAgICAgICAgdG1wID0gQ0hBVC53aXRoX25hbWUoQ0hBVC5uYW1lICsgIi50bXAiKQogICAgICAgICAgICAgICAgICAgIHRtcC53cml0ZV90ZXh0KG5ld190ZXh0KQogICAgICAgICAgICAgICAgICAgIHRtcC5yZXBsYWNlKENIQVQpCiAgICAgICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgICAgICBleGNlcHQgT1NFcnJvcjoKICAgICAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAgZmluYWxseToKICAgICAgICAgICAgICAgIG9zLmNsb3NlKGZkKQoKCmNsYXNzIFN5bmNlcjoKICAgIGRlZiBfX2luaXRfXyhzZWxmKToKICAgICAgICBzZWxmLmN2ID0gdGhyZWFkaW5nLkNvbmRpdGlvbigpCiAgICAgICAgc2VsZi5kdWUgPSBOb25lCiAgICAgICAgc2VsZi5mb2xsb3d1cCA9IE5vbmUKICAgICAgICBzZWxmLnN0b3BwZWQgPSBGYWxzZQoKICAgIGRlZiByZXF1ZXN0KHNlbGYsIGRlbGF5PTAuMCwgZm9sbG93dXA9RmFsc2UpOgogICAgICAgIG5vdyA9IHRpbWUubW9ub3RvbmljKCkKICAgICAgICBhdCA9IG5vdyArIGRlbGF5CiAgICAgICAgd2l0aCBzZWxmLmN2OgogICAgICAgICAgICBpZiBzZWxmLmR1ZSBpcyBOb25lIG9yIGF0IDwgc2VsZi5kdWU6CiAgICAgICAgICAgICAgICBzZWxmLmR1ZSA9IGF0CiAgICAgICAgICAgIGlmIGZvbGxvd3VwOgogICAgICAgICAgICAgICAgbGF0ZXIgPSBhdCArIDAuNwogICAgICAgICAgICAgICAgaWYgc2VsZi5mb2xsb3d1cCBpcyBOb25lIG9yIGxhdGVyID4gc2VsZi5mb2xsb3d1cDoKICAgICAgICAgICAgICAgICAgICBzZWxmLmZvbGxvd3VwID0gbGF0ZXIKICAgICAgICAgICAgc2VsZi5jdi5ub3RpZnkoKQoKICAgIGRlZiBzeW5jKHNlbGYpOgogICAgICAgIHRyeToKICAgICAgICAgICAgc3luY19vbmNlKCkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGVycm9yOgogICAgICAgICAgICBsb2coZiJzeW5jIGZhaWxlZDoge3R5cGUoZXJyb3IpLl9fbmFtZV9ffSIpCgogICAgZGVmIHJ1bihzZWxmKToKICAgICAgICB3aGlsZSBUcnVlOgogICAgICAgICAgICB3aXRoIHNlbGYuY3Y6CiAgICAgICAgICAgICAgICB3aGlsZSBzZWxmLmR1ZSBpcyBOb25lIGFuZCBub3Qgc2VsZi5zdG9wcGVkOgogICAgICAgICAgICAgICAgICAgIHNlbGYuY3Yud2FpdCgpCiAgICAgICAgICAgICAgICBpZiBzZWxmLnN0b3BwZWQ6CiAgICAgICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgICAgICB3YWl0ID0gc2VsZi5kdWUgLSB0aW1lLm1vbm90b25pYygpCiAgICAgICAgICAgICAgICBpZiB3YWl0ID4gMDoKICAgICAgICAgICAgICAgICAgICBzZWxmLmN2LndhaXQod2FpdCkKICAgICAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICAgICAgc2VsZi5kdWUgPSBOb25lCiAgICAgICAgICAgICAgICBmb2xsb3cgPSBzZWxmLmZvbGxvd3VwCiAgICAgICAgICAgICAgICBzZWxmLmZvbGxvd3VwID0gTm9uZQogICAgICAgICAgICBzZWxmLnN5bmMoKQogICAgICAgICAgICBpZiBmb2xsb3cgaXMgbm90IE5vbmU6CiAgICAgICAgICAgICAgICBzZWxmLnJlcXVlc3QobWF4KDAuMCwgZm9sbG93IC0gdGltZS5tb25vdG9uaWMoKSkpCgoKZGVmIHBvbGxfYnVzeShzeW5jZXIpOgogICAgIyDQodGC0YDQsNGF0L7QstC60LAsINC10YHQu9C4INGB0L7QsdGL0YLQuNC1INC/0L7RgtC+0LrQsCDQv9C+0YLQtdGA0Y/Qu9C+0YHRjDog0L/QvtC60LAg0LjQtNGR0YIg0L7RgtCy0LXRgiwg0L7QsdC90L7QstC70Y/QtdC8INGA0LDQtyDQsiAyINGBLgogICAgd2hpbGUgbm90IHN5bmNlci5zdG9wcGVkOgogICAgICAgIHRpbWUuc2xlZXAoMC41KQogICAgICAgIHRyeToKICAgICAgICAgICAgZGF0YSA9IGpzb24ubG9hZHMoQ0hBVC5yZWFkX3RleHQoKSkKICAgICAgICAgICAgYnVzeSA9IGJvb2woZGF0YS5nZXQoImJ1c3kiKSBvciBkYXRhLmdldCgic2VuZGluZyIpKQogICAgICAgIGV4Y2VwdCAoT1NFcnJvciwgVmFsdWVFcnJvcik6CiAgICAgICAgICAgIGJ1c3kgPSBGYWxzZQogICAgICAgIGlmIGJ1c3kgYW5kIHRpbWUubW9ub3RvbmljKCkgLSBsYXN0X3N5bmMgPj0gMi4wOgogICAgICAgICAgICBzeW5jZXIuc3luYygpCgoKZGVmIGhhbmRsZV9ldmVudChldmVudCwgc3luY2VyKToKICAgIHR5cCA9IGV2ZW50LmdldCgidHlwZSIpIGlmIGlzaW5zdGFuY2UoZXZlbnQsIGRpY3QpIGVsc2UgTm9uZQogICAgaWYgdHlwID09ICJzZXJ2ZXIuY29ubmVjdGVkIjoKICAgICAgICBsb2coImNvbm5lY3RlZCIpCiAgICAgICAgc3luY2VyLnJlcXVlc3QoMC4wLCBmb2xsb3d1cD1UcnVlKQogICAgZWxpZiB0eXAgaW4gRklOQUxfRVZFTlRTOgogICAgICAgIGxvZygiZXZlbnQgIiArIHR5cCkKICAgICAgICBzeW5jZXIucmVxdWVzdCgwLjAsIGZvbGxvd3VwPVRydWUpCiAgICBlbGlmIHR5cCBpbiBRVUlDS19FVkVOVFM6CiAgICAgICAgc3luY2VyLnJlcXVlc3QoMC4wKQogICAgZWxpZiB0eXA6CiAgICAgICAgc3luY2VyLnJlcXVlc3QoMC4xNSkKCgpkZWYgY29ubmVjdChzdmMpOgogICAgcGFydHMgPSB1cmxzcGxpdChzdmNbInVybCJdKQogICAgY29ubiA9IGh0dHAuY2xpZW50LkhUVFBDb25uZWN0aW9uKHBhcnRzLmhvc3RuYW1lLCBwYXJ0cy5wb3J0IG9yIDgwLCB0aW1lb3V0PTE1KQogICAgdG9rZW4gPSBiYXNlNjQuYjY0ZW5jb2RlKCgib3BlbmNvZGU6IiArIHN2Yy5nZXQoInBhc3N3b3JkIiwgIiIpKS5lbmNvZGUoKSkuZGVjb2RlKCkKICAgIHBhcmFtcyA9IHVybGVuY29kZShbKCJ0eXBlcyIsIHQpIGZvciB0IGluIEVWRU5UX1RZUEVTXSkKICAgIGNvbm4ucmVxdWVzdCgKICAgICAgICAiR0VUIiwKICAgICAgICAiL2FwaS9ldmVudD8iICsgcGFyYW1zLAogICAgICAgIGhlYWRlcnM9ewogICAgICAgICAgICAiQXV0aG9yaXphdGlvbiI6ICJCYXNpYyAiICsgdG9rZW4sCiAgICAgICAgICAgICJBY2NlcHQiOiAidGV4dC9ldmVudC1zdHJlYW0iLAogICAgICAgICAgICAiQ29ubmVjdGlvbiI6ICJrZWVwLWFsaXZlIiwKICAgICAgICB9LAogICAgKQogICAgcmVzcCA9IGNvbm4uZ2V0cmVzcG9uc2UoKQogICAgaWYgcmVzcC5zdGF0dXMgIT0gMjAwOgogICAgICAgIHJlc3AucmVhZCgpCiAgICAgICAgY29ubi5jbG9zZSgpCiAgICAgICAgcmFpc2UgUnVudGltZUVycm9yKGYiaHR0cCB7cmVzcC5zdGF0dXN9IikKICAgIHNvY2sgPSBjb25uLnNvY2sgb3IgZ2V0YXR0cihyZXNwLmZwLCAicmF3IiwgTm9uZSkKICAgIGlmIHNvY2sgaXMgbm90IE5vbmUgYW5kIGhhc2F0dHIoc29jaywgInNldHRpbWVvdXQiKToKICAgICAgICBzb2NrLnNldHRpbWVvdXQoNzUpCiAgICByZXR1cm4gY29ubiwgcmVzcAoKCmRlZiByZWFkX3N0cmVhbShyZXNwLCBzeW5jZXIpOgogICAgZGF0YSA9IFtdCiAgICB3aGlsZSBUcnVlOgogICAgICAgIHJhdyA9IHJlc3AucmVhZGxpbmUoKQogICAgICAgIGlmIG5vdCByYXc6CiAgICAgICAgICAgIGJyZWFrCiAgICAgICAgbGluZSA9IHJhdy5kZWNvZGUoInV0Zi04IiwgImlnbm9yZSIpLnJzdHJpcCgiXHJcbiIpCiAgICAgICAgaWYgbGluZSA9PSAiIjoKICAgICAgICAgICAgaWYgZGF0YToKICAgICAgICAgICAgICAgIHBheWxvYWQgPSAiXG4iLmpvaW4oZGF0YSkKICAgICAgICAgICAgICAgIGRhdGEgPSBbXQogICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgIGhhbmRsZV9ldmVudChqc29uLmxvYWRzKHBheWxvYWQpLCBzeW5jZXIpCiAgICAgICAgICAgICAgICBleGNlcHQgKFZhbHVlRXJyb3IsIFR5cGVFcnJvcik6CiAgICAgICAgICAgICAgICAgICAgcGFzcwogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIGxpbmUuc3RhcnRzd2l0aCgiOiIpOgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIGxpbmUuc3RhcnRzd2l0aCgiZGF0YToiKToKICAgICAgICAgICAgZGF0YS5hcHBlbmQobGluZVs1Ol0ubHN0cmlwKCkpCgoKZGVmIG1haW4oKToKICAgIHRyeToKICAgICAgICBQSURGSUxFLndyaXRlX3RleHQoc3RyKG9zLmdldHBpZCgpKSkKICAgIGV4Y2VwdCBPU0Vycm9yOgogICAgICAgIHBhc3MKICAgIHN5bmNlciA9IFN5bmNlcigpCiAgICB3b3JrZXIgPSB0aHJlYWRpbmcuVGhyZWFkKHRhcmdldD1zeW5jZXIucnVuLCBkYWVtb249VHJ1ZSkKICAgIHdvcmtlci5zdGFydCgpCiAgICBwb2xsZXIgPSB0aHJlYWRpbmcuVGhyZWFkKHRhcmdldD1wb2xsX2J1c3ksIGFyZ3M9KHN5bmNlciwpLCBkYWVtb249VHJ1ZSkKICAgIHBvbGxlci5zdGFydCgpCiAgICBzaWduYWwuc2lnbmFsKHNpZ25hbC5TSUdURVJNLCBsYW1iZGEgKl86IHN5c19leGl0KCkpCiAgICB0cnk6CiAgICAgICAgd2hpbGUgVHJ1ZToKICAgICAgICAgICAgc3ZjID0gbG9hZF9zZXJ2aWNlKCkKICAgICAgICAgICAgaWYgbm90IHN2YzoKICAgICAgICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgIGNvbm4gPSBOb25lCiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGNvbm4sIHJlc3AgPSBjb25uZWN0KHN2YykKICAgICAgICAgICAgICAgIHJlYWRfc3RyZWFtKHJlc3AsIHN5bmNlcikKICAgICAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBodHRwLmNsaWVudC5IVFRQRXhjZXB0aW9uLCBSdW50aW1lRXJyb3IpIGFzIGVycm9yOgogICAgICAgICAgICAgICAgbG9nKGYic3RyZWFtIGVycm9yOiB7dHlwZShlcnJvcikuX19uYW1lX199IikKICAgICAgICAgICAgICAgIHRpbWUuc2xlZXAoMSkKICAgICAgICAgICAgZmluYWxseToKICAgICAgICAgICAgICAgIGlmIGNvbm4gaXMgbm90IE5vbmU6CiAgICAgICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgICAgICBjb25uLmNsb3NlKCkKICAgICAgICAgICAgICAgICAgICBleGNlcHQgT1NFcnJvcjoKICAgICAgICAgICAgICAgICAgICAgICAgcGFzcwogICAgICAgICAgICBpZiBsb2FkX3NlcnZpY2UoKSBpcyBOb25lOgogICAgICAgICAgICAgICAgYnJlYWsKICAgICAgICAgICAgdGltZS5zbGVlcCgwLjMpCiAgICBmaW5hbGx5OgogICAgICAgIHdpdGggc3luY2VyLmN2OgogICAgICAgICAgICBzeW5jZXIuc3RvcHBlZCA9IFRydWUKICAgICAgICAgICAgc3luY2VyLmN2Lm5vdGlmeV9hbGwoKQogICAgICAgIHRyeToKICAgICAgICAgICAgaWYgUElERklMRS5yZWFkX3RleHQoKS5zdHJpcCgpID09IHN0cihvcy5nZXRwaWQoKSk6CiAgICAgICAgICAgICAgICBQSURGSUxFLnVubGluaygpCiAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yKToKICAgICAgICAgICAgcGFzcwoKCmRlZiBzeXNfZXhpdCgpOgogICAgcmFpc2UgU3lzdGVtRXhpdCgwKQoKCmlmIF9fbmFtZV9fID09ICJfX21haW5fXyI6CiAgICBtYWluKCkK', 'oc-events-arm': 'IyEvYmluL2Jhc2gKIyDQl9Cw0L/Rg9GB0LrQsNC10Lwg0YHQu9C10LTRj9GJ0LjQuSDQt9CwINGB0L7QsdGL0YLQuNGP0LzQuCBPcGVuQ29kZSDQv9GA0L7RhtC10YHRgSwg0LXRgdC70Lgg0YHQtdGA0LLQuNGBINGA0LDQsdC+0YLQsNC10YIuCnVtYXNrIDA3NwpzdGF0ZT0iJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlIgpzZXJ2aWNlPSIkc3RhdGUvc2VydmljZS5qc29uIgpbWyAtZiAiJHNlcnZpY2UiIF1dIHx8IGV4aXQgMApwaWQ9JChzZWQgLW4gJ3MvLioicGlkIjpcKFswLTldWzAtOV0qXCkuKi9cMS9wJyAiJHNlcnZpY2UiIHwgaGVhZCAtbjEpCltbIC1uICIkcGlkIiBdXSAmJiBraWxsIC0wICIkcGlkIiAyPi9kZXYvbnVsbCB8fCBleGl0IDAKcGlkZmlsZT0iJHN0YXRlL3N0b3JlLWV2ZW50cy13YXRjaC5waWQiCmlmIFtbIC1mICIkcGlkZmlsZSIgXV07IHRoZW4KICAgIHdhdGNoZXI9JCg8IiRwaWRmaWxlIikKICAgIFtbIC1uICIkd2F0Y2hlciIgXV0gJiYga2lsbCAtMCAiJHdhdGNoZXIiIDI+L2Rldi9udWxsICYmIGV4aXQgMApmaQpzZXRzaWQgLWYgZmxvY2sgLW4gLUYgIiRzdGF0ZS9zdG9yZS1ldmVudHMubG9jayIgL3Vzci9iaW4vcHl0aG9uMyAiJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlL2NvZGUtY2hhdC9vYy1ldmVudHMucHkiIDwvZGV2L251bGwgPi9kZXYvbnVsbCAyPiYxCg==', 'oc-idle-arm': 'IyEvYmluL2Jhc2gKIyDQl9Cw0L/Rg9GB0LrQsNC10Lwg0L7QtNC40L0g0YLQsNC50LzQtdGAINC90LXQt9Cw0LLQuNGB0LjQvNC+INC+0YIg0L7QutC90LAg0Lgg0L3QtSDQvdCw0YHQu9C10LTRg9C10Lwg0LXQs9C+INC60LDQvdCw0LvRiy4KdW1hc2sgMDc3CnN0YXRlPSIkSE9NRS8ubG9jYWwvc3RhdGUvb3BlbmNvZGUiCnRvdWNoICIkc3RhdGUvaWRsZS1hY3Rpdml0eSIgfHwgZXhpdCAxCnNldHNpZCAtZiBmbG9jayAtbiAtRiAiJHN0YXRlL2lkbGUubG9jayIgL3Vzci9iaW4vcHl0aG9uMyAiJEhPTUUvLmxvY2FsL3N0YXRlL29wZW5jb2RlL2NvZGUtY2hhdC9vYy1pZGxlLnB5IiA8L2Rldi9udWxsID4vZGV2L251bGwgMj4mMQo=', 'oc-errors-ru.json': 'ewogICJiYWRQYXRoIjogItCd0LXQstC10YDQvdGL0Lkg0L/Rg9GC0YwiLAogICJtaXNzaW5nSW1hZ2UiOiAi0JrQsNGA0YLQuNC90LrQsCDQvdC10LTQvtGB0YLRg9C/0L3QsC4g0JLRi9Cx0LXRgNC40YLQtSDQtdGRINC30LDQvdC+0LLQvi4iLAogICJpbWFnZUxpbWl0IjogItCa0LDRgNGC0LjQvdC60LAg0LHQvtC70YzRiNC1IDIwINCc0JEiLAogICJ0b3RhbExpbWl0IjogItCe0LHRidC40Lkg0YDQsNC30LzQtdGAINC60LDRgNGC0LjQvdC+0Log0LHQvtC70YzRiNC1IDIwINCc0JEiLAogICJiYWRGb3JtYXQiOiAi0J7QttC40LTQsNC10YLRgdGPIFBORywgSlBFRywgR0lGINC40LvQuCBXZWJQIiwKICAibG9jYWxPbmx5IjogItCd0YPQttC10L0g0LvQvtC60LDQu9GM0L3Ri9C5INGB0LXRgNCy0LjRgSIsCiAgIm5vTW9kZWxzIjogItCd0LXRgiDQv9C+0LTQutC70Y7Rh9GR0L3QvdGL0YUg0LzQvtC00LXQu9C10LkiLAogICJyZWZyZXNoUmVxdWVzdCI6ICLQl9Cw0L/RgNC+0YEg0LjQt9C80LXQvdC40LvRgdGPLiDQntCx0L3QvtCy0LjRgtC1INGH0LDRgi4iLAogICJjaGVja1JlcXVlc3QiOiAi0JfQsNC/0YDQvtGBINC40LfQvNC10L3QuNC70YHRjy4g0J/RgNC+0LLQtdGA0YzRgtC1INGH0LDRgi4iLAogICJiYWRGb2xkZXIiOiAi0KPQutCw0LbQuNGC0LUg0L/QvtC70L3Ri9C5INC/0YPRgtGMINC6INGB0YPRidC10YHRgtCy0YPRjtGJ0LXQuSDQv9Cw0L/QutC1IiwKICAicmVmcmVzaFNlc3Npb25zIjogItCe0LHQvdC+0LLQuNGC0LUg0YHQv9C40YHQvtC6INGB0LXRgdGB0LjQuSIsCiAgInN0b3BGaXJzdCI6ICLQodC90LDRh9Cw0LvQsCDQvtGB0YLQsNC90L7QstC40YLQtSDQvtGC0LLQtdGCINCyINGN0YLQvtC5INGB0LXRgdGB0LjQuCIsCiAgIm1pc3NpbmdNb2RlbCI6ICLQnNC+0LTQtdC70Ywg0YHQtdGB0YHQuNC4INC90LXQtNC+0YHRgtGD0L/QvdCwLiDQntCx0L3QvtCy0LjRgtC1INC80L7QtNC10LvQuC4iLAogICJjaGFuZ2VkQ2hhdCI6ICLQodC10YHRgdC40Y8g0LjQt9C80LXQvdC40LvQsNGB0YwuINCf0YDQvtCy0LXRgNGM0YLQtSDQv9C+0LvRg9GH0LDRgtC10LvRjyDQuCDQv9C+0LLRgtC+0YDQuNGC0LUg0L7RgtC/0YDQsNCy0LrRgy4iLAogICJtaXNzaW5nRm9sZGVyIjogItCf0LDQv9C60LAg0LHQvtC70YzRiNC1INC90LXQtNC+0YHRgtGD0L/QvdCwIiwKICAiYWN0aXZlVGFza3MiOiAi0KHQtdGA0LLQuNGBINC30LDQvdGP0YIuINCh0L3QsNGH0LDQu9CwINC30LDQstC10YDRiNC40YLQtSDQsNC60YLQuNCy0L3Ri9C1INC30LDQtNCw0YfQuC4iLAogICJzdG9wRmFpbGVkIjogItCd0LUg0YPQtNCw0LvQvtGB0Ywg0LHQtdC30L7Qv9Cw0YHQvdC+INC+0YHRgtCw0L3QvtCy0LjRgtGMINGB0LXRgNCy0LjRgSIsCiAgImh0dHBFcnJvciI6ICLQntGI0LjQsdC60LAg0YHQtdGA0LLQuNGB0LAiLAogICJmYWlsZWQiOiAi0KHQsdC+0Lkg0LfQsNC/0YDQvtGB0LAuINCf0YDQvtCy0LXRgNGM0YLQtSBPcGVuQ29kZS4iCn0='};[(t.write_bytes(b),os.chmod(t,0o700 if k in ('oc-home','oc-watch.py','oc-idle-arm','oc-events-arm') else 0o600),t.replace(p)) for k in m for b in (base64.b64decode(m[k]),) for p in (d/k,) for t in (d/(k+'.new'),) if not p.exists() or p.read_bytes()!=b]\" && python3 -u ~/.local/state/opencode/code-chat/oc-watch.py") json
   let tableStart = "^[^|\\n]*\\|[^\\n]*\\n[ \\t]*\\|?[ \\t]*:?-+:?[ \\t]*(?:\\|[ \\t]*:?-+:?[ \\t]*)+\\|?[ \\t]*\\r?$"
   let tableBlocks = "(?ms)" + tableStart + "(?:\\n[^|\\n]*\\|[^\\n]*)*|.+?(?=" + tableStart + "|\\z)"
   let inlineMd = "\\*\\*[^*\\n]+\\*\\*|`[^`\\n]+`|[^*`]+|[*`]"
@@ -818,7 +232,7 @@ if __name__ == "__main__":
   source deviceModes = android.modes
   // После ручной остановки run обновляет источники, после автоматической меняется файл.
   source idleStop = file("~/.local/state/opencode/idle-stop.signal")
-  source power = cmd("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; python3 ~/.local/state/opencode/code-chat-idle-4.py status ${sh(toJson([oc.offline, oc.busy, oc.request, oc.sendReceipt, powerMenu, idleStop]))}") every 5m json
+  source power = cmd("python3 ~/.local/state/opencode/code-chat/oc-idle.py status ${sh(toJson([oc.offline, oc.busy, oc.request, oc.sendReceipt, powerMenu, idleStop]))}") every 10s json
   let serviceUp = power.up == true || (power.up == null && oc.busy)
   source moment = clock every 1s
   state pickedMinutes = -1
@@ -838,6 +252,11 @@ if __name__ == "__main__":
   let remaining = powerMenu && power.lastUse != null ? max(0, ceil(power.lastUse + secondsIdle - moment)) : 0
   let countdown = (remaining < 600 ? "0" : "") + floor(remaining / 60) + ":" + (remaining % 60 < 10 ? "0" : "") + (remaining % 60)
   on oc.busy { powerMenu = false; confirmPower = false }
+  on oc first { run("~/.local/state/opencode/code-chat/oc-events-arm") }
+  when oc.busy { run("~/.local/state/opencode/code-chat/oc-events-arm") }
+  // После возврата на экран или вкладку часы пропускают паузу — обновляем чат.
+  on moment { if old != null && value - old > 1 { refresh(); run("~/.local/state/opencode/code-chat/oc-home sync") } }
+  on power.up { if value == true { run("~/.local/state/opencode/code-chat/oc-home sync") } }
   state browsing = false
   state location = "" persist
   state sheet = 0
@@ -845,7 +264,7 @@ if __name__ == "__main__":
   state picked = []
   state sentPhotos = []
   let pickedBytes = sum(picked, p => p.size)
-  source listing = cmd(browsing ? "umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs browse ${sh(location)} ${sh(sheet)}" : "echo '{}'") every 5m json
+  source listing = cmd(browsing ? "~/.local/state/opencode/code-chat/oc-home browse ${sh(location)} ${sh(sheet)}" : "echo '{}'") every 5m json
   state selecting = false
   state favorites = [] persist
   let orderedModels = (oc.models ?? []).sortBy(m => contains(favorites, m.key) ? 0 : 1)
@@ -862,7 +281,7 @@ if __name__ == "__main__":
     } else {
       savingKey = wantedKey
       saveStarted = moment
-      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs choose ${sh(wantedKey)}")
+      run("~/.local/state/opencode/code-chat/oc-home choose ${sh(wantedKey)}")
     }
   }
   when savingKey != "" && savingKey == oc.model.key {
@@ -880,37 +299,55 @@ if __name__ == "__main__":
   state confirmId = ""
   state input = ""
   state outgoing = ""
+  state outbox = []
   state receipt = ""
   state elapsed = 0
-  let waiting = receipt != "" && receipt != oc.sendReceipt
+  let waiting = receipt != "" && receipt != (oc.sendReceipt ?? "")
   let posting = waiting && elapsed < 35
   let activityLabels = {waiting: str.waitModel, thinking: str.thinking, writing: str.writing, tool: str.usingTool, retry: str.retrying}
-  state queuedMessage = false
   when savingKey != "" && savingKey != oc.model.key && moment - saveStarted >= 25 {
-    if queuedMessage { receipt = ""; queuedMessage = false }
+    // Сохраняем неотправленный текст черновиком, если модель не подтвердилась.
+    if len(outbox) > 0 {
+      if input == "" { input = join(outbox.map(m => m.text), "\n") }
+      if len(photos) == 0 { photos = outbox[0].photos }
+      outbox = []
+    }
     modelFailed = true
     wantedKey = ""
     savingKey = ""
   }
-  on receipt {
-    if receipt != "" { elapsed = 0; queuedMessage = true }
-  }
-  // Отправляем только после подтверждения модели, сохраняя черновик при сбое.
-  when queuedMessage && !switching {
-    queuedMessage = false
-    if receipt != "" {
-      sentPhotos = photos
-      photos = []
+  // Доставленная квитанция больше не должна ждать подтверждения в другом чате.
+  on oc.sentReceipt {
+    if receipt != "" && oc.sentReceipt != null && oc.sentReceipt == receipt {
+      receipt = ""
+      outgoing = ""
+      sentPhotos = []
       elapsed = 0
-      input = ""
-      selecting = false
-      run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs send ${sh(outgoing)} ${sh(oc.sid ?? "")} ${sh(receipt)} ${sh(toJson(sentPhotos.map(p => p.path)))}")
     }
   }
   on oc.sendReceipt {
-    if receipt != "" && receipt == oc.sendReceipt && receipt != oc.sentReceipt && len(oc.error) > 0 {
+    if oc.sendReceipt == null && receipt != "" {
+      receipt = ""
+      outgoing = ""
+      sentPhotos = []
+      elapsed = 0
+    } else if receipt != "" && receipt == oc.sendReceipt && receipt != oc.sentReceipt && len(oc.error) > 0 {
       if input == "" { input = outgoing }
       if len(photos) == 0 { photos = sentPhotos }
+      receipt = ""
+      outgoing = ""
+      sentPhotos = []
+      elapsed = 0
+    }
+  }
+  on oc.error {
+    if len(oc.error) > 0 && oc.errorAction == "send" && receipt != "" && receipt == oc.sendReceipt && receipt != oc.sentReceipt {
+      if input == "" { input = outgoing }
+      if len(photos) == 0 { photos = sentPhotos }
+      receipt = ""
+      outgoing = ""
+      sentPhotos = []
+      elapsed = 0
     }
   }
   state folders = false
@@ -920,43 +357,107 @@ if __name__ == "__main__":
   state targetTitle = ""
   state targetPath = ""
   state ticks = 0
+  // «Изменить» открывает новый диалог извне: сбрасываем локальную очередь и черновик.
+  on oc.request {
+    if startsWith(oc.request ?? "", "edit-") {
+      receipt = ""
+      outgoing = ""
+      sentPhotos = []
+      outbox = []
+      input = ""
+      photos = []
+      elapsed = 0
+      ticks = 0
+      ticket = ""
+      replyToken = ""
+      replyTicks = 0
+      chosenId = ""
+      choice = -1
+      confirmId = ""
+      selecting = false
+      sessions = false
+      folders = false
+      browsing = false
+      picked = []
+      powerMenu = false
+      confirmPower = false
+    }
+  }
   let pending = ticket != "" && ticket != (oc.request ?? "") && ticks < 20
   let creating = pending && startsWith(ticket, "new-")
   let canStop = !oc.busy && !posting && !pending && !replying
   let inside = sessions && folders && folder != ""
-  let recent = oc.sessions ?? []
+  state deleted = []
+  let allChats = oc.sessions ?? []
+  let recent = allChats.filter(s => !any(deleted, d => d.id == s.id))
   let visibleChats = inside ? recent.filter(s => s.path == folder) : recent.take(100)
   // Кеш живёт только в памяти. Сохраняем текущий чат и до семи соседних.
   state chatCache = []
+  state warmSeq = 0
   state targetId = ""
   on oc.sessions {
     if oc.sessions != null {
       chatCache = chatCache.filter(c => c.id == oc.sid || recent.any(s => s.id == c.id))
     }
   }
+  on oc.messages {
+    if oc.sid != null && len(oc.messages) > 0 {
+      let currentChat = {id: oc.sid, messages: oc.messages.take(20)}
+      chatCache = flatten([[currentChat], chatCache.filter(c => c.id != oc.sid)]).take(8)
+    }
+  }
+  on oc {
+    if oc.errorAction == "delete" {
+      if len(deleted) > 0 { deleted = [] }
+    } else if oc.sessions != null && len(deleted) > 0 {
+      let keptDeleted = deleted.filter(d => allChats.any(s => s.id == d.id) && moment - d.at < 20)
+      if len(keptDeleted) != len(deleted) { deleted = keptDeleted }
+    }
+  }
   let nearby = sessions ? visibleChats.filter(s => s.id != oc.sid).take(7) : []
-  let missingChats = nearby.filter(s => !chatCache.any(c => c.id == s.id && c.updated == s.updated)).map(s => s.id)
-  source warmChats = cmd(len(missingChats) > 0 ? "umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; node ~/.local/state/opencode/code-chat-4.mjs previews ${sh(toJson(missingChats))}" : "echo '[]'") every 5m json
+  source warmChats = cmd(len(nearby) > 0 ? "~/.local/state/opencode/code-chat/oc-home previews ${sh(toJson(nearby.map(s => s.id)))} ${sh(warmSeq)}" : "echo '[]'") every 5m json
   on sessions {
     if sessions && oc.sid != null {
-      let currentChat = {id: oc.sid, updated: recent.find(s => s.id == oc.sid).updated, messages: oc.messages.take(12)}
+      warmSeq = warmSeq + 1
+      let currentChat = {id: oc.sid, messages: oc.messages.take(20)}
       chatCache = flatten([[currentChat], chatCache.filter(c => c.id != oc.sid)]).take(8)
     }
   }
   on warmChats first {
     if sessions && len(warmChats) > 0 {
-      let fresh = warmChats.filter(c => nearby.any(s => s.id == c.id && s.updated == c.updated))
+      let fresh = warmChats.filter(c => nearby.any(s => s.id == c.id))
       let kept = chatCache.filter(c => !fresh.any(f => f.id == c.id))
-      chatCache = flatten([kept.filter(c => c.id == oc.sid), fresh, kept.filter(c => nearby.any(s => s.id == c.id)), kept.filter(c => c.id != oc.sid && !nearby.any(s => s.id == c.id))]).take(8)
+      chatCache = flatten([kept.filter(c => c.id == oc.sid), fresh, kept.filter(c => c.id != oc.sid)]).take(8)
     }
   }
   let previewMessages = pending && !creating ? (targetId == oc.sid ? oc.messages : chatCache.find(c => c.id == targetId).messages) : []
   let showingCache = len(previewMessages) > 0
+  let loadSettled = ticket == "" || oc.request == ticket
+  let targetReady = loadSettled && (
+    ticket == "" ||
+    (startsWith(ticket, "switch-") && oc.sid == targetId) ||
+    (startsWith(ticket, "new-") && !(len(oc.error) > 0 && oc.errorAction == "new")) ||
+    (!startsWith(ticket, "switch-") && !startsWith(ticket, "new-"))
+  )
+  // Отправляем из очереди по одному после загрузки выбранной сессии и смены модели.
+  when len(outbox) > 0 && !switching && targetReady && !waiting {
+    let next = outbox[0]
+    outbox = drop(outbox, 1)
+    outgoing = next.text
+    sentPhotos = next.photos
+    receipt = next.key
+    elapsed = 0
+    selecting = false
+    run("~/.local/state/opencode/code-chat/oc-home send ${sh(outgoing)} ${sh(oc.sid ?? "")} ${sh(receipt)} ${sh(toJson(sentPhotos.map(p => p.path)))}")
+  }
   every 2s {
     if replying { replyTicks = replyTicks + 1 }
     if posting { elapsed = elapsed + 1 }
     if pending { ticks = ticks + 1 }
-    if oc.busy && !oc.offline && !pending { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; flock -n ~/.local/state/opencode/store-chat-poll.lock node ~/.local/state/opencode/code-chat-4.mjs poll") }
+    if len(deleted) > 0 {
+      let keptDeleted = deleted.filter(d => moment - d.at < 20 && allChats.any(s => s.id == d.id))
+      if len(keptDeleted) != len(deleted) { deleted = keptDeleted }
+    }
   }
   Column {
     gap: 6
@@ -1026,12 +527,12 @@ if __name__ == "__main__":
         Text { text: selecting ? "▴" : "▾"; color: accent; fontSize: 14 }
         onTap: { if !pending { haptic(); powerMenu = false; sessions = false; selecting = !selecting } }
       }
-      if oc.busy && !pending {
+      if serviceUp && oc.busy && !pending {
         Row {
           align: center; height: 34; padding: [8, 0]; radius: 9; border: 1
           borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
           Text { text: str.interrupt; color: accent; fontSize: 14 }
-          onTap: { if !posting { haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs stop") } }
+          onTap: { if !posting { haptic(); run("~/.local/state/opencode/code-chat/oc-home stop") } }
         }
       }
       Row {
@@ -1049,7 +550,7 @@ if __name__ == "__main__":
             powerMenu = false
             sessions = false
             selecting = false
-            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs new ${sh(target)} ${sh(ticket)}")
+            run("~/.local/state/opencode/code-chat/oc-home new ${sh(target)} ${sh(ticket)}")
           }
         }
       }
@@ -1057,7 +558,7 @@ if __name__ == "__main__":
         align: center; justify: center; height: 34; width: 36; radius: 9; border: 1
         borderColor: alpha(accent, 0.44); background: alpha(accent, 0.08)
         Text { text: "↗"; color: accent; fontSize: 18 }
-        onTap: { if !pending { if oc.sid != null { terminal("opencode -s ${sh(oc.sid)}") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs models") } } }
+        onTap: { if !pending { if oc.sid != null { terminal("opencode -s ${sh(oc.sid)}") } else { run("~/.local/state/opencode/code-chat/oc-home models") } } }
       }
     }
     Row {
@@ -1066,7 +567,7 @@ if __name__ == "__main__":
       gap: 10
       Box {
         ChatButton { label: sessions ? str.backChat : str.sessionsLabel + " ▾" }
-        onTap: { if !pending && !posting { haptic(); powerMenu = false; confirmId = ""; selecting = false; sessions = !sessions; folders = false; if sessions { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs sessions") } } }
+        onTap: { if !pending && !posting { haptic(); powerMenu = false; confirmId = ""; selecting = false; sessions = !sessions; folders = false; if sessions { run("~/.local/state/opencode/code-chat/oc-home sessions") } } }
       }
       if !sessions {
         Text { text: pending ? targetTitle : len(oc.title) > 0 ? oc.title : str.newChat; weight: 1; maxLines: 2; fontSize: 14; fontWeight: 600; font: sans; color: foreground }
@@ -1082,17 +583,17 @@ if __name__ == "__main__":
           ticks = 0
           if startsWith(ticket, "new-") {
             ticket = "new-${random(100000000)}"
-            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs new ${sh(targetPath)} ${sh(ticket)}")
+            run("~/.local/state/opencode/code-chat/oc-home new ${sh(targetPath)} ${sh(ticket)}")
           } else if startsWith(ticket, "switch-") {
             ticket = "switch-${random(100000000)}"
-            run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs switch ${sh(targetId)} ${sh(ticket)}")
+            run("~/.local/state/opencode/code-chat/oc-home switch ${sh(targetId)} ${sh(ticket)}")
           } else {
             ticket = ""
           }
         }
       }
     }
-    if pending && !showingCache {
+    if pending && !showingCache && len(outbox) == 0 && !waiting {
       Spacer { weight: 1 }
       Text { text: creating ? str.newPath + targetPath : str.loading; style: small; maxLines: 1 }
     } else if sessions {
@@ -1111,15 +612,7 @@ if __name__ == "__main__":
       Column {
         weight: 1
         lazy: true
-        if len(oc.error) > 0 {
-          Text {
-            text: errorText
-            color: red
-            onTap: {
-              if oc.errorKey == "refreshSessions" { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs sessions") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs update") }
-            }
-          }
-        }
+        if len(oc.error) > 0 { Text { text: errorText; color: red; onTap: run(oc.errorKey == "refreshSessions" ? "~/.local/state/opencode/code-chat/oc-home sessions" : "~/.local/state/opencode/code-chat/oc-home update") } }
         if folders && !inside {
           for d in unique(flatten([["/root"], recent.map(s => s.path)])) key d {
             Text { text: d + "  ·  " + count(recent, s => s.path == d); padding: [8, 12]; fill: width; color: accent; onTap: { folder = d; haptic() } }
@@ -1144,7 +637,7 @@ if __name__ == "__main__":
                     ticks = 0
                     ticket = "switch-${random(100000000)}"
                     sessions = false
-                    run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs switch ${sh(s.id)} ${sh(ticket)}")
+                    run("~/.local/state/opencode/code-chat/oc-home switch ${sh(s.id)} ${sh(ticket)}")
                   }
                 }
                 Text { text: len(s.title) > 0 ? s.title : str.untitled; maxLines: 2; fontSize: 14; color: s.id == oc.sid ? accent : foreground }
@@ -1155,7 +648,15 @@ if __name__ == "__main__":
             if confirmId == s.id {
               Text { text: str.deletePrompt; color: red; fontSize: 13 }
               Row {
-                Box { ChatButton { label: str.removeChat; tint: red }; onTap: { confirmId = ""; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs delete ${sh(s.id)}") } }
+                Box {
+                  ChatButton { label: str.removeChat; tint: red }
+                  onTap: {
+                    haptic()
+                    confirmId = ""
+                    deleted = flatten([deleted, [{id: s.id, at: moment}]])
+                    run("~/.local/state/opencode/code-chat/oc-home delete ${sh(s.id)}")
+                  }
+                }
                 Box { ChatButton { label: str.cancel }; onTap: confirmId = "" }
               }
             }
@@ -1169,7 +670,7 @@ if __name__ == "__main__":
         Row {
           scroll: true
           for v in flatten([["auto"], oc.model.levels]) {
-            Box { ChatButton { label: v == "auto" ? str.automatic : v; chosen: (oc.model.variant ?? "auto") == v }; onTap: { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs level ${sh(v)}"); selecting = false } }
+            Box { ChatButton { label: v == "auto" ? str.automatic : v; chosen: (oc.model.variant ?? "auto") == v }; onTap: { run("~/.local/state/opencode/code-chat/oc-home level ${sh(v)}"); selecting = false } }
           }
         }
       }
@@ -1201,7 +702,7 @@ if __name__ == "__main__":
           }
         }
       }
-    } else if card != null && !showingCache {
+    } else if card != null && !showingCache && !pending {
       Text { text: card.kind == "permission" ? str.allowAction : str.questionTitle; color: accent; fontSize: 17 }
       Column {
         weight: 1
@@ -1235,23 +736,26 @@ if __name__ == "__main__":
               haptic()
               replyTicks = 0
               replyToken = "reply-${random(100000000)}"
-              run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs reply ${sh(card.sid)} ${sh(chosenId)} ${sh(choice)} ${sh(replyToken)}")
+              run("~/.local/state/opencode/code-chat/oc-home reply ${sh(card.sid)} ${sh(chosenId)} ${sh(choice)} ${sh(replyToken)}")
             }
           }
         }
       } else {
         Text { text: str.pickReply; color: muted }
       }
-      Box { ChatButton { label: str.reload }; onTap: run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs update") }
+      Box { ChatButton { label: str.reload }; onTap: run("~/.local/state/opencode/code-chat/oc-home update") }
     } else {
       Column {
         lazy: true
         reverse: true
         weight: 1
-        if waiting && !showingCache {
+        for q in reverse(outbox) key q.key {
+          Text { text: join(q.photos.map(p => "📎 " + last(split(p.path, "/")) + "\n"), "") + q.text; fontSize: 14; fill: width; color: #999999; padding: [4, 6]; onTap: { copy(q.text); haptic() } }
+        }
+        if waiting {
           Text { text: join(sentPhotos.map(p => "📎 " + last(split(p.path, "/")) + "\n"), "") + outgoing; fontSize: 14; fill: width; color: #999999; padding: [4, 6]; onTap: { copy(outgoing); haptic() } }
         }
-        for msg in (showingCache ? previewMessages : oc.messages) key msg.id {
+        for msg in (showingCache ? previewMessages : (pending ? [] : oc.messages)) key msg.id {
           Column {
             fill: width
             for part in matchAll(msg.failed && len(msg.text) == 0 ? str.modelError : msg.text, "(?ms)(^ *```([^`\\r\\n]*)\\r?\\n(.*?)(?:^ *```[ \\t]*\\r?$|\\z)|.+?(?=^ *```[^`\\r\\n]*\\r?\\n|\\z))") {
@@ -1323,13 +827,15 @@ if __name__ == "__main__":
       }
       if showingCache {
         Text { text: str.cachedChat; color: muted; fontSize: 13; padding: [6, 7] }
+      } else if pending {
+        Text { text: str.loading; style: small; color: muted }
       } else {
       if !posting && (waiting || len(oc.error) > 0) {
         Text {
           text: waiting ? str.recover : errorText
           style: small
           color: red
-          onTap: { if waiting { input = outgoing; photos = sentPhotos; receipt = "" } else if len(oc.draft) > 0 { input = oc.draft }; if oc.errorKey == "refreshSessions" { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs sessions") } else { run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs update") } }
+          onTap: { if waiting { input = outgoing; photos = sentPhotos; receipt = "" } else if len(oc.draft) > 0 { input = oc.draft }; run(oc.errorKey == "refreshSessions" ? "~/.local/state/opencode/code-chat/oc-home sessions" : "~/.local/state/opencode/code-chat/oc-home update") }
         }
       } else if oc.sid == null && !posting {
         Text { text: str.newPath + (oc.directory ?? "/root"); style: small; maxLines: 1 }
@@ -1350,7 +856,7 @@ if __name__ == "__main__":
             Text { text: str.confirmStop; fontSize: 13 }
             Row {
               Box { ChatButton { label: str.cancel }; onTap: confirmPower = false }
-              Box { ChatButton { label: str.shutdown; tint: red }; onTap: { haptic(); powerMenu = false; confirmPower = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; touch ~/.local/state/opencode/idle-activity; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; setsid -f flock -n -F ~/.local/state/opencode/idle.lock python3 ~/.local/state/opencode/code-chat-idle-4.py </dev/null >/dev/null 2>&1; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs shutdown") } }
+              Box { ChatButton { label: str.shutdown; tint: red }; onTap: { haptic(); powerMenu = false; confirmPower = false; run("~/.local/state/opencode/code-chat/oc-home shutdown") } }
             }
           } else {
             if saveFailed { Text { text: str.saveError; color: red; fontSize: 12 } }
@@ -1362,7 +868,7 @@ if __name__ == "__main__":
             } else if !canStop {
               Text { text: str.activeTasks; style: small; padding: [0, 6] }
             } else {
-              Text { text: power.up == false ? str.wake : str.reload; color: accent; padding: [0, 8]; onTap: { powerMenu = false; run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-4.mjs ] || { printf '%s' ${sh(helper)} > ~/.local/state/opencode/code-chat-4.mjs.$$.tmp && mv ~/.local/state/opencode/code-chat-4.mjs.$$.tmp ~/.local/state/opencode/code-chat-4.mjs; }; flock -w 30 ~/.local/state/opencode/store-chat.lock node ~/.local/state/opencode/code-chat-4.mjs update") } }
+              Text { text: power.up == false ? str.wake : str.reload; color: accent; padding: [0, 8]; onTap: { powerMenu = false; run("~/.local/state/opencode/code-chat/oc-home update") } }
             }
             Row {
               align: center
@@ -1374,9 +880,9 @@ if __name__ == "__main__":
             if powerChoice == "time" {
               Text { text: str.profileInfo; fontSize: 12 }
               Row {
-                Text { text: str.automatic; padding: [4, 9]; fontSize: 13; color: minutes == 0 ? accent : foreground; onTap: { pickedMinutes = 0; minutesAt = moment; powerChoice = ""; haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; python3 ~/.local/state/opencode/code-chat-idle-4.py set minutes 0") } }
+                Text { text: str.automatic; padding: [4, 9]; fontSize: 13; color: minutes == 0 ? accent : foreground; onTap: { pickedMinutes = 0; minutesAt = moment; powerChoice = ""; haptic(); run("python3 ~/.local/state/opencode/code-chat/oc-idle.py set minutes 0") } }
                 for n in [1, 2, 5, 10, 15, 30] {
-                  Text { text: "" + n; weight: 1; padding: [5, 9]; color: minutes == n ? accent : foreground; onTap: { pickedMinutes = n; minutesAt = moment; powerChoice = ""; haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; python3 ~/.local/state/opencode/code-chat-idle-4.py set minutes ${sh(n)}") } }
+                  Text { text: "" + n; weight: 1; padding: [5, 9]; color: minutes == n ? accent : foreground; onTap: { pickedMinutes = n; minutesAt = moment; powerChoice = ""; haptic(); run("python3 ~/.local/state/opencode/code-chat/oc-idle.py set minutes ${sh(n)}") } }
                 }
               }
             }
@@ -1390,7 +896,7 @@ if __name__ == "__main__":
             if powerChoice == "mode" {
               Row {
                 for m in ["auto", "on", "off"] {
-                  Text { text: m == "auto" ? str.automatic : m == "on" ? str.enabled : str.disabled; weight: 1; padding: [3, 8]; color: mode == m ? accent : foreground; onTap: { pickedMode = m; modeAt = moment; powerChoice = ""; haptic(); run("umask 077; mkdir -p ~/.local/state/opencode; [ -f ~/.local/state/opencode/code-chat-idle-4.py ] || { printf '%s' ${sh(idle)} > ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp && mv ~/.local/state/opencode/code-chat-idle-4.py.$$.tmp ~/.local/state/opencode/code-chat-idle-4.py; }; python3 ~/.local/state/opencode/code-chat-idle-4.py set mode ${sh(m)}") } }
+                  Text { text: m == "auto" ? str.automatic : m == "on" ? str.enabled : str.disabled; weight: 1; padding: [3, 8]; color: mode == m ? accent : foreground; onTap: { pickedMode = m; modeAt = moment; powerChoice = ""; haptic(); run("python3 ~/.local/state/opencode/code-chat/oc-idle.py set mode ${sh(m)}") } }
                 }
               }
               Text { text: str.savingInfo; fontSize: 12 }
@@ -1405,8 +911,12 @@ if __name__ == "__main__":
         gap: 7
         onTap: { haptic(); confirmPower = false; powerMenu = !powerMenu }
         Text { text: serviceUp ? "●" : "○"; color: serviceUp ? #65c58d : muted; fontSize: 14 }
-        if posting || oc.busy {
-          Text { text: posting ? str.sending : (activityLabels[oc.activity ?? ""] ?? str.working); weight: 1; fontSize: 13; color: foreground; maxLines: 1 }
+        if posting {
+          Text { text: serviceUp ? str.sending : str.starting; weight: 1; fontSize: 13; color: foreground; maxLines: 1 }
+        } else if !serviceUp {
+          Text { text: str.offline; weight: 1; fontSize: 13; color: muted; maxLines: 1 }
+        } else if oc.busy {
+          Text { text: activityLabels[oc.activity ?? ""] ?? str.working; weight: 1; fontSize: 13; color: foreground; maxLines: 1 }
         } else {
           Spacer { weight: 1 }
         }
@@ -1414,7 +924,7 @@ if __name__ == "__main__":
       }
       }
     }
-    if creating || (!pending && !sessions && card == null) {
+    if creating || (!sessions && (card == null || pending)) {
     if len(photos) > 0 {
       Column {
         height: min(len(photos), 3) * 36
@@ -1436,7 +946,7 @@ if __name__ == "__main__":
       background: surface
       radius: 12
       padding: [8, 4]
-      Text { text: "📎"; fontSize: 20; padding: [5, 6]; onTap: { if !pending && !posting { picked = photos; sheet = 0; browsing = true; selecting = false } } }
+      Text { text: "📎"; fontSize: 20; padding: [5, 6]; onTap: { picked = photos; sheet = 0; browsing = true; selecting = false } }
       Input {
         text: input
         weight: 1
@@ -1444,9 +954,26 @@ if __name__ == "__main__":
         underline: false
         placeholder: str.ask
         onChange: input = value
-        onSubmit: { if !pending && !posting && (trim(value) != "" || len(photos) > 0) { outgoing = value; receipt = "msg-${random(100000000)}" } }
+        onSubmit: {
+          if trim(value) != "" || len(photos) > 0 {
+            outbox = flatten([outbox, [{key: "msg-${random(100000000)}", text: value, photos: photos}]])
+            input = ""
+            photos = []
+            selecting = false
+          }
+        }
       }
-      Box { ChatButton { label: pending || posting ? "…" : "➤" }; onTap: { if !pending && !posting && (trim(input) != "" || len(photos) > 0) { outgoing = input; receipt = "msg-${random(100000000)}" } } }
+      Box {
+        ChatButton { label: "➤" }
+        onTap: {
+          if trim(input) != "" || len(photos) > 0 {
+            outbox = flatten([outbox, [{key: "msg-${random(100000000)}", text: input, photos: photos}]])
+            input = ""
+            photos = []
+            selecting = false
+          }
+        }
+      }
     }
     }
     }
