@@ -1,0 +1,3327 @@
+app "Doomscroll" {
+  meta {
+    owl: 23
+    description: "Runs in the background all day reading the screen via accessibility access (not in the Google Play build) to count scrolls with themes, charts, and nudges."
+    version: "1.1.0"
+    license: "MIT"
+    category: "productivity"
+  }
+  title: ""
+  back: pickingApp || tab != "today"
+  onBack: {
+    if pickingApp {
+      pickingApp = false
+      appQuery = ""
+      pkgError = ""
+    } else {
+      tab = "today"
+    }
+  }
+  edge: true
+  requires { pacman: ["python"] }
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#221B2A"/>
+        <stop offset="100%" stop-color="#0E0B13"/>
+      </linearGradient>
+    </defs>
+    <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+    <rect x="57" y="34" width="146" height="196" rx="30" fill="#060409" fill-opacity="0.58"/>
+    <rect x="55" y="30" width="146" height="196" rx="30" fill="#2B2234"/>
+    <rect x="56.5" y="31.5" width="143" height="193" rx="28.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+    <rect x="65" y="42" width="126" height="172" rx="22" fill="#120E17"/>
+    <rect x="74" y="48" width="90" height="28" rx="11" fill="#EAE3EE" fill-opacity="0.28"/>
+    <rect x="74" y="84" width="90" height="65" rx="14" fill="#F8F4FA"/>
+    <rect x="84" y="94" width="70" height="29" rx="8" fill="#FF3B6B" fill-opacity="0.24"/>
+    <path d="M113 100 L129 108.5 L113 117 Z" fill="#FF3B6B"/>
+    <rect x="84" y="131" width="50" height="8" rx="4" fill="#2B2234" fill-opacity="0.28"/>
+    <rect x="74" y="157" width="90" height="51" rx="14" fill="#FF3B6B"/>
+    <path d="M101 169 L119 183 L137 169" fill="none" stroke="#120E17" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M106 187 L119 197 L132 187" fill="none" stroke="#120E17" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.48"/>
+    <rect x="172" y="58" width="10" height="140" rx="5" fill="#FFFFFF" fill-opacity="0.16"/>
+    <rect x="171" y="110" width="12" height="56" rx="6" fill="#FF3B6B"/>
+  </svg>"""
+
+  source now = clock every 5s
+  source stats = file("~/.local/state/doomscroll/stats.json") json
+  let trackerPy = """
+#!/usr/bin/env python3
+'''Doomscroll tracker: counts scrolls across Instagram, YouTube, TikTok, and
+any custom or cloned/modded Android apps by polling `omalauncher screen`.
+
+Privacy: on-screen text is only hashed in memory to detect viewport changes
+and is never written to disk. Doomscroll itself (dev.omalauncher) is always
+excluded.
+'''
+
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+STATE_DIR = Path.home() / ".local" / "state" / "doomscroll"
+LEGACY_DIR = Path.home() / ".local" / "state" / "insta-scrolls"
+STATS_PATH = STATE_DIR / "stats.json"
+CONFIG_PATH = STATE_DIR / "config.json"
+PID_PATH = STATE_DIR / "tracker.pid"
+LOCK_PATH = STATE_DIR / "tracker.lock"
+TRACKER_VERSION = "1.1.0"
+LOCKED_SLEEP_SECONDS = 60.0
+UNAVAILABLE_SLEEP_SECONDS = 30.0
+
+SELF_PACKAGES = {"dev.omalauncher"}
+SELF_LABELS = {"doomscroll"}
+
+DEFAULT_APPS: list[dict[str, Any]] = [
+    {
+        "id": "instagram",
+        "name": "Instagram",
+        "package": "com.instagram.android",
+        "enabled": True,
+        "accent": "magenta",
+    },
+    {
+        "id": "youtube",
+        "name": "YouTube",
+        "package": "com.google.android.youtube",
+        "enabled": True,
+        "accent": "red",
+    },
+    {
+        "id": "tiktok",
+        "name": "TikTok",
+        "package": "com.zhiliaoapp.musically",
+        "enabled": True,
+        "accent": "cyan",
+    },
+]
+
+ACCENT_CYCLE = ["magenta", "red", "cyan", "yellow", "green", "accent"]
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "daily_goal": 100,
+    "poll_interval": 1.0,
+    "notify_goal": True,
+    "notify_every": 10,
+    "apps": DEFAULT_APPS,
+}
+
+PKG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ID_RE = re.compile(r"^[a-z0-9_-]+$")
+TIME_ONLY_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+PURE_NUM_RE = re.compile(r"^[\d.,\s]+[kKmMbB]?$")
+REL_TIME_RE = re.compile(r"^(?:just now|\d+\s*(?:s|sec|secs|m|min|mins|h|hr|hrs|d|w|wk|mo|y|yr)(?:\s+ago)?)$", re.I)
+COUNTER_PHRASE_RE = re.compile(
+    r"^\d[\d.,]*\s*[kKmMbB]?\s+(?:likes?|views?|comments?|shares?|reposts?|replies|watching|followers?|subscribers?|plays?|saves?)$",
+    re.I,
+)
+
+CHROME_HINTS = (
+    "like",
+    "comment",
+    "share",
+    "reel",
+    "short",
+    "follow",
+    "subscribe",
+    "audio",
+    "sound",
+    "remix",
+    "duet",
+    "stitch",
+    "save",
+    "bookmark",
+    "send",
+    "more",
+    "dislike",
+    "for you",
+)
+
+STATIC_LABELS = {
+    # Shared / Instagram
+    "like",
+    "like button",
+    "unlike",
+    "comment",
+    "comment button",
+    "comments",
+    "share",
+    "share button",
+    "share post",
+    "send",
+    "save",
+    "saved",
+    "more",
+    "more options",
+    "remix",
+    "follow",
+    "following",
+    "follow back",
+    "audio",
+    "original audio",
+    "mute",
+    "unmute",
+    "sound on",
+    "sound off",
+    "home",
+    "search",
+    "search and explore",
+    "explore",
+    "create",
+    "reels",
+    "reel",
+    "profile",
+    "camera",
+    "back",
+    "close",
+    "suggested for you",
+    "sponsored",
+    "ad",
+    "loading",
+    "loading...",
+    # YouTube / Shorts
+    "subscribe",
+    "subscribed",
+    "dislike",
+    "shorts",
+    "live",
+    "playlist",
+    "download",
+    "clip",
+    "thanks",
+    "library",
+    "subscriptions",
+    "you",
+    "notifications",
+    "cast",
+    "captions",
+    "pivot",
+    "play",
+    "pause",
+    "next",
+    "previous",
+    # TikTok
+    "duet",
+    "stitch",
+    "bookmark",
+    "favorite",
+    "add to favorites",
+    "friends",
+    "for you",
+    "shop",
+    "inbox",
+    "discover",
+    "now",
+    "sound",
+    "original sound",
+    "add comment...",
+    "add comment",
+}
+
+STOP_EVENT = threading.Event()
+
+
+def handle_stop(_signum: int, _frame: Any) -> None:
+    STOP_EVENT.set()
+
+
+def ensure_state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def today_str(now_ts: float | None = None) -> str:
+    return dt.datetime.fromtimestamp(now_ts or time.time()).strftime("%Y-%m-%d")
+
+
+def current_hour(now_ts: float | None = None) -> int:
+    return dt.datetime.fromtimestamp(now_ts or time.time()).hour
+
+
+def file_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> int:
+    '''Atomically write JSON with a PID+ns unique temp file to eliminate races.'''
+    ensure_state_dir()
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return file_mtime_ns(path)
+
+
+def load_json(path: Path, fallback: dict[str, Any]) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except (OSError, json.JSONDecodeError):
+        pass
+    return dict(fallback)
+
+
+def is_self_package(pkg: str) -> bool:
+    return pkg.strip().lower() in SELF_PACKAGES
+
+
+def sanitize_app(item: Any, fallback_idx: int = 0) -> dict[str, Any] | None:
+    if not isinstance(item, dict):
+        return None
+    pkg = str(item.get("package") or "").strip()
+    if not pkg or not PKG_RE.match(pkg) or is_self_package(pkg):
+        return None
+    raw_id = str(item.get("id") or "").strip().lower()
+    if not raw_id or not ID_RE.match(raw_id):
+        raw_id = re.sub(r"[^a-z0-9]+", "-", pkg.lower()).strip("-") or f"app-{fallback_idx}"
+    name = str(item.get("name") or "").strip()[:40]
+    if not name:
+        name = pkg.split(".")[-1].capitalize()
+    accent = str(item.get("accent") or "").strip().lower()
+    if accent not in ACCENT_CYCLE:
+        accent = ACCENT_CYCLE[fallback_idx % len(ACCENT_CYCLE)]
+    return {
+        "id": raw_id,
+        "name": name,
+        "package": pkg,
+        "enabled": bool(item.get("enabled", True)),
+        "accent": accent,
+    }
+
+
+def make_default_apps() -> list[dict[str, Any]]:
+    return [dict(a) for a in DEFAULT_APPS]
+
+
+def parse_notify_every(val: Any, default: int = 10) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return default
+    if n <= 0:
+        return 0
+    return max(1, min(100, n))
+
+
+def load_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "daily_goal": DEFAULT_CONFIG["daily_goal"],
+        "poll_interval": DEFAULT_CONFIG["poll_interval"],
+        "notify_goal": DEFAULT_CONFIG["notify_goal"],
+        "notify_every": DEFAULT_CONFIG["notify_every"],
+        "apps": make_default_apps(),
+    }
+    stored = load_json(CONFIG_PATH, {})
+    if "daily_goal" in stored:
+        try:
+            cfg["daily_goal"] = max(10, min(2000, int(stored["daily_goal"])))
+        except (TypeError, ValueError):
+            pass
+    if "poll_interval" in stored:
+        try:
+            cfg["poll_interval"] = max(0.5, min(5.0, round(float(stored["poll_interval"]), 2)))
+        except (TypeError, ValueError):
+            pass
+    if "notify_goal" in stored:
+        cfg["notify_goal"] = bool(stored["notify_goal"])
+    if "notify_every" in stored:
+        cfg["notify_every"] = parse_notify_every(stored["notify_every"], DEFAULT_CONFIG["notify_every"])
+    if "apps" in stored and isinstance(stored["apps"], list):
+        cleaned: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_pkgs: set[str] = set()
+        for idx, raw in enumerate(stored["apps"]):
+            app = sanitize_app(raw, idx)
+            if not app:
+                continue
+            pkg_low = app["package"].lower()
+            if pkg_low in seen_pkgs:
+                continue
+            base_id = app["id"]
+            aid = base_id
+            n = 2
+            while aid in seen_ids:
+                aid = f"{base_id}-{n}"
+                n += 1
+            app["id"] = aid
+            seen_ids.add(aid)
+            seen_pkgs.add(pkg_low)
+            cleaned.append(app)
+        cfg["apps"] = cleaned
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    atomic_write_json(CONFIG_PATH, cfg)
+
+
+def empty_app_stats() -> dict[str, Any]:
+    return {
+        "scrolls": 0,
+        "swipes": 0,
+        "feed": 0,
+        "down": 0,
+        "up": 0,
+        "seconds": 0.0,
+        "total_scrolls": 0,
+    }
+
+
+def empty_stats(date_key: str | None = None, apps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    dk = date_key or today_str()
+    per_app = {a["id"]: empty_app_stats() for a in (apps or DEFAULT_APPS)}
+    return {
+        "date": dk,
+        "today_scrolls": 0,
+        "today_down": 0,
+        "today_up": 0,
+        "today_swipes": 0,
+        "today_feed": 0,
+        "today_seconds": 0.0,
+        "session_scrolls": 0,
+        "session_seconds": 0.0,
+        "session_started_at": 0,
+        "total_scrolls": 0,
+        "per_app": per_app,
+        "hourly": [0] * 24,
+        "history": {},
+        "status": "stopped",  # waiting | tracking | locked | no_permission | launcher_down | error | stopped
+        "poll_mode": "stopped",  # active | idle | backoff | locked | stopped
+        "tracker_version": TRACKER_VERSION,
+        "error": "",
+        "active_app_id": "",
+        "active_app_name": "",
+        "active_app_pkg": "",
+        "last_app": "",
+        "last_event_type": "",
+        "last_event_app": "",
+        "last_event_at": 0,
+        "last_poll_at": 0,
+        "heartbeat_at": 0,
+        "checks": 0,
+        "last_node_count": 0,
+        "last_scroll_nodes": 0,
+        "goal_notified_date": "",
+        "last_milestone_count": 0,
+        "reset_nonce": 0,
+    }
+
+
+def ensure_per_app(stats: dict[str, Any], apps: list[dict[str, Any]]) -> None:
+    per_app = stats.get("per_app")
+    if not isinstance(per_app, dict):
+        per_app = {}
+    for a in apps:
+        aid = a["id"]
+        entry = per_app.get(aid)
+        if not isinstance(entry, dict):
+            per_app[aid] = empty_app_stats()
+        else:
+            for k, dv in empty_app_stats().items():
+                entry.setdefault(k, dv)
+    stats["per_app"] = per_app
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def load_stats(apps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    dk = today_str()
+    cfg_apps = apps if apps is not None else load_config()["apps"]
+    stats = empty_stats(dk, cfg_apps)
+    stored = load_json(STATS_PATH, {})
+    for k, v in stored.items():
+        if k in stats:
+            stats[k] = v
+    for k in (
+        "today_scrolls", "today_down", "today_up", "today_swipes", "today_feed",
+        "session_scrolls", "session_started_at", "total_scrolls", "last_event_at",
+        "last_poll_at", "heartbeat_at", "checks", "last_node_count", "last_scroll_nodes",
+        "last_milestone_count", "reset_nonce",
+    ):
+        stats[k] = safe_int(stats.get(k), 0)
+    for k in ("today_seconds", "session_seconds"):
+        stats[k] = max(0.0, safe_float(stats.get(k), 0.0))
+    if not isinstance(stats.get("hourly"), list) or len(stats["hourly"]) != 24:
+        stats["hourly"] = [0] * 24
+    else:
+        stats["hourly"] = [max(0, safe_int(x, 0)) for x in stats["hourly"]]
+    if not isinstance(stats.get("history"), dict):
+        stats["history"] = {}
+    ensure_per_app(stats, cfg_apps)
+    for entry in stats["per_app"].values():
+        if isinstance(entry, dict):
+            for ek in ("scrolls", "swipes", "feed", "down", "up", "total_scrolls"):
+                entry[ek] = max(0, safe_int(entry.get(ek), 0))
+            entry["seconds"] = max(0.0, safe_float(entry.get("seconds"), 0.0))
+    roll_day(stats, dk)
+    return stats
+
+
+def roll_day(stats: dict[str, Any], dk: str) -> None:
+    old_date = stats.get("date") or dk
+    if old_date == dk:
+        return
+    history = dict(stats.get("history") or {})
+    if stats.get("today_scrolls", 0) > 0 or stats.get("today_seconds", 0) > 0:
+        per_app_counts = {
+            aid: int(entry.get("scrolls", 0))
+            for aid, entry in (stats.get("per_app") or {}).items()
+            if isinstance(entry, dict) and int(entry.get("scrolls", 0)) > 0
+        }
+        history[old_date] = {
+            "scrolls": int(stats.get("today_scrolls", 0)),
+            "seconds": int(stats.get("today_seconds", 0)),
+            "per_app": per_app_counts,
+        }
+    for key in sorted(history.keys())[:-30]:
+        history.pop(key, None)
+    stats["history"] = history
+    stats["date"] = dk
+    stats["today_scrolls"] = 0
+    stats["today_down"] = 0
+    stats["today_up"] = 0
+    stats["today_swipes"] = 0
+    stats["today_feed"] = 0
+    stats["today_seconds"] = 0.0
+    stats["hourly"] = [0] * 24
+    stats["session_scrolls"] = 0
+    stats["session_seconds"] = 0.0
+    stats["session_started_at"] = 0
+    stats["last_milestone_count"] = 0
+    stats["goal_notified_date"] = ""
+    for entry in (stats.get("per_app") or {}).values():
+        if isinstance(entry, dict):
+            entry["scrolls"] = 0
+            entry["swipes"] = 0
+            entry["feed"] = 0
+            entry["down"] = 0
+            entry["up"] = 0
+            entry["seconds"] = 0.0
+
+
+def sync_today_to_history(stats: dict[str, Any]) -> None:
+    dk = stats["date"]
+    history = dict(stats.get("history") or {})
+    per_app_counts = {
+        aid: int(entry.get("scrolls", 0))
+        for aid, entry in (stats.get("per_app") or {}).items()
+        if isinstance(entry, dict) and int(entry.get("scrolls", 0)) > 0
+    }
+    history[dk] = {
+        "scrolls": int(stats.get("today_scrolls", 0)),
+        "seconds": int(stats.get("today_seconds", 0)),
+        "per_app": per_app_counts,
+    }
+    for key in sorted(history.keys())[:-30]:
+        history.pop(key, None)
+    stats["history"] = history
+
+
+def migrate_legacy_if_needed() -> None:
+    ensure_state_dir()
+    if CONFIG_PATH.exists() or STATS_PATH.exists() or not LEGACY_DIR.exists():
+        return
+    old_cfg = load_json(LEGACY_DIR / "config.json", {})
+    old_stats = load_json(LEGACY_DIR / "stats.json", {})
+
+    apps = make_default_apps()
+    old_pkg = str(old_cfg.get("target_package") or "").strip()
+    old_lbl = str(old_cfg.get("target_label") or "").strip()
+    if old_pkg and PKG_RE.match(old_pkg) and not is_self_package(old_pkg):
+        apps[0]["package"] = old_pkg
+        if old_lbl:
+            apps[0]["name"] = old_lbl[:40]
+
+    new_cfg = {
+        "daily_goal": max(10, min(2000, int(old_cfg.get("daily_goal", 100)))),
+        "poll_interval": max(0.5, min(5.0, round(float(old_cfg.get("poll_interval", 1.0)), 2))),
+        "notify_goal": bool(old_cfg.get("notify_goal", True)),
+        "notify_every": DEFAULT_CONFIG["notify_every"],
+        "apps": apps,
+    }
+    save_config(new_cfg)
+
+    dk = str(old_stats.get("date") or today_str())
+    new_stats = empty_stats(dk, apps)
+    today_scrolls = int(old_stats.get("today_scrolls", 0))
+    today_reels = int(old_stats.get("today_reels", 0))
+    today_feed = int(old_stats.get("today_feed", 0))
+    today_down = int(old_stats.get("today_down", 0))
+    today_up = int(old_stats.get("today_up", 0))
+    today_seconds = float(old_stats.get("today_seconds", 0.0))
+    total_scrolls = int(old_stats.get("total_scrolls", today_scrolls))
+
+    new_stats["today_scrolls"] = today_scrolls
+    new_stats["today_swipes"] = today_reels
+    new_stats["today_feed"] = today_feed
+    new_stats["today_down"] = today_down
+    new_stats["today_up"] = today_up
+    new_stats["today_seconds"] = today_seconds
+    new_stats["total_scrolls"] = total_scrolls
+    new_stats["checks"] = int(old_stats.get("checks", 0))
+    if isinstance(old_stats.get("hourly"), list) and len(old_stats["hourly"]) == 24:
+        new_stats["hourly"] = [int(x) for x in old_stats["hourly"]]
+    if isinstance(old_stats.get("history"), dict):
+        new_stats["history"] = dict(old_stats["history"])
+    new_stats["per_app"]["instagram"] = {
+        "scrolls": today_scrolls,
+        "swipes": today_reels,
+        "feed": today_feed,
+        "down": today_down,
+        "up": today_up,
+        "seconds": today_seconds,
+        "total_scrolls": total_scrolls,
+    }
+    new_stats["last_event_type"] = "swipe" if old_stats.get("last_event_type") == "reel" else str(old_stats.get("last_event_type") or "")
+    new_stats["last_event_app"] = apps[0]["name"] if new_stats["last_event_type"] else ""
+    new_stats["last_event_at"] = int(old_stats.get("last_event_at", 0))
+    new_stats["last_app"] = str(old_stats.get("last_app") or "")
+    sync_today_to_history(new_stats)
+    atomic_write_json(STATS_PATH, new_stats)
+
+
+def is_lock_held() -> bool:
+    '''Authoritative kernel-level check whether a tracker daemon holds tracker.lock.'''
+    if not LOCK_PATH.exists():
+        return False
+    try:
+        with LOCK_PATH.open("r", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore").lower()
+        # Match both CLI install (doomscroll-tracker) and embedded store install (doomscroll/tracker.py)
+        is_tracker = "doomscroll-tracker" in cmdline or "doomscroll/tracker.py" in cmdline or "tracker.py" in cmdline
+        return is_tracker and "python" in cmdline
+    except OSError:
+        return False
+
+
+def get_running_pid() -> int | None:
+    if not is_lock_held():
+        return None
+    try:
+        pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return pid if is_pid_alive(pid) else None
+
+
+def hash_text(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def match_tracked_app(screen: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any] | None:
+    '''Strictly match enabled tracked apps by exact package name.
+    Always excludes Doomscroll itself (dev.omalauncher).
+    '''
+    pkg = str(screen.get("app") or "").strip().lower()
+    label = str(screen.get("label") or "").strip().lower()
+    if pkg in SELF_PACKAGES or label in SELF_LABELS:
+        return None
+    if not pkg:
+        return None
+    for app in cfg.get("apps") or []:
+        if not app.get("enabled", True):
+            continue
+        target_pkg = str(app.get("package") or "").strip().lower()
+        if target_pkg and pkg == target_pkg:
+            return app
+    return None
+
+
+def is_volatile_text(norm: str) -> bool:
+    '''Filter live-ticking timestamps, counters, and static UI chrome.'''
+    if len(norm) < 4:
+        return True
+    if TIME_ONLY_RE.match(norm) or PURE_NUM_RE.match(norm):
+        return True
+    if REL_TIME_RE.match(norm) or COUNTER_PHRASE_RE.match(norm):
+        return True
+    if norm.lower() in STATIC_LABELS:
+        return True
+    return False
+
+
+def extract_snapshot(screen: dict[str, Any]) -> dict[str, Any]:
+    height = int(screen.get("height") or 0) or 2400
+    width = int(screen.get("width") or 0) or 1080
+    nodes = screen.get("nodes") or []
+    if not isinstance(nodes, list):
+        nodes = []
+
+    top_cut = height * 0.065
+    bot_cut = height * 0.925
+    scroll_nodes = 0
+    chrome_hits = 0
+
+    anchor_positions: dict[str, list[int]] = {}
+    content_hashes: set[str] = set()
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if node.get("scroll"):
+            scroll_nodes += 1
+        if node.get("range") is not None:
+            continue
+
+        bounds = node.get("bounds")
+        if not isinstance(bounds, list) or len(bounds) != 4:
+            continue
+        try:
+            left, top, right, bottom = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+        except (TypeError, ValueError):
+            continue
+        if right <= left or bottom <= top:
+            continue
+
+        cy = (top + bottom) * 0.5
+        if cy < top_cut or cy > bot_cut:
+            continue
+
+        text = str(node.get("text") or "").strip()
+        desc = str(node.get("desc") or "").strip()
+        res = str(node.get("res") or "").strip().lower()
+        combined_lower = f"{text} {desc} {res}".lower()
+
+        if any(hint in combined_lower for hint in CHROME_HINTS):
+            chrome_hits += 1
+
+        candidate = text if len(text) >= len(desc) else desc
+        if not candidate or len(candidate) < 4:
+            continue
+        norm = " ".join(candidate.split())
+        if is_volatile_text(norm):
+            continue
+
+        h = hash_text(f"{node.get('role', '')}|{norm}")
+        content_hashes.add(h)
+        anchor_positions.setdefault(h, []).append(top)
+
+    anchors: dict[str, int] = {h: sorted(ys)[0] for h, ys in anchor_positions.items()}
+    frame_sig = hash_text("|".join(sorted(content_hashes)[:24])) if content_hashes else ""
+
+    return {
+        "width": width,
+        "height": height,
+        "node_count": len(nodes),
+        "scroll_nodes": scroll_nodes,
+        "chrome_hits": chrome_hits,
+        "anchors": anchors,
+        "hashes": content_hashes,
+        "sig": frame_sig,
+        "keyboard": bool(screen.get("keyboard")),
+    }
+
+
+def median(values: list[int]) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    return float(s[mid]) if n % 2 == 1 else (s[mid - 1] + s[mid]) / 2.0
+
+
+def detect_scroll(prev: dict[str, Any], curr: dict[str, Any]) -> str | None:
+    '''Return 'feed_down', 'feed_up', 'swipe', or None.'''
+    if prev.get("keyboard") or curr.get("keyboard"):
+        return None
+    if not prev["hashes"] or not curr["hashes"]:
+        return None
+
+    height = max(int(curr.get("height") or 2400), 1)
+    min_shift = max(70.0, height * 0.065)
+
+    prev_anchors: dict[str, int] = prev["anchors"]
+    curr_anchors: dict[str, int] = curr["anchors"]
+    shared = prev["hashes"] & curr["hashes"]
+
+    # 1. Continuous feed scroll (vertical displacement of shared content nodes)
+    if shared:
+        deltas = [curr_anchors[h] - prev_anchors[h] for h in shared if h in prev_anchors and h in curr_anchors]
+        moved = [d for d in deltas if abs(d) >= min_shift]
+        if deltas and (len(moved) >= 2 or (len(shared) <= 2 and len(moved) >= 1)):
+            med = median(moved)
+            if abs(med) >= min_shift:
+                return "feed_down" if med < 0 else "feed_up"
+
+    # 2. Full-screen vertical content swap (Reels / Shorts / TikTok swipe)
+    if curr["sig"] and curr["sig"] != prev["sig"]:
+        # Guard against modal/comments-sheet/tab-switch jumps with wildly different tree sizes
+        pn = max(1, int(prev.get("node_count") or 0))
+        cn = max(1, int(curr.get("node_count") or 0))
+        size_ratio = max(pn, cn) / min(pn, cn)
+        if max(pn, cn) >= 12 and size_ratio > 2.6:
+            return None
+
+        union_size = len(prev["hashes"] | curr["hashes"])
+        overlap = len(shared) / union_size if union_size else 1.0
+        strong_chrome = curr["chrome_hits"] >= 2 and prev["chrome_hits"] >= 2
+        has_context = curr["scroll_nodes"] > 0 or prev["scroll_nodes"] > 0 or strong_chrome
+        min_nodes = 2 if strong_chrome else 3
+        enough_content = len(prev["hashes"]) >= min_nodes and len(curr["hashes"]) >= min_nodes
+        if has_context and enough_content and overlap < 0.32:
+            return "swipe"
+
+    return None
+
+
+def compute_idle_sleep(base_interval: float, idle_seconds: float) -> tuple[float, str]:
+    '''Adaptive polling backoff when outside tracked apps to save battery.'''
+    if idle_seconds < 12.0:
+        return base_interval, "idle"
+    if idle_seconds < 35.0:
+        return min(2.0, max(base_interval * 1.5, 1.2)), "backoff"
+    return min(2.8, max(base_interval * 2.2, 2.0)), "backoff"
+
+
+def format_duration_short(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem}s" if rem else f"{mins}m"
+    hrs, rmins = divmod(mins, 60)
+    return f"{hrs}h {rmins}m" if rmins else f"{hrs}h"
+
+
+def poll_screen() -> tuple[str, dict[str, Any] | None, str]:
+    try:
+        res = subprocess.run(
+            ["omalauncher", "screen"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+    except FileNotFoundError:
+        return "error", None, "omalauncher CLI not found"
+    except subprocess.TimeoutExpired:
+        return "error", None, "omalauncher screen timed out"
+
+    if res.returncode == 3:
+        err = (res.stderr or res.stdout or "accessibility permission is off").strip()
+        return "no_permission", None, err
+    if res.returncode == 4:
+        err = (res.stderr or res.stdout or "launcher is not running").strip()
+        return "launcher_down", None, err
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        err_low = err.lower()
+        if "lists nothing in the window in front" in err_low:
+            return "empty_window", None, ""
+        if "locked" in err_low or "screen is off" in err_low:
+            return "locked", None, err
+        return "error", None, err
+
+    try:
+        data = json.loads(res.stdout)
+        if not isinstance(data, dict):
+            return "error", None, "unexpected screen JSON"
+        return "ok", data, ""
+    except json.JSONDecodeError as exc:
+        return "error", None, f"invalid JSON: {exc}"
+
+
+def send_notification_async(title: str, body: str) -> None:
+    '''Fire-and-forget notification so polling never stalls.'''
+    def _send() -> None:
+        try:
+            subprocess.run(
+                ["omalauncher", "notify", "--", title, body],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def maybe_notify(stats: dict[str, Any], cfg: dict[str, Any], dk: str, app_name: str) -> None:
+    count = int(stats.get("today_scrolls", 0))
+    goal = int(cfg["daily_goal"])
+    app_sec = float(stats.get("today_seconds", 0.0))
+
+    # Daily limit alert (once per day)
+    if cfg["notify_goal"] and count >= goal and stats.get("goal_notified_date") != dk:
+        stats["goal_notified_date"] = dk
+        stats["last_milestone_count"] = count
+        send_notification_async(
+            "Doomscroll limit hit",
+            f"{count} / {goal} scrolls today ({format_duration_short(app_sec)} · {app_name}).",
+        )
+        return
+
+    # Optional milestone nudge while scrolling inside Instagram / YouTube / TikTok
+    every = parse_notify_every(cfg.get("notify_every", 0), 0)
+    if every <= 0 or count <= 0:
+        return
+    last_ms = int(stats.get("last_milestone_count", 0))
+    if count >= last_ms + every and (count % every == 0):
+        stats["last_milestone_count"] = count
+        left = goal - count
+        tail = f"{left} left" if left > 0 else f"{abs(left)} over limit"
+        send_notification_async(
+            f"{app_name} · {count}/{goal}",
+            f"{tail} · {format_duration_short(app_sec)} today",
+        )
+
+
+def cmd_run() -> int:
+    ensure_state_dir()
+    lock_file = LOCK_PATH.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("tracker already running", file=sys.stderr)
+        return 0
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    cfg = load_config()
+    cfg_mtime = file_mtime_ns(CONFIG_PATH)
+    stats = load_stats(cfg["apps"])
+    stats["tracker_version"] = TRACKER_VERSION
+    stats["status"] = "waiting"
+    stats["poll_mode"] = "idle"
+    stats["active_app_id"] = ""
+    stats["active_app_name"] = ""
+    stats["active_app_pkg"] = ""
+    stats["error"] = ""
+    stats["heartbeat_at"] = int(time.time())
+    last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+
+    prev_snap: dict[str, Any] | None = None
+    recent_sigs: list[tuple[str, float]] = []
+    last_event_ts = 0.0
+    last_active_ts: float | None = None
+    last_disk_flush = time.monotonic()
+    left_since: float | None = None
+    idle_since: float = time.monotonic()
+    active_id = ""
+    seen_reset_nonce = int(stats.get("reset_nonce", 0))
+
+    try:
+        while not STOP_EVENT.is_set():
+            # Cached config reload (only reads disk when config.json changed)
+            cur_cfg_mtime = file_mtime_ns(CONFIG_PATH)
+            if cur_cfg_mtime != cfg_mtime:
+                cfg = load_config()
+                cfg_mtime = cur_cfg_mtime
+
+            interval = float(cfg["poll_interval"])
+            now_mono = time.monotonic()
+            now_ts = time.time()
+            dk = today_str(now_ts)
+
+            # Cached reset detection (only reads stats.json when modified externally)
+            cur_stats_mtime = file_mtime_ns(STATS_PATH)
+            if cur_stats_mtime != last_written_stats_mtime and cur_stats_mtime > 0:
+                disk_stats = load_json(STATS_PATH, {})
+                if "reset_nonce" in disk_stats:
+                    disk_nonce = safe_int(disk_stats.get("reset_nonce"), seen_reset_nonce)
+                    if disk_nonce != seen_reset_nonce:
+                        stats = load_stats(cfg["apps"])
+                        stats["tracker_version"] = TRACKER_VERSION
+                        stats["active_app_id"] = ""
+                        stats["active_app_name"] = ""
+                        stats["active_app_pkg"] = ""
+                        prev_snap = None
+                        recent_sigs = []
+                        last_active_ts = None
+                        active_id = ""
+                        seen_reset_nonce = disk_nonce
+                        last_written_stats_mtime = cur_stats_mtime
+
+            ensure_per_app(stats, cfg["apps"])
+            roll_day(stats, dk)
+
+            state, screen, err = poll_screen()
+            stats["checks"] = int(stats.get("checks", 0)) + 1
+            stats["last_poll_at"] = int(now_ts)
+            stats["heartbeat_at"] = int(now_ts)
+            dirty = False
+
+            if state == "empty_window":
+                if active_id:
+                    active_id = ""
+                    stats["active_app_id"] = ""
+                    stats["active_app_name"] = ""
+                    stats["active_app_pkg"] = ""
+                    left_since = now_mono
+                    idle_since = now_mono
+                    dirty = True
+                sleep_for, pmode = compute_idle_sleep(interval, now_mono - idle_since)
+                if stats["status"] != "waiting" or stats["poll_mode"] != pmode or stats["error"]:
+                    stats["status"] = "waiting"
+                    stats["poll_mode"] = pmode
+                    stats["error"] = ""
+                    dirty = True
+                prev_snap = None
+                recent_sigs = []
+                last_active_ts = None
+                if dirty or (now_mono - last_disk_flush) >= 12.0:
+                    sync_today_to_history(stats)
+                    last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+                    last_disk_flush = now_mono
+                STOP_EVENT.wait(sleep_for)
+                continue
+
+            if state == "locked":
+                if active_id:
+                    active_id = ""
+                    stats["active_app_id"] = ""
+                    stats["active_app_name"] = ""
+                    stats["active_app_pkg"] = ""
+                    left_since = now_mono
+                    dirty = True
+                if left_since is not None and (now_mono - left_since) > 120:
+                    stats["session_scrolls"] = 0
+                    stats["session_seconds"] = 0.0
+                    stats["session_started_at"] = 0
+                    left_since = None
+                    dirty = True
+                if stats["status"] != "locked" or stats["poll_mode"] != "locked" or stats["error"]:
+                    stats["status"] = "locked"
+                    stats["poll_mode"] = "locked"
+                    stats["error"] = ""
+                    dirty = True
+                prev_snap = None
+                recent_sigs = []
+                last_active_ts = None
+                if dirty:
+                    sync_today_to_history(stats)
+                    last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+                    last_disk_flush = now_mono
+                STOP_EVENT.wait(LOCKED_SLEEP_SECONDS)
+                continue
+
+            if state != "ok" or screen is None:
+                if stats["status"] != state or stats["error"] != err or stats["poll_mode"] != "backoff":
+                    dirty = True
+                stats["status"] = state
+                stats["poll_mode"] = "backoff"
+                stats["error"] = err
+                stats["active_app_id"] = ""
+                stats["active_app_name"] = ""
+                stats["active_app_pkg"] = ""
+                active_id = ""
+                prev_snap = None
+                last_active_ts = None
+                if dirty or (now_mono - last_disk_flush) >= 30.0:
+                    last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+                    last_disk_flush = now_mono
+                sleep_for = UNAVAILABLE_SLEEP_SECONDS if state in ("no_permission", "launcher_down") else max(5.0, interval)
+                STOP_EVENT.wait(sleep_for)
+                continue
+
+            app_pkg = str(screen.get("app") or "")
+            if app_pkg != stats.get("last_app"):
+                stats["last_app"] = app_pkg
+                dirty = True
+
+            matched = match_tracked_app(screen, cfg)
+            if matched is None:
+                if active_id:
+                    active_id = ""
+                    stats["active_app_id"] = ""
+                    stats["active_app_name"] = ""
+                    stats["active_app_pkg"] = ""
+                    left_since = now_mono
+                    idle_since = now_mono
+                    dirty = True
+                if left_since is not None and (now_mono - left_since) > 120:
+                    stats["session_scrolls"] = 0
+                    stats["session_seconds"] = 0.0
+                    stats["session_started_at"] = 0
+                    left_since = None
+                    dirty = True
+                sleep_for, pmode = compute_idle_sleep(interval, now_mono - idle_since)
+                if stats["status"] != "waiting" or stats["poll_mode"] != pmode or stats["error"]:
+                    stats["status"] = "waiting"
+                    stats["poll_mode"] = pmode
+                    stats["error"] = ""
+                    dirty = True
+                prev_snap = None
+                recent_sigs = []
+                last_active_ts = None
+                if dirty or (now_mono - last_disk_flush) >= 12.0:
+                    sync_today_to_history(stats)
+                    last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+                    last_disk_flush = now_mono
+                STOP_EVENT.wait(sleep_for)
+                continue
+
+            # Inside a tracked app!
+            matched_id = matched["id"]
+            matched_name = matched["name"]
+            matched_pkg = matched["package"]
+            left_since = None
+
+            if active_id != matched_id:
+                active_id = matched_id
+                prev_snap = None
+                recent_sigs = []
+                last_active_ts = None
+                stats["active_app_id"] = matched_id
+                stats["active_app_name"] = matched_name
+                stats["active_app_pkg"] = matched_pkg
+                stats["status"] = "tracking"
+                stats["poll_mode"] = "active"
+                stats["error"] = ""
+                if not stats.get("session_started_at"):
+                    stats["session_started_at"] = int(now_ts)
+                dirty = True
+
+            app_entry = stats["per_app"].setdefault(matched_id, empty_app_stats())
+
+            if last_active_ts is not None:
+                elapsed = now_mono - last_active_ts
+                if 0 < elapsed < 10.0:
+                    stats["today_seconds"] = float(stats.get("today_seconds", 0.0)) + elapsed
+                    stats["session_seconds"] = float(stats.get("session_seconds", 0.0)) + elapsed
+                    app_entry["seconds"] = float(app_entry.get("seconds", 0.0)) + elapsed
+            last_active_ts = now_mono
+
+            snap = extract_snapshot(screen)
+            stats["last_node_count"] = snap["node_count"]
+            stats["last_scroll_nodes"] = snap["scroll_nodes"]
+
+            if prev_snap is not None:
+                event = detect_scroll(prev_snap, snap)
+                cooldown = 0.45
+                is_bounce = event == "swipe" and any(
+                    sig == snap["sig"] and (now_mono - ts) < 4.0 for sig, ts in recent_sigs[-4:]
+                )
+                if event and not is_bounce and (now_mono - last_event_ts) >= cooldown:
+                    stats["today_scrolls"] = int(stats.get("today_scrolls", 0)) + 1
+                    stats["session_scrolls"] = int(stats.get("session_scrolls", 0)) + 1
+                    stats["total_scrolls"] = int(stats.get("total_scrolls", 0)) + 1
+                    app_entry["scrolls"] = int(app_entry.get("scrolls", 0)) + 1
+                    app_entry["total_scrolls"] = int(app_entry.get("total_scrolls", 0)) + 1
+
+                    if event == "feed_up":
+                        stats["today_up"] = int(stats.get("today_up", 0)) + 1
+                        stats["today_feed"] = int(stats.get("today_feed", 0)) + 1
+                        app_entry["up"] = int(app_entry.get("up", 0)) + 1
+                        app_entry["feed"] = int(app_entry.get("feed", 0)) + 1
+                    elif event == "feed_down":
+                        stats["today_down"] = int(stats.get("today_down", 0)) + 1
+                        stats["today_feed"] = int(stats.get("today_feed", 0)) + 1
+                        app_entry["down"] = int(app_entry.get("down", 0)) + 1
+                        app_entry["feed"] = int(app_entry.get("feed", 0)) + 1
+                    elif event == "swipe":
+                        stats["today_down"] = int(stats.get("today_down", 0)) + 1
+                        stats["today_swipes"] = int(stats.get("today_swipes", 0)) + 1
+                        app_entry["down"] = int(app_entry.get("down", 0)) + 1
+                        app_entry["swipes"] = int(app_entry.get("swipes", 0)) + 1
+
+                    hr = current_hour(now_ts)
+                    stats["hourly"][hr] = int(stats["hourly"][hr]) + 1
+                    stats["last_event_type"] = event
+                    stats["last_event_app"] = matched_name
+                    stats["last_event_at"] = int(now_ts)
+                    last_event_ts = now_mono
+                    dirty = True
+
+                    maybe_notify(stats, cfg, dk, matched_name)
+
+            if snap["sig"] and (not recent_sigs or recent_sigs[-1][0] != snap["sig"]):
+                recent_sigs.append((snap["sig"], now_mono))
+                if len(recent_sigs) > 8:
+                    recent_sigs = recent_sigs[-8:]
+            prev_snap = snap
+
+            if dirty or (now_mono - last_disk_flush) >= 2.0:
+                sync_today_to_history(stats)
+                last_written_stats_mtime = atomic_write_json(STATS_PATH, stats)
+                last_disk_flush = now_mono
+
+            STOP_EVENT.wait(interval)
+    finally:
+        # Guard against overwriting a concurrent reset-today performed right before exit
+        disk_stats = load_json(STATS_PATH, {})
+        if "reset_nonce" in disk_stats and safe_int(disk_stats.get("reset_nonce"), seen_reset_nonce) != seen_reset_nonce:
+            stats = load_stats(cfg["apps"])
+        stats["tracker_version"] = TRACKER_VERSION
+        stats["status"] = "stopped"
+        stats["poll_mode"] = "stopped"
+        stats["active_app_id"] = ""
+        stats["active_app_name"] = ""
+        stats["active_app_pkg"] = ""
+        stats["heartbeat_at"] = int(time.time())
+        sync_today_to_history(stats)
+        atomic_write_json(STATS_PATH, stats)
+        try:
+            if PID_PATH.exists() and PID_PATH.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_PATH.unlink()
+        except OSError:
+            pass
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_start() -> int:
+    ensure_state_dir()
+    pid = get_running_pid()
+    if pid:
+        print(json.dumps({"running": True, "pid": pid}))
+        return 0
+    log_path = STATE_DIR / "tracker.log"
+    with log_path.open("ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "run"],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            close_fds=True,
+        )
+    running = False
+    for _ in range(15):
+        if is_lock_held() or is_pid_alive(proc.pid):
+            running = True
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    print(json.dumps({"running": running, "pid": proc.pid if running else None}))
+    return 0
+
+
+def cmd_stop() -> int:
+    pid = get_running_pid()
+    if not pid:
+        stats = load_stats()
+        stats["status"] = "stopped"
+        stats["poll_mode"] = "stopped"
+        stats["active_app_id"] = ""
+        stats["active_app_name"] = ""
+        stats["active_app_pkg"] = ""
+        atomic_write_json(STATS_PATH, stats)
+        print(json.dumps({"running": False}))
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(30):
+        if not is_lock_held() and not is_pid_alive(pid):
+            break
+        time.sleep(0.1)
+    print(json.dumps({"running": is_lock_held()}))
+    return 0
+
+
+def cmd_status() -> int:
+    locked = is_lock_held()
+    pid = get_running_pid() if locked else None
+    cfg = load_config()
+    print(
+        json.dumps(
+            {
+                "running": locked,
+                "pid": pid,
+                "tracker_version": TRACKER_VERSION,
+                "daily_goal": cfg["daily_goal"],
+                "poll_interval": cfg["poll_interval"],
+                "notify_goal": cfg["notify_goal"],
+                "notify_every": cfg["notify_every"],
+                "apps": cfg["apps"],
+            }
+        )
+    )
+    return 0
+
+
+def cmd_reset_today() -> int:
+    cfg = load_config()
+    stats = load_stats(cfg["apps"])
+    dk = today_str()
+    stats["date"] = dk
+    stats["today_scrolls"] = 0
+    stats["today_down"] = 0
+    stats["today_up"] = 0
+    stats["today_swipes"] = 0
+    stats["today_feed"] = 0
+    stats["today_seconds"] = 0.0
+    stats["session_scrolls"] = 0
+    stats["session_seconds"] = 0.0
+    stats["session_started_at"] = 0
+    stats["hourly"] = [0] * 24
+    stats["goal_notified_date"] = ""
+    stats["last_milestone_count"] = 0
+    stats["last_event_type"] = ""
+    stats["last_event_app"] = ""
+    stats["last_event_at"] = 0
+    stats["reset_nonce"] = int(stats.get("reset_nonce", 0)) + 1
+    for entry in stats["per_app"].values():
+        entry["scrolls"] = 0
+        entry["swipes"] = 0
+        entry["feed"] = 0
+        entry["down"] = 0
+        entry["up"] = 0
+        entry["seconds"] = 0.0
+    sync_today_to_history(stats)
+    atomic_write_json(STATS_PATH, stats)
+    print(json.dumps({"ok": True, "date": dk}))
+    return 0
+
+
+def cmd_set_goal(raw: str) -> int:
+    try:
+        goal_val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        print(f"invalid goal: {raw}", file=sys.stderr)
+        return 2
+    cfg = load_config()
+    cfg["daily_goal"] = max(10, min(2000, goal_val))
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_set_interval(raw: str) -> int:
+    try:
+        iv_val = float(raw)
+    except (TypeError, ValueError):
+        print(f"invalid interval: {raw}", file=sys.stderr)
+        return 2
+    cfg = load_config()
+    cfg["poll_interval"] = max(0.5, min(5.0, round(iv_val, 2)))
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_set_notify(raw: str) -> int:
+    cfg = load_config()
+    cfg["notify_goal"] = raw.strip().lower() in ("1", "true", "on", "yes")
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_set_notify_every(raw: str) -> int:
+    cfg = load_config()
+    cfg["notify_every"] = parse_notify_every(raw, 0)
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_set_app(app_id: str, pkg: str, name: str = "") -> int:
+    pkg = pkg.strip()
+    if not pkg or not PKG_RE.match(pkg):
+        print(f"invalid package name: {pkg}", file=sys.stderr)
+        return 2
+    if is_self_package(pkg):
+        print("Doomscroll cannot track itself", file=sys.stderr)
+        return 2
+    cfg = load_config()
+    target = next((a for a in cfg["apps"] if a["id"] == app_id), None)
+    if target is None:
+        print(f"unknown app id: {app_id}", file=sys.stderr)
+        return 2
+    duplicate = next(
+        (a for a in cfg["apps"] if a["id"] != app_id and a["package"].lower() == pkg.lower()),
+        None,
+    )
+    if duplicate is not None:
+        cfg["apps"] = [a for a in cfg["apps"] if a["id"] != duplicate["id"]]
+    target["package"] = pkg
+    cleaned_name = name.strip()[:40]
+    target["name"] = cleaned_name if cleaned_name else pkg.split(".")[-1].capitalize()
+    target["enabled"] = True
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_toggle_app(app_id: str, raw: str) -> int:
+    cfg = load_config()
+    target = next((a for a in cfg["apps"] if a["id"] == app_id), None)
+    if target is None:
+        print(f"unknown app id: {app_id}", file=sys.stderr)
+        return 2
+    target["enabled"] = raw.strip().lower() in ("1", "true", "on", "yes")
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_add_app(pkg: str, name: str = "", accent: str = "") -> int:
+    pkg = pkg.strip()
+    if not pkg or not PKG_RE.match(pkg):
+        print(f"invalid package name: {pkg}", file=sys.stderr)
+        return 2
+    if is_self_package(pkg):
+        print("Doomscroll cannot track itself", file=sys.stderr)
+        return 2
+    cfg = load_config()
+    existing = next((a for a in cfg["apps"] if a["package"].lower() == pkg.lower()), None)
+    if existing is not None:
+        existing["enabled"] = True
+        if name.strip():
+            existing["name"] = name.strip()[:40]
+        save_config(cfg)
+        print(json.dumps(cfg))
+        return 0
+    seen_ids = {a["id"] for a in cfg["apps"]}
+    base_id = re.sub(r"[^a-z0-9]+", "-", (name.strip() or pkg.split(".")[-1]).lower()).strip("-") or "app"
+    aid = base_id
+    n = 2
+    while aid in seen_ids:
+        aid = f"{base_id}-{n}"
+        n += 1
+    chosen_accent = accent.strip().lower() if accent.strip().lower() in ACCENT_CYCLE else ACCENT_CYCLE[len(cfg["apps"]) % len(ACCENT_CYCLE)]
+    cfg["apps"].append(
+        {
+            "id": aid,
+            "name": (name.strip()[:40] if name.strip() else pkg.split(".")[-1].capitalize()),
+            "package": pkg,
+            "enabled": True,
+            "accent": chosen_accent,
+        }
+    )
+    save_config(cfg)
+    # Only touch stats.json when daemon is stopped (daemon auto-runs ensure_per_app)
+    if not is_lock_held():
+        stats = load_stats(cfg["apps"])
+        ensure_per_app(stats, cfg["apps"])
+        atomic_write_json(STATS_PATH, stats)
+    print(json.dumps(cfg))
+    return 0
+
+
+def cmd_remove_app(app_id: str) -> int:
+    cfg = load_config()
+    before = len(cfg["apps"])
+    cfg["apps"] = [a for a in cfg["apps"] if a["id"] != app_id]
+    if len(cfg["apps"]) == before:
+        print(f"unknown app id: {app_id}", file=sys.stderr)
+        return 2
+    save_config(cfg)
+    print(json.dumps(cfg))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    migrate_legacy_if_needed()
+    ensure_state_dir()
+    if not CONFIG_PATH.exists():
+        save_config(
+            {
+                "daily_goal": DEFAULT_CONFIG["daily_goal"],
+                "poll_interval": DEFAULT_CONFIG["poll_interval"],
+                "notify_goal": DEFAULT_CONFIG["notify_goal"],
+                "notify_every": DEFAULT_CONFIG["notify_every"],
+                "apps": make_default_apps(),
+            }
+        )
+    if not STATS_PATH.exists():
+        atomic_write_json(STATS_PATH, empty_stats(apps=load_config()["apps"]))
+
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "run":
+        return cmd_run()
+    if cmd == "start":
+        return cmd_start()
+    if cmd == "stop":
+        return cmd_stop()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "reset-today":
+        return cmd_reset_today()
+    if cmd == "set-goal" and len(argv) >= 3:
+        return cmd_set_goal(argv[2])
+    if cmd == "set-interval" and len(argv) >= 3:
+        return cmd_set_interval(argv[2])
+    if cmd == "set-notify" and len(argv) >= 3:
+        return cmd_set_notify(argv[2])
+    if cmd == "set-notify-every" and len(argv) >= 3:
+        return cmd_set_notify_every(argv[2])
+    if cmd == "set-app" and len(argv) >= 4:
+        return cmd_set_app(argv[2], argv[3], argv[4] if len(argv) >= 5 else "")
+    if cmd == "toggle-app" and len(argv) >= 4:
+        return cmd_toggle_app(argv[2], argv[3])
+    if cmd == "add-app" and len(argv) >= 3:
+        return cmd_add_app(argv[2], argv[3] if len(argv) >= 4 else "", argv[4] if len(argv) >= 5 else "")
+    if cmd == "remove-app" and len(argv) >= 3:
+        return cmd_remove_app(argv[2])
+
+    print(
+        "usage: doomscroll-tracker [run|start|stop|status|reset-today|set-goal N|set-interval S|set-notify on|off|set-notify-every N|set-app ID PKG [NAME]|toggle-app ID on|off|add-app PKG [NAME] [ACCENT]|remove-app ID]",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+"""
+  let pyRunner = """
+import fcntl, os, pathlib, runpy, signal, subprocess, sys, time
+d = pathlib.Path.home() / ".local/state/doomscroll"
+d.mkdir(parents=True, exist_ok=True)
+p = d / "tracker.py"
+s = sys.argv.pop(1)
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+old = p.read_text(encoding="utf-8", errors="ignore") if p.exists() else None
+changed = old != s
+if changed:
+    t = d / f".tracker.{os.getpid()}.tmp"
+    t.write_text(s, encoding="utf-8")
+    t.chmod(0o700)
+    os.replace(t, p)
+if changed and cmd != "stop":
+    lk = d / "tracker.lock"
+    pf = d / "tracker.pid"
+    def lock_busy():
+        if not lk.exists():
+            return False
+        try:
+            with lk.open("r") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+        except OSError:
+            return False
+    if lock_busy() and pf.exists():
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            cl = pathlib.Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore").lower()
+            if "python" in cl and ("doomscroll" in cl or "tracker.py" in cl):
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(35):
+                    if not lock_busy():
+                        break
+                    time.sleep(0.1)
+        except (OSError, ValueError):
+            pass
+        if cmd not in ("start", "run") and not lock_busy():
+            with (d / "tracker.log").open("ab") as log:
+                subprocess.Popen([sys.executable, str(p), "run"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+sys.argv[0] = str(p)
+runpy.run_path(str(p), run_name="__main__")
+"""
+
+  source proc = cmd('p="$HOME/.local/state/doomscroll/tracker.py"; if [ -s "$p" ]; then exec python3 "$p" status; fi; echo "{\"running\":false,\"installed\":false}"') every 4s json
+  source apps = android.apps
+
+  state appTheme = "obsidian" persist
+  state tab = "today"
+  state showDiag = false
+  state confirmReset = false
+  state pickingApp = false
+  state pickingMode = "replace"
+  state pickingId = ""
+  state pickingName = ""
+  state appQuery = ""
+  state customPkg = ""
+  state pkgError = ""
+
+  // 4 bespoke app-specific themes (completely independent of launcher Omarchy theme)
+  let isLight = appTheme == "paper"
+  let thBg = appTheme == "phosphor" ? #070D0A : (appTheme == "vapor" ? #0A0D1B : (isLight ? #F4F2EC : #0C0B10))
+  let thSurface = appTheme == "phosphor" ? #0E1B14 : (appTheme == "vapor" ? #141A31 : (isLight ? #FFFFFF : #15131C))
+  let thInk = appTheme == "phosphor" ? #E6FAEF : (appTheme == "vapor" ? #EFF1FF : (isLight ? #19171E : #F4F2F8))
+  let thAccent = appTheme == "phosphor" ? #3DF59A : (appTheme == "vapor" ? #8B7CFF : (isLight ? #DC3545 : #FF3B6B))
+  let thAlt = appTheme == "phosphor" ? #A78BFA : (appTheme == "vapor" ? #22D3EE : (isLight ? #3B5BDB : #38BDF8))
+  let thWarn = appTheme == "phosphor" ? #F5C451 : (appTheme == "vapor" ? #FBBF24 : (isLight ? #C77700 : #FFB84D))
+  let thGood = appTheme == "phosphor" ? #3DF59A : (appTheme == "vapor" ? #34D399 : (isLight ? #168A55 : #34D399))
+  let thBad = appTheme == "phosphor" ? #FF5C77 : (appTheme == "vapor" ? #FF5C8D : (isLight ? #DC3545 : #FF4569))
+  let thOnAccent = appTheme == "phosphor" ? #07140D : #FFFFFF
+
+  let THEMES = [
+    {id: "obsidian", name: "Obsidian", bg: #0C0B10, acc: #FF3B6B, alt: #38BDF8},
+    {id: "phosphor", name: "Phosphor", bg: #070D0A, acc: #3DF59A, alt: #A78BFA},
+    {id: "vapor", name: "Vapor", bg: #0A0D1B, acc: #8B7CFF, alt: #22D3EE},
+    {id: "paper", name: "Paper", bg: #F4F2EC, acc: #DC3545, alt: #3B5BDB}
+  ]
+
+  let ink = thInk
+  let inkSub = alpha(thInk, isLight ? 0.72 : 0.70)
+  let inkMuted = alpha(thInk, isLight ? 0.56 : 0.48)
+  let inkDim = alpha(thInk, isLight ? 0.34 : 0.28)
+  let cardBg = isLight ? #FFFFFF : thSurface
+  let cardBorder = alpha(thInk, isLight ? 0.10 : 0.09)
+  let chipBg = alpha(thInk, isLight ? 0.055 : 0.06)
+  let chipBorder = alpha(thInk, isLight ? 0.11 : 0.10)
+  let dividerCol = alpha(thInk, isLight ? 0.09 : 0.08)
+
+  let running = proc.running == true
+  let trackerInstalled = proc.installed != false
+  let trackerVer = proc.tracker_version ?? "1.0.0"
+  let trackerOutdated = trackerInstalled && trackerVer != "1.1.0"
+  let goal = max(10, int(proc.daily_goal ?? 100))
+  let pollInterval = proc.poll_interval ?? 1.0
+  let notifyGoal = proc.notify_goal != false
+  let notifyEvery = int(proc.notify_every ?? 10)
+  let notifyChoices = [0, 5, 10, 20]
+  let trackedApps = proc.apps ?? []
+  let enabledCount = count(trackedApps, a => a.enabled != false)
+  let trackedPkgs = trackedApps.map(a => lower(a.package ?? ""))
+
+  let perApp = stats.per_app ?? {}
+  let todayScrolls = int(stats.today_scrolls ?? 0)
+  let todayDown = int(stats.today_down ?? 0)
+  let todayUp = int(stats.today_up ?? 0)
+  let todaySwipes = int(stats.today_swipes ?? 0)
+  let todayFeed = int(stats.today_feed ?? 0)
+  let todaySeconds = int(round(stats.today_seconds ?? 0))
+  let sessionScrolls = int(stats.session_scrolls ?? 0)
+  let sessionSeconds = int(round(stats.session_seconds ?? 0))
+  let totalScrolls = int(stats.total_scrolls ?? 0)
+  let hourly = stats.hourly ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let history = stats.history ?? {}
+  let status = stats.status ?? "stopped"
+  let pollMode = running ? (stats.poll_mode ?? "idle") : "stopped"
+  let checks = int(stats.checks ?? 0)
+  let activeAppName = stats.active_app_name ?? ""
+  let lastApp = stats.last_app ?? ""
+  let lastEventType = stats.last_event_type ?? ""
+  let lastEventApp = stats.last_event_app ?? ""
+  let lastEventAt = int(stats.last_event_at ?? 0)
+  let lastPollAt = int(stats.last_poll_at ?? 0)
+
+  let noPerm = status == "no_permission"
+  let launcherDown = status == "launcher_down"
+  let isLocked = status == "locked"
+  let isErr = status == "error"
+  let trackingNow = running && (stats.active_app_id ?? "") != ""
+
+  let statusColor = !running ? inkMuted : (noPerm || launcherDown || isErr ? thBad : (isLocked ? thWarn : (trackingNow ? thGood : thAccent)))
+  let statusShort = !running
+    ? (noPerm ? "access off" : "stopped")
+    : (noPerm
+      ? "access off"
+      : (launcherDown
+        ? "unavailable"
+        : (isLocked ? "paused · locked"
+        : (isErr
+          ? "error"
+          : (trackingNow
+            ? "tracking ${lower(activeAppName)}"
+            : (enabledCount > 0 ? "listening · ${enabledCount} apps" : "no apps active"))))))
+
+  let overLimit = todayScrolls >= goal
+  let pct = clamp(todayScrolls / goal, 0, 1)
+  let rawPct = round(todayScrolls * 100 / goal)
+  let gaugeColor = overLimit ? thBad : (todayScrolls >= goal * 0.75 ? thWarn : thAccent)
+  let pace = todaySeconds >= 15 ? fixed(todayScrolls / (todaySeconds / 60), 1) : "0.0"
+
+  let curHour = int(fmtTime(now, "H"))
+  let hourPeak = max(hourly)
+  let hourTop = max(2, ceil(hourPeak * 1.15 / 2) * 2)
+  let peakHour = indexOf(hourly, hourPeak)
+
+  let weekDays = range(7).map(i => {
+    key: fmtTime(now - (6 - i) * 86400, "yyyy-MM-dd"),
+    label: sub(fmtTime(now - (6 - i) * 86400, "EEE"), 0, 2),
+    scrolls: i == 6 ? todayScrolls : int(get(history, fmtTime(now - (6 - i) * 86400, "yyyy-MM-dd"), null).scrolls ?? 0),
+    today: i == 6
+  })
+  let weekTotal = sum(weekDays, d => d.scrolls)
+  let weekAvg = round(weekTotal / 7)
+  let weekPeak = max(weekDays.map(d => d.scrolls))
+  let dayTop = max(goal, ceil(max(goal, weekPeak) * 1.15 / 10) * 10)
+  let underGoalDays = count(weekDays, d => d.scrolls < goal)
+  let remaining = goal - todayScrolls
+
+  let mixTotal = max(1, todaySwipes + todayFeed)
+  let swipeRatio = todaySwipes + todayFeed > 0 ? todaySwipes / mixTotal : 0
+  let dirTotal = max(1, todayDown + todayUp)
+  let downRatio = todayDown + todayUp > 0 ? todayDown / dirTotal : 0
+  let swipePct = todaySwipes + todayFeed > 0 ? round(swipeRatio * 100) : 0
+  let feedPct = todaySwipes + todayFeed > 0 ? (100 - swipePct) : 0
+  let downPct = todayDown + todayUp > 0 ? round(downRatio * 100) : 0
+  let upPct = todayDown + todayUp > 0 ? (100 - downPct) : 0
+  let nextNudge = notifyEvery > 0 ? (floor(todayScrolls / notifyEvery) + 1) * notifyEvery : 0
+
+  let eventName = lastEventType == "swipe"
+    ? "swipe"
+    : (lastEventType == "feed_down"
+      ? "feed down"
+      : (lastEventType == "feed_up" ? "feed up" : "none yet"))
+
+  let intervals = [0.7, 1.0, 1.5, 2.0]
+
+  // Exclude Doomscroll itself (dev.omalauncher) from picker choices
+  let appsLoaded = len(apps ?? []) > 0
+  let installedApps = (apps ?? [])
+    .filter(a => lower(a.package ?? "") != "dev.omalauncher")
+    .map(a => {
+      key: a.key,
+      name: a.name ?? a.package,
+      package: a.package,
+      icon: a.icon,
+      alias: a.package,
+      score: a.score ?? 0,
+      profile: a.profile,
+      isMatch: contains(lower(a.name ?? ""), "insta")
+        || contains(lower(a.package ?? ""), "insta")
+        || contains(lower(a.name ?? ""), "instander")
+        || contains(lower(a.name ?? ""), "honista")
+        || contains(lower(a.name ?? ""), "aero")
+        || contains(lower(a.package ?? ""), "myinsta")
+        || contains(lower(a.name ?? ""), "youtube")
+        || contains(lower(a.package ?? ""), "youtube")
+        || contains(lower(a.name ?? ""), "revanced")
+        || contains(lower(a.package ?? ""), "revanced")
+        || contains(lower(a.name ?? ""), "rvx")
+        || contains(lower(a.name ?? ""), "newpipe")
+        || contains(lower(a.name ?? ""), "tiktok")
+        || contains(lower(a.package ?? ""), "musically")
+        || contains(lower(a.package ?? ""), "trill")
+        || contains(lower(a.name ?? ""), "reddit")
+    })
+
+  let pickingCurrentPkg = lower((find(trackedApps, a => a.id == pickingId)).package ?? "")
+  let pickingCurrentInstalled = appsLoaded && find(installedApps, x => lower(x.package) == pickingCurrentPkg) != null
+  let sortedPickerApps = sortBy(installedApps, a => "${lower(a.package) == pickingCurrentPkg ? '0' : (a.isMatch ? '1' : '2')}_${lower(a.name)}")
+  let filteredApps = trim(appQuery) == "" ? sortedPickerApps : rank(installedApps, trim(appQuery))
+
+  let rawAppRows = trackedApps.map(a => {
+    id: a.id,
+    name: a.name,
+    package: a.package,
+    enabled: a.enabled != false,
+    installed: !appsLoaded || find(installedApps, x => lower(x.package) == lower(a.package)) != null,
+    scrolls: int(get(perApp, a.id, null).scrolls ?? 0),
+    seconds: int(round(get(perApp, a.id, null).seconds ?? 0)),
+    total: int(get(perApp, a.id, null).total_scrolls ?? 0),
+    swipes: int(get(perApp, a.id, null).swipes ?? 0),
+    feed: int(get(perApp, a.id, null).feed ?? 0),
+    initial: upper(sub(a.name ?? "?", 0, 1)),
+    icon: (find(installedApps, x => lower(x.package) == lower(a.package))).icon
+  })
+  let missingCount = appsLoaded ? count(rawAppRows, r => !r.installed) : 0
+  let appRows = sortBy(rawAppRows, r => "${r.enabled ? '0' : '1'}_${pad(max(0, 999999 - r.scrolls), 6, '0')}_${r.installed ? '0' : '1'}_${pad(max(0, 999999 - r.seconds), 6, '0')}_${lower(r.name)}")
+  let maxAppScrolls = max(1, max(appRows.map(r => r.scrolls)))
+
+  // Reusable crisp vector icons & controls
+  component BackIcon(ic = thInk) {
+    Canvas {
+      width: 18
+      height: 18
+      path([[12, 4], [6.5, 9], [12, 14]], stroke: ic, width: 2.1, cap: round)
+    }
+  }
+
+  component PowerIcon(on = false, ic = thInk) {
+    Canvas {
+      width: 14
+      height: 14
+      if on {
+        rect(3, 3, 8, 8, radius: 2, fill: ic)
+      } else {
+        path([[4.2, 2.6], [11.6, 7], [4.2, 11.4]], closed: true, fill: ic)
+      }
+    }
+  }
+
+  component SwapIcon(ic = thInk) {
+    Canvas {
+      width: 14
+      height: 14
+      line(3, 5, 11, 5, stroke: ic, width: 1.5, cap: round)
+      path([[8.6, 2.8], [11.2, 5], [8.6, 7.2]], stroke: ic, width: 1.5, cap: round)
+      line(11, 9.4, 3, 9.4, stroke: ic, width: 1.5, cap: round)
+      path([[5.4, 7.2], [2.8, 9.4], [5.4, 11.6]], stroke: ic, width: 1.5, cap: round)
+    }
+  }
+
+  component CloseIcon(ic = thInk) {
+    Canvas {
+      width: 12
+      height: 12
+      line(2.8, 2.8, 9.2, 9.2, stroke: ic, width: 1.6, cap: round)
+      line(9.2, 2.8, 2.8, 9.2, stroke: ic, width: 1.6, cap: round)
+    }
+  }
+
+  component SwitchPill(on = false) {
+    Box {
+      width: 40
+      height: 22
+      padding: 3
+      background: on ? thAccent : alpha(thInk, 0.16)
+      radius: 11
+      align: on ? "end" : "start"
+      Box { size: 16; background: on ? thOnAccent : thInk; radius: 8 }
+    }
+  }
+
+  component AppGlyph(icon = null, initial = "?", sz = 36, dimmed = false) {
+    Box {
+      size: sz
+      radius: 9 * corners
+      background: icon != null ? transparent : alpha(thInk, dimmed ? 0.05 : 0.09)
+      border: icon != null ? 0 : 1
+      borderColor: alpha(thInk, 0.12)
+      align: center
+      opacity: dimmed ? 0.45 : 1
+      if icon != null {
+        Image { src: icon; size: sz; radius: 9 * corners }
+      } else {
+        Text {
+          text: initial
+          fontSize: sz * 0.44
+          fontWeight: 800
+          color: inkSub
+          align: center
+          maxLines: 1
+        }
+      }
+    }
+  }
+
+  // ===========================================================================
+  // APP PICKER VIEW
+  // ===========================================================================
+  Box {
+    fill: true
+    background: thBg
+
+  if pickingApp {
+    Column {
+      fill: true
+      gap: 10
+      padding: [14, 12, 14, 0]
+
+      Row {
+        fill: width
+        align: center
+        gap: 10
+        Box {
+          width: 34
+          height: 34
+          radius: 10 * corners
+          background: chipBg
+          border: 1
+          borderColor: chipBorder
+          align: center
+          onTap: {
+            pickingApp = false
+            appQuery = ""
+            pkgError = ""
+          }
+          BackIcon { ic: ink }
+        }
+        Column {
+          weight: 1
+          gap: 1
+          Text {
+            text: pickingMode == "add" ? "Add tracked app" : "Replace ${pickingName}"
+            fontSize: 17
+            fontWeight: 800
+            color: ink
+            maxLines: 1
+          }
+          Text {
+            text: pickingMode == "replace"
+              ? "${pickingCurrentPkg}${appsLoaded && !pickingCurrentInstalled ? ' · not installed' : ''}"
+              : "${len(installedApps)} installed apps"
+            style: label
+            color: pickingMode == "replace" && appsLoaded && !pickingCurrentInstalled ? thBad : inkMuted
+            maxLines: 1
+          }
+        }
+      }
+
+      Row {
+        fill: width
+        gap: 8
+        align: center
+        padding: [12, 8]
+        background: cardBg
+        border: 1
+        borderColor: cardBorder
+        radius: 12 * corners
+        Input {
+          weight: 1
+          text: appQuery
+          placeholder: "search app name or package…"
+          underline: false
+          onChange: appQuery = value
+        }
+        if appQuery != "" {
+          Box {
+            width: 24
+            height: 24
+            radius: 7 * corners
+            background: chipBg
+            align: center
+            onTap: appQuery = ""
+            CloseIcon { ic: inkMuted }
+          }
+        }
+      }
+
+      Column {
+        fill: width
+        gap: 6
+        padding: 12
+        background: cardBg
+        border: 1
+        borderColor: cardBorder
+        radius: 12 * corners
+        Text { text: "CUSTOM PACKAGE NAME"; fontSize: 9.5; fontWeight: 700; letterSpacing: 0.9; color: inkMuted }
+        Row {
+          fill: width
+          gap: 8
+          align: center
+          Input {
+            weight: 1
+            text: customPkg
+            placeholder: "e.g. app.revanced.android.youtube"
+            underline: false
+            fontSize: 13
+            onChange: {
+              customPkg = value
+              pkgError = ""
+            }
+            onSubmit: {
+              let p = trim(value)
+              if lower(p) == "dev.omalauncher" {
+                pkgError = "Doomscroll can't track itself"
+              } else if p != "" && match(p, "^[A-Za-z0-9._-]+$") != null {
+                if pickingMode == "add" {
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} add-app ${sh(p)}")
+                } else {
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-app ${sh(pickingId)} ${sh(p)}")
+                }
+                pickingApp = false
+                appQuery = ""
+                customPkg = ""
+                pkgError = ""
+              } else {
+                pkgError = "Use only letters, numbers, dots, _ or -"
+              }
+            }
+          }
+          Row {
+            padding: [13, 8]
+            radius: 8 * corners
+            background: thAccent
+            align: center
+            onTap: {
+              let p = trim(customPkg)
+              if lower(p) == "dev.omalauncher" {
+                pkgError = "Doomscroll can't track itself"
+              } else if p != "" && match(p, "^[A-Za-z0-9._-]+$") != null {
+                if pickingMode == "add" {
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} add-app ${sh(p)}")
+                } else {
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-app ${sh(pickingId)} ${sh(p)}")
+                }
+                pickingApp = false
+                appQuery = ""
+                customPkg = ""
+                pkgError = ""
+              } else {
+                pkgError = "Use only letters, numbers, dots, _ or -"
+              }
+            }
+            Text { text: "Use"; fontSize: 12; fontWeight: 700; color: thOnAccent }
+          }
+        }
+        if pkgError != "" {
+          Text { text: pkgError; style: label; color: thBad }
+        }
+      }
+
+      Text {
+        text: trim(appQuery) == "" ? "SCROLL APPS & MODS FIRST" : "${len(filteredApps)} MATCHES"
+        fontSize: 9.5
+        fontWeight: 700
+        letterSpacing: 0.9
+        color: inkMuted
+        padding: [2, 2, 0, 0]
+      }
+
+      Column {
+        lazy: true
+        weight: 1
+        gap: 6
+        for a in filteredApps key a.key {
+          let isCurrentSlot = pickingMode == "replace" && lower(a.package) == pickingCurrentPkg
+          let isAlreadyTracked = contains(trackedPkgs, lower(a.package))
+          Row {
+            fill: width
+            gap: 11
+            align: center
+            padding: [10, 9]
+            background: isCurrentSlot ? alpha(thAccent, 0.14) : cardBg
+            border: 1
+            borderColor: isCurrentSlot ? alpha(thAccent, 0.55) : cardBorder
+            radius: 12 * corners
+            onTap: {
+              if pickingMode == "add" {
+                run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} add-app ${sh(a.package)} ${sh(a.name)}")
+              } else {
+                run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-app ${sh(pickingId)} ${sh(a.package)} ${sh(a.name)}")
+              }
+              pickingApp = false
+              appQuery = ""
+              customPkg = ""
+              pkgError = ""
+            }
+            AppGlyph { icon: a.icon; initial: upper(sub(a.name ?? "?", 0, 1)); sz: 38 }
+            Column {
+              weight: 1
+              gap: 1
+              Row {
+                gap: 6
+                align: center
+                Text { text: a.name; fontSize: 14; fontWeight: 600; color: ink; maxLines: 1 }
+                if a.profile != null {
+                  Text { text: a.profile; fontSize: 9.5; fontWeight: 700; color: thAccent }
+                }
+              }
+              Text { text: a.package; fontSize: 10.5; color: inkMuted; maxLines: 1 }
+            }
+            if isCurrentSlot {
+              Row {
+                padding: [8, 3]
+                radius: 6 * corners
+                background: thAccent
+                align: center
+                Text { text: "active"; fontSize: 9.5; fontWeight: 700; color: thOnAccent; maxLines: 1 }
+              }
+            } else if isAlreadyTracked {
+              Row {
+                padding: [8, 3]
+                radius: 6 * corners
+                background: alpha(thInk, 0.08)
+                border: 1
+                borderColor: alpha(thInk, 0.18)
+                align: center
+                Text { text: "added"; fontSize: 9.5; fontWeight: 700; color: inkSub; maxLines: 1 }
+              }
+            } else if a.isMatch {
+              Row {
+                padding: [8, 3]
+                radius: 6 * corners
+                background: alpha(thAccent, 0.18)
+                align: center
+                Text { text: "suggested"; fontSize: 9.5; fontWeight: 700; color: thAccent; maxLines: 1 }
+              }
+            }
+          }
+        }
+        Spacer { height: screenInset + 14 }
+      }
+    }
+  }
+
+  // ===========================================================================
+  // MAIN 3-TAB APP SHELL (Today | Trends | Settings)
+  // ===========================================================================
+  else {
+    Column {
+      fill: true
+      gap: 0
+      padding: [14, 12, 14, 0]
+
+      // Crisp custom app bar
+      Row {
+        fill: width
+        align: center
+        gap: 10
+        padding: [2, 0, 2, 10]
+
+        Column {
+          weight: 1
+          gap: 2
+          Text {
+            text: "doomscroll"
+            fontSize: 22
+            fontWeight: 800
+            letterSpacing: -0.4
+            color: ink
+            maxLines: 1
+          }
+          Row {
+            gap: 5
+            align: center
+            Box { size: 7; radius: 3.5; background: statusColor }
+            Text {
+              text: statusShort
+              font: mono
+              fontSize: 10.5
+              color: noPerm || launcherDown || isErr ? thBad : inkSub
+              maxLines: 1
+            }
+          }
+        }
+
+        Box {
+          width: 40
+          height: 40
+          radius: 12 * corners
+          background: running ? alpha(thInk, 0.07) : thAccent
+          border: 1
+          borderColor: running ? alpha(thInk, 0.16) : thAccent
+          align: center
+          onTap: {
+            haptic("light")
+            if running {
+              run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} stop")
+            } else {
+              run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+            }
+          }
+          PowerIcon { on: running; ic: running ? ink : thOnAccent }
+        }
+      }
+
+      // Segmented 3-tab navigation
+      Row {
+        fill: width
+        gap: 3
+        padding: 3
+        background: chipBg
+        border: 1
+        borderColor: chipBorder
+        radius: 12 * corners
+
+        for item in [{id: "today", lbl: "Today"}, {id: "trends", lbl: "Trends"}, {id: "settings", lbl: "Settings"}] key item.id {
+          let active = tab == item.id
+          Box {
+            weight: 1
+            padding: [0, 8]
+            radius: 9 * corners
+            background: active ? thAccent : transparent
+            align: center
+            onTap: {
+              haptic("light")
+              tab = item.id
+            }
+            Text {
+              text: item.lbl
+              fontSize: 12.5
+              fontWeight: active ? 700 : 600
+              color: active ? thOnAccent : inkSub
+              align: center
+              maxLines: 1
+            }
+          }
+        }
+      }
+
+      Spacer { height: 12 }
+
+      // Scrollable tab viewport
+      Column {
+        weight: 1
+        scroll: true
+        onPull: refresh()
+        gap: 12
+
+        // =====================================================================
+        // TAB 1: TODAY
+        // =====================================================================
+        if tab == "today" {
+
+          // Contextual alert banner (hidden when tracker is healthy & running)
+          if noPerm || launcherDown || isErr || !running {
+            Column {
+              fill: width
+              gap: 8
+              padding: 12
+              background: noPerm || isErr ? alpha(thBad, 0.12) : cardBg
+              border: 1
+              borderColor: noPerm || isErr ? alpha(thBad, 0.36) : cardBorder
+              radius: 13 * corners
+
+              Text {
+                text: noPerm
+                  ? "Enable Accessibility under Settings › Permissions › \"screen lock and agents\" so Doomscroll can count scrolls."
+                  : (launcherDown
+                    ? "Launcher screen service is unavailable right now. Wait a moment and retry."
+                    : (isErr && (stats.error ?? "") != ""
+                      ? stats.error
+                      : "Tracker is paused. It checks every 60s when locked to save battery."))
+                fontSize: 11.5
+                color: noPerm || launcherDown || isErr ? ink : inkSub
+                maxLines: 3
+              }
+
+              Row {
+                fill: width
+                gap: 8
+                Box {
+                  weight: 1
+                  padding: [10, 8]
+                  radius: 9 * corners
+                  background: thAccent
+                  align: center
+                  onTap: {
+                    haptic("light")
+                    if noPerm {
+                      launcher("settings")
+                    } else {
+                      run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+                    }
+                  }
+                  Text { text: noPerm ? "Open Settings" : (launcherDown ? "Retry start" : "Start tracker"); fontSize: 12; fontWeight: 700; color: thOnAccent; align: center }
+                }
+                Box {
+                  weight: 1
+                  padding: [10, 8]
+                  radius: 9 * corners
+                  background: chipBg
+                  border: 1
+                  borderColor: chipBorder
+                  align: center
+                  onTap: {
+                    haptic("light")
+                    if noPerm {
+                      run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+                    } else {
+                      terminal("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} run", "Doomscroll")
+                    }
+                  }
+                  Text { text: noPerm ? "Retry start" : "Run in terminal"; fontSize: 12; fontWeight: 600; color: ink; align: center }
+                }
+              }
+            }
+          }
+
+          if trackerOutdated {
+            Row {
+              fill: width
+              gap: 10
+              align: center
+              padding: [12, 10]
+              background: alpha(thWarn, 0.12)
+              border: 1
+              borderColor: alpha(thWarn, 0.36)
+              radius: 13 * corners
+              Column {
+                weight: 1
+                gap: 1
+                Text { text: "Tracker update ready (v1.1.0)"; fontSize: 12; fontWeight: 700; color: ink }
+                Text { text: "Adds 60s locked pause & auto-restart"; fontSize: 10; color: inkSub }
+              }
+              Row {
+                padding: [11, 7]
+                radius: 8 * corners
+                background: thWarn
+                align: center
+                onTap: {
+                  haptic("light")
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+                }
+                Text { text: "Update"; fontSize: 11; fontWeight: 700; color: #191305; maxLines: 1 }
+              }
+            }
+          }
+
+          // Hero Daily Limit Gauge Card
+          Column {
+            fill: width
+            gap: 16
+            padding: [16, 20, 16, 16]
+            background: radial(0.5, 0.34, 0.85, [alpha(gaugeColor, 0.16), alpha(thSurface, 0.94)])
+            border: 1
+            borderColor: overLimit ? alpha(thBad, 0.45) : cardBorder
+            radius: 18 * corners
+            align: center
+
+            Box {
+              size: 204
+              align: center
+              Ring {
+                size: 204
+                value: pct
+                max: 1
+                start: 225
+                sweep: 270
+                thickness: 16
+                color: gaugeColor
+                track: alpha(thInk, 0.10)
+                animate value: spring(0.75, 220)
+              }
+              Column {
+                gap: 3
+                align: center
+                Text {
+                  text: "TODAY"
+                  font: mono
+                  fontSize: 9.5
+                  fontWeight: 700
+                  letterSpacing: 1.4
+                  color: inkMuted
+                  align: center
+                }
+                Text {
+                  text: fmtNum(todayScrolls)
+                  fontSize: 52
+                  fontWeight: 800
+                  letterSpacing: -1.5
+                  color: ink
+                  align: center
+                }
+                Text {
+                  text: overLimit ? "${fmtNum(abs(remaining))} over limit" : "${fmtNum(remaining)} left of ${fmtNum(goal)}"
+                  fontSize: 11.5
+                  color: inkSub
+                  align: center
+                }
+                Spacer { height: 2 }
+                Row {
+                  padding: [10, 3]
+                  radius: 10
+                  background: alpha(gaugeColor, 0.18)
+                  border: 1
+                  borderColor: alpha(gaugeColor, 0.38)
+                  align: center
+                  Text {
+                    text: overLimit ? "OVER · ${rawPct}%" : "${rawPct}%"
+                    font: mono
+                    fontSize: 10
+                    fontWeight: 700
+                    color: overLimit ? thBad : ink
+                    align: center
+                    maxLines: 1
+                  }
+                }
+              }
+            }
+
+            // 3 clean primary KPIs separated by subtle hairlines
+            Row {
+              fill: width
+              align: center
+              padding: [0, 2]
+
+              Column {
+                weight: 1
+                gap: 2
+                align: center
+                Text { text: todaySeconds > 0 ? fmtDuration(todaySeconds) : "0m"; fontSize: 18; fontWeight: 800; color: ink; align: center }
+                Text { text: "APP TIME"; font: mono; fontSize: 8.8; letterSpacing: 0.8; color: inkMuted; align: center }
+              }
+
+              Box { width: 1; height: 28; background: dividerCol }
+
+              Column {
+                weight: 1
+                gap: 2
+                align: center
+                Text { text: fmtNum(sessionScrolls); fontSize: 18; fontWeight: 800; color: ink; align: center }
+                Text { text: sessionSeconds >= 60 ? "SESSION · ${fmtDuration(sessionSeconds)}" : "SESSION"; font: mono; fontSize: 8.8; letterSpacing: 0.7; color: inkMuted; align: center; maxLines: 1 }
+              }
+
+              Box { width: 1; height: 28; background: dividerCol }
+
+              Column {
+                weight: 1
+                gap: 2
+                align: center
+                Text { text: "${pace}/m"; fontSize: 18; fontWeight: 800; color: ink; align: center }
+                Text { text: "PACE"; font: mono; fontSize: 8.8; letterSpacing: 0.8; color: inkMuted; align: center }
+              }
+            }
+
+            // Clean split proportion bar: Swipes vs Feed + Up/Down counts
+            Column {
+              fill: width
+              gap: 6
+              padding: [10, 10]
+              background: alpha(thInk, 0.04)
+              border: 1
+              borderColor: alpha(thInk, 0.07)
+              radius: 12 * corners
+
+              Canvas {
+                fill: width
+                height: 7
+                rect(0, 0, width, 7, radius: 3.5, fill: alpha(thInk, 0.12))
+                if todaySwipes + todayFeed > 0 {
+                  let sw = clamp(width * swipeRatio, 0, width)
+                  if todayFeed > 0 {
+                    rect(0, 0, width, 7, radius: 3.5, fill: thAlt)
+                  }
+                  if todaySwipes > 0 {
+                    rect(0, 0, max(7, sw), 7, radius: 3.5, fill: thAccent)
+                  }
+                }
+              }
+
+              Row {
+                fill: width
+                align: center
+                Row {
+                  weight: 1
+                  gap: 6
+                  align: center
+                  Box { size: 7; radius: 3.5; background: thAccent }
+                  Text { text: "Swipes ${fmtNum(todaySwipes)}"; font: mono; fontSize: 10; color: inkSub; maxLines: 1 }
+                  Box { size: 7; radius: 3.5; background: thAlt }
+                  Text { text: "Feed ${fmtNum(todayFeed)}"; font: mono; fontSize: 10; color: inkSub; maxLines: 1 }
+                }
+                Text { text: notifyEvery > 0 && running ? "nudge @${nextNudge} · ↓${todayDown} ↑${todayUp}" : "↑${todayUp}  ↓${todayDown}"; font: mono; fontSize: 9.8; color: inkMuted; maxLines: 1 }
+              }
+            }
+          }
+
+          // By App Today Card
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Row {
+              fill: width
+              align: center
+              Text { text: "BY APP TODAY"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted; weight: 1 }
+              Text {
+                text: "Manage ›"
+                fontSize: 11.5
+                fontWeight: 600
+                color: thAccent
+                onTap: {
+                  haptic("light")
+                  tab = "settings"
+                }
+              }
+            }
+
+            if len(appRows) == 0 {
+              Text {
+                text: "No tracked apps yet. Tap Manage to add one."
+                fontSize: 12
+                color: inkMuted
+                padding: [0, 6]
+              }
+            } else {
+              for r, idx in appRows key r.id {
+                let barFill = idx == 0 ? thAccent : (idx == 1 ? thAlt : thGood)
+                let barFrac = r.scrolls > 0 ? clamp(r.scrolls / maxAppScrolls, 0.04, 1) : 0
+                Row {
+                  fill: width
+                  gap: 11
+                  align: center
+                  padding: [8, 8]
+                  radius: 12 * corners
+                  background: !r.installed ? alpha(thBad, 0.06) : alpha(thInk, r.enabled ? 0.035 : 0.015)
+                  border: !r.installed ? 1 : 0
+                  borderColor: alpha(thBad, 0.24)
+                  opacity: r.enabled ? 1 : 0.48
+                  onTap: {
+                    if !r.installed {
+                      haptic("light")
+                      pickingMode = "replace"
+                      pickingId = r.id
+                      pickingName = r.name
+                      customPkg = r.package
+                      appQuery = ""
+                      pkgError = ""
+                      pickingApp = true
+                    } else {
+                      androidApp(r.package)
+                    }
+                  }
+
+                  AppGlyph { icon: r.icon; initial: r.initial; sz: 36; dimmed: !r.enabled || !r.installed }
+
+                  Column {
+                    weight: 1
+                    gap: 5
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 6
+                      Text { text: r.name; fontSize: 13.5; fontWeight: 700; color: ink; weight: 1; maxLines: 1 }
+                      if !r.installed {
+                        Row {
+                          padding: [7, 2]
+                          radius: 6 * corners
+                          background: alpha(thBad, 0.16)
+                          border: 1
+                          borderColor: alpha(thBad, 0.36)
+                          align: center
+                          Text { text: "not installed"; fontSize: 9; fontWeight: 700; color: thBad; maxLines: 1 }
+                        }
+                        Text { text: "Select ›"; fontSize: 10.5; fontWeight: 700; color: thAccent; maxLines: 1 }
+                      } else {
+                        Text {
+                          text: r.enabled ? "${fmtNum(r.scrolls)} · ${r.seconds > 0 ? fmtDuration(r.seconds) : '0m'}${todayScrolls > 0 && r.scrolls > 0 ? ' · ' + str(round(r.scrolls * 100 / todayScrolls)) + '%' : ''}" : "paused"
+                          font: mono
+                          fontSize: 10.5
+                          color: r.enabled ? inkSub : inkMuted
+                          maxLines: 1
+                        }
+                      }
+                    }
+                    if r.installed {
+                      Canvas {
+                        fill: width
+                        height: 5
+                        rect(0, 0, width, 5, radius: 2.5, fill: alpha(thInk, 0.10))
+                        if r.enabled && barFrac > 0 {
+                          rect(0, 0, max(5, width * barFrac), 5, radius: 2.5, fill: barFill)
+                        }
+                      }
+                    } else {
+                      Text { text: "${r.package} · tap to pick package"; fontSize: 9.8; color: inkMuted; maxLines: 1 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // =====================================================================
+        // TAB 2: TRENDS
+        // =====================================================================
+        else if tab == "trends" {
+
+          // 7-day summary strip
+          Row {
+            fill: width
+            align: center
+            padding: [6, 14]
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Column {
+              weight: 1
+              gap: 2
+              align: center
+              Text { text: fmtNum(weekTotal); fontSize: 20; fontWeight: 800; color: ink; align: center }
+              Text { text: "7-DAY TOTAL"; font: mono; fontSize: 8.8; letterSpacing: 0.7; color: inkMuted; align: center }
+            }
+
+            Box { width: 1; height: 30; background: dividerCol }
+
+            Column {
+              weight: 1
+              gap: 2
+              align: center
+              Text { text: fmtNum(weekAvg); fontSize: 20; fontWeight: 800; color: ink; align: center }
+              Text { text: "DAILY AVG"; font: mono; fontSize: 8.8; letterSpacing: 0.7; color: inkMuted; align: center }
+            }
+
+            Box { width: 1; height: 30; background: dividerCol }
+
+            Column {
+              weight: 1
+              gap: 2
+              align: center
+              Text { text: "${underGoalDays}/7"; fontSize: 20; fontWeight: 800; color: underGoalDays >= 5 ? thGood : (underGoalDays >= 3 ? thWarn : thBad); align: center }
+              Text { text: "UNDER LIMIT"; font: mono; fontSize: 8.8; letterSpacing: 0.7; color: inkMuted; align: center }
+            }
+          }
+
+          // Today by hour chart
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Row {
+              fill: width
+              align: center
+              Text { text: "TODAY BY HOUR"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted; weight: 1 }
+              Row {
+                padding: [8, 2]
+                radius: 8
+                background: alpha(thAccent, 0.16)
+                align: center
+                Text { text: hourPeak > 0 && peakHour >= 0 ? "peak ${fmtNum(hourPeak)} @ ${peakHour}h" : "peak 0"; font: mono; fontSize: 9.8; fontWeight: 700; color: thAccent; maxLines: 1 }
+              }
+            }
+
+            Canvas {
+              fill: width
+              height: 132
+              let yW = 26
+              let padT = 8
+              let padB = 20
+              let chartW = width - yW
+              let chartH = height - padT - padB
+              let baseY = height - padB
+              let step = chartW / 24
+              let barW = max(3.5, step - 3.2)
+
+              // Y-axis even ticks + subtle gridlines
+              for tIdx in [0, 1, 2] {
+                let frac = tIdx / 2.0
+                let gy = baseY - frac * chartH
+                let val = round(frac * hourTop)
+                line(yW, gy, width, gy, stroke: alpha(thInk, tIdx == 0 ? 0.16 : 0.08), width: 1)
+                text("${val}", yW - 5, gy + 3, size: 9, color: inkMuted, align: "end")
+              }
+
+              for i in range(24) {
+                let v = int(hourly[i] ?? 0)
+                let h = v > 0 ? max(5, (v / hourTop) * chartH) : 2
+                let x = yW + i * step + (step - barW) / 2
+                let y = baseY - h
+                let isNow = i == curHour
+                let col = isNow ? thAccent : (v > 0 ? alpha(thAccent, 0.56) : alpha(thInk, 0.09))
+                rect(x, y, barW, h, fill: col, radius: 2.5)
+                if isNow {
+                  circle(x + barW / 2, max(padT, y - 5), 2.5, fill: thAccent)
+                  if v > 0 {
+                    text("${v}", x + barW / 2, max(padT, y - 14), size: 8.5, bold: true, color: ink, align: "center")
+                  }
+                }
+              }
+
+              for hr in [0, 6, 12, 18, 23] {
+                let tx = yW + hr * step + step / 2
+                let am = hr == 0 ? "start" : (hr == 23 ? "end" : "center")
+                text("${hr}h", hr == 0 ? yW : (hr == 23 ? width : tx), height - 6, size: 9.5, color: hr == curHour ? ink : inkMuted, align: am)
+              }
+            }
+          }
+
+          // Last 7 days chart
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Row {
+              fill: width
+              align: center
+              Text { text: "LAST 7 DAYS"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted; weight: 1 }
+              Text { text: "${underGoalDays}/7 under · ${fmtNum(totalScrolls)} total"; font: mono; fontSize: 9.8; color: inkMuted }
+            }
+
+            Canvas {
+              fill: width
+              height: 152
+              let yW = 28
+              let padR = 6
+              let padT = 16
+              let padB = 22
+              let chartW = width - yW - padR
+              let chartH = height - padT - padB
+              let baseY = height - padB
+              let step = chartW / 7
+              let barW = min(28, max(12, step * 0.54))
+
+              // Y-axis ticks
+              for tIdx in [0, 1, 2] {
+                let frac = tIdx / 2.0
+                let gy = baseY - frac * chartH
+                let val = round(frac * dayTop)
+                line(yW, gy, width - padR, gy, stroke: alpha(thInk, tIdx == 0 ? 0.16 : 0.08), width: 1)
+                text("${val}", yW - 5, gy + 3, size: 9, color: inkMuted, align: "end")
+              }
+
+              // Dashed limit line
+              let goalY = baseY - clamp(goal / dayTop, 0, 1) * chartH
+              for dIdx in range(18) {
+                let dx0 = yW + (dIdx / 18.0) * chartW
+                let dx1 = min(width - padR, dx0 + chartW / 32.0)
+                line(dx0, goalY, dx1, goalY, stroke: alpha(thWarn, 0.72), width: 1.2)
+              }
+              text("CAP ${goal}", width - padR, max(10, goalY - 5), size: 8.5, color: alpha(thInk, 0.72), align: "end")
+
+              for d, i in weekDays {
+                let h = d.scrolls > 0 ? max(5, (d.scrolls / dayTop) * chartH) : 3
+                let cx = yW + i * step + step / 2
+                let x = cx - barW / 2
+                let y = baseY - h
+                let over = d.scrolls >= goal
+                let col = over ? thBad : (d.today ? thAccent : (d.scrolls > 0 ? alpha(thAccent, 0.48) : alpha(thInk, 0.10)))
+                rect(x, y, barW, h, fill: col, radius: 5)
+                if d.scrolls > 0 {
+                  text("${d.scrolls}", cx, y - 6, size: 9.2, bold: d.today || over, color: over ? thBad : (d.today ? ink : inkSub), align: "center")
+                }
+                text(d.label, cx, height - 6, size: 10, bold: d.today, color: d.today ? ink : inkMuted, align: "center")
+              }
+            }
+          }
+
+          // Scroll breakdown card
+          Column {
+            fill: width
+            gap: 12
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Text { text: "SCROLL MIX TODAY"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted }
+
+            Column {
+              fill: width
+              gap: 5
+              Row {
+                fill: width
+                align: center
+                Text { text: "Swipes vs Feed"; fontSize: 12.5; fontWeight: 600; color: ink; weight: 1 }
+                Text { text: todaySwipes + todayFeed > 0 ? "${todaySwipes} (${swipePct}%) · ${todayFeed} (${feedPct}%)" : "0 · 0"; font: mono; fontSize: 10; color: inkSub }
+              }
+              Canvas {
+                fill: width
+                height: 8
+                rect(0, 0, width, 8, radius: 4, fill: alpha(thInk, 0.10))
+                if todaySwipes + todayFeed > 0 {
+                  if todayFeed > 0 { rect(0, 0, width, 8, radius: 4, fill: thAlt) }
+                  if todaySwipes > 0 { rect(0, 0, max(8, width * swipeRatio), 8, radius: 4, fill: thAccent) }
+                }
+              }
+            }
+
+            Column {
+              fill: width
+              gap: 5
+              Row {
+                fill: width
+                align: center
+                Text { text: "Down vs Up"; fontSize: 12.5; fontWeight: 600; color: ink; weight: 1 }
+                Text { text: todayDown + todayUp > 0 ? "↓${todayDown} (${downPct}%) · ↑${todayUp} (${upPct}%)" : "↓0 · ↑0"; font: mono; fontSize: 10; color: inkSub }
+              }
+              Canvas {
+                fill: width
+                height: 8
+                rect(0, 0, width, 8, radius: 4, fill: alpha(thInk, 0.10))
+                if todayDown + todayUp > 0 {
+                  if todayUp > 0 { rect(0, 0, width, 8, radius: 4, fill: thAlt) }
+                  if todayDown > 0 { rect(0, 0, max(8, width * downRatio), 8, radius: 4, fill: alpha(thAccent, 0.78)) }
+                }
+              }
+            }
+          }
+        }
+
+        // =====================================================================
+        // TAB 3: SETTINGS
+        // =====================================================================
+        else {
+
+          // Custom Theme Selector Card
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Text { text: "APP THEME"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted }
+
+            Row {
+              fill: width
+              gap: 7
+              for th in THEMES key th.id {
+                let active = appTheme == th.id
+                Column {
+                  weight: 1
+                  gap: 6
+                  padding: [6, 8]
+                  radius: 11 * corners
+                  background: active ? alpha(thAccent, 0.14) : chipBg
+                  border: active ? 1.5 : 1
+                  borderColor: active ? thAccent : chipBorder
+                  align: center
+                  onTap: {
+                    haptic("light")
+                    appTheme = th.id
+                  }
+                  Row {
+                    gap: 4
+                    align: center
+                    justify: center
+                    padding: [7, 5]
+                    radius: 8
+                    background: th.bg
+                    border: 1
+                    borderColor: alpha(thInk, 0.14)
+                    Box { size: 9; radius: 4.5; background: th.acc }
+                    Box { size: 9; radius: 4.5; background: th.alt }
+                  }
+                  Text {
+                    text: th.name
+                    fontSize: 10
+                    fontWeight: active ? 700 : 600
+                    color: active ? thAccent : inkSub
+                    align: center
+                    maxLines: 1
+                  }
+                }
+              }
+            }
+          }
+
+          // Tracker control card
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Box { size: 8; radius: 4; background: statusColor }
+              Text { text: statusShort; fontSize: 13; fontWeight: 700; color: ink; weight: 1 }
+            }
+
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                padding: [12, 10]
+                radius: 10 * corners
+                background: running ? alpha(thBad, 0.16) : thAccent
+                border: 1
+                borderColor: running ? alpha(thBad, 0.45) : thAccent
+                align: center
+                onTap: {
+                  haptic("light")
+                  if running {
+                    run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} stop")
+                  } else {
+                    run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} start")
+                  }
+                }
+                Text {
+                  text: running ? "Stop tracker" : "Start tracker"
+                  fontSize: 12.5
+                  fontWeight: 700
+                  color: running ? thBad : thOnAccent
+                  align: center
+                }
+              }
+              Box {
+                weight: 1
+                padding: [12, 10]
+                radius: 10 * corners
+                background: chipBg
+                border: 1
+                borderColor: chipBorder
+                align: center
+                onTap: {
+                  haptic("light")
+                  if noPerm {
+                    launcher("settings")
+                  } else {
+                    terminal("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} run", "Doomscroll")
+                  }
+                }
+                Text {
+                  text: noPerm ? "Open settings" : "Run in terminal"
+                  fontSize: 12.5
+                  fontWeight: 600
+                  color: ink
+                  align: center
+                }
+              }
+            }
+          }
+
+          // Limits & Polling Card
+          Column {
+            fill: width
+            gap: 12
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Text { text: "LIMITS & POLLING"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted }
+
+            Column {
+              fill: width
+              gap: 4
+              Row {
+                fill: width
+                align: center
+                Text { text: "Daily limit"; fontSize: 13; fontWeight: 600; color: ink; weight: 1 }
+                Row {
+                  padding: [8, 2]
+                  radius: 7
+                  background: alpha(thAccent, 0.16)
+                  align: center
+                  Text { text: "${goal} scrolls"; font: mono; fontSize: 11; fontWeight: 700; color: thAccent; maxLines: 1 }
+                }
+              }
+              Slider {
+                value: goal
+                min: 20
+                max: 500
+                step: 10
+                color: thAccent
+                track: alpha(thInk, 0.12)
+                onChange: run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-goal ${sh(int(value))}")
+              }
+            }
+
+            Box { fill: width; height: 1; background: dividerCol }
+
+            Row {
+              fill: width
+              align: center
+              gap: 6
+              Text { text: "Poll interval"; fontSize: 13; fontWeight: 600; color: ink; weight: 1 }
+              for iv in intervals {
+                let active = abs(pollInterval - iv) < 0.05
+                Row {
+                  padding: [9, 6]
+                  radius: 8 * corners
+                  background: active ? thAccent : chipBg
+                  border: 1
+                  borderColor: active ? thAccent : chipBorder
+                  align: center
+                  onTap: {
+                    haptic("light")
+                    run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-interval ${sh(iv)}")
+                  }
+                  Text {
+                    text: "${fixed(iv, 1)}s"
+                    font: mono
+                    fontSize: 10.5
+                    fontWeight: 700
+                    color: active ? thOnAccent : inkSub
+                    maxLines: 1
+                  }
+                }
+              }
+            }
+
+            Box { fill: width; height: 1; background: dividerCol }
+
+            Row {
+              fill: width
+              align: center
+              gap: 10
+              onTap: {
+                haptic("light")
+                run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-notify ${sh(notifyGoal ? 'off' : 'on')}")
+              }
+              Column {
+                weight: 1
+                gap: 1
+                Text { text: "Goal alert"; fontSize: 13; fontWeight: 600; color: ink }
+                Text { text: "Send a notification when you hit your limit"; fontSize: 10.5; color: inkMuted }
+              }
+              SwitchPill { on: notifyGoal }
+            }
+
+            Box { fill: width; height: 1; background: dividerCol }
+
+            Column {
+              fill: width
+              gap: 6
+              Row {
+                fill: width
+                align: center
+                gap: 6
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text { text: "Live nudge alert"; fontSize: 13; fontWeight: 600; color: ink }
+                  Text { text: notifyEvery > 0 ? "Notify every ${notifyEvery} scrolls in tracked apps" : "Off — only alert at daily limit"; fontSize: 10.2; color: inkMuted }
+                }
+                for n in notifyChoices {
+                  let active = notifyEvery == n
+                  Row {
+                    padding: [9, 6]
+                    radius: 8 * corners
+                    background: active ? thAccent : chipBg
+                    border: 1
+                    borderColor: active ? thAccent : chipBorder
+                    align: center
+                    onTap: {
+                      haptic("light")
+                      run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} set-notify-every ${sh(n)}")
+                    }
+                    Text {
+                      text: n == 0 ? "Off" : "${n}"
+                      font: mono
+                      fontSize: 10.5
+                      fontWeight: 700
+                      color: active ? thOnAccent : inkSub
+                      maxLines: 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Tracked Apps Card
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Row {
+              fill: width
+              align: center
+              Text { text: "TRACKED APPS"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted; weight: 1 }
+              Row {
+                padding: [10, 5]
+                radius: 8 * corners
+                background: thAccent
+                align: center
+                onTap: {
+                  haptic("light")
+                  pickingMode = "add"
+                  pickingId = ""
+                  pickingName = ""
+                  customPkg = ""
+                  appQuery = ""
+                  pkgError = ""
+                  pickingApp = true
+                }
+                Text { text: "+ Add app"; fontSize: 11; fontWeight: 700; color: thOnAccent; maxLines: 1 }
+              }
+            }
+
+            if missingCount > 0 {
+              Row {
+                fill: width
+                padding: [10, 7]
+                radius: 9 * corners
+                background: alpha(thBad, 0.10)
+                border: 1
+                borderColor: alpha(thBad, 0.28)
+                align: center
+                gap: 6
+                Text {
+                  text: "${missingCount} tracked ${missingCount == 1 ? 'app is' : 'apps are'} not installed — tap Select to pick a package."
+                  fontSize: 10.2
+                  color: inkSub
+                  weight: 1
+                  maxLines: 2
+                }
+              }
+            }
+
+            for r in appRows key r.id {
+              Column {
+                fill: width
+                gap: 7
+                padding: [8, 8]
+                radius: 12 * corners
+                background: !r.installed ? alpha(thBad, 0.06) : alpha(thInk, 0.035)
+                border: 1
+                borderColor: !r.installed ? alpha(thBad, 0.28) : alpha(thInk, 0.07)
+
+                Row {
+                  fill: width
+                  gap: 9
+                  align: center
+
+                  AppGlyph { icon: r.icon; initial: r.initial; sz: 34; dimmed: !r.enabled || !r.installed }
+
+                  Column {
+                    weight: 1
+                    gap: 1
+                    opacity: r.enabled ? 1 : 0.48
+                    Row {
+                      gap: 6
+                      align: center
+                      Text { text: r.name; fontSize: 13; fontWeight: 700; color: ink; maxLines: 1 }
+                      if !r.installed {
+                        Row {
+                          padding: [6, 1.5]
+                          radius: 5 * corners
+                          background: alpha(thBad, 0.18)
+                          align: center
+                          Text { text: "not installed"; fontSize: 8.5; fontWeight: 700; color: thBad; maxLines: 1 }
+                        }
+                      }
+                    }
+                    Text { text: r.package; fontSize: 10; color: inkMuted; maxLines: 1 }
+                  }
+
+                  Box {
+                    width: 40
+                    height: 22
+                    onTap: {
+                      haptic("light")
+                      run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} toggle-app ${sh(r.id)} ${sh(r.enabled ? 'off' : 'on')}")
+                    }
+                    SwitchPill { on: r.enabled }
+                  }
+
+                  if r.installed {
+                    Box {
+                      width: 28
+                      height: 28
+                      radius: 8 * corners
+                      background: chipBg
+                      border: 1
+                      borderColor: chipBorder
+                      align: center
+                      onTap: {
+                        haptic("light")
+                        pickingMode = "replace"
+                        pickingId = r.id
+                        pickingName = r.name
+                        customPkg = r.package
+                        appQuery = ""
+                        pkgError = ""
+                        pickingApp = true
+                      }
+                      SwapIcon { ic: inkSub }
+                    }
+                  }
+
+                  Box {
+                    width: 28
+                    height: 28
+                    radius: 8 * corners
+                    background: chipBg
+                    border: 1
+                    borderColor: chipBorder
+                    align: center
+                    onTap: {
+                      haptic("light")
+                      run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} remove-app ${sh(r.id)}")
+                    }
+                    CloseIcon { ic: inkMuted }
+                  }
+                }
+
+                if !r.installed {
+                  Row {
+                    fill: width
+                    padding: [10, 6]
+                    radius: 8 * corners
+                    background: alpha(thAccent, 0.18)
+                    border: 1
+                    borderColor: alpha(thAccent, 0.45)
+                    justify: center
+                    align: center
+                    onTap: {
+                      haptic("light")
+                      pickingMode = "replace"
+                      pickingId = r.id
+                      pickingName = r.name
+                      customPkg = r.package
+                      appQuery = ""
+                      pkgError = ""
+                      pickingApp = true
+                    }
+                    Text { text: "Select installed package"; fontSize: 11; fontWeight: 700; color: thAccent; maxLines: 1 }
+                  }
+                }
+              }
+            }
+
+            Text {
+              text: "Each slot matches one exact package name (modded clones like InsAiku or ReVanced track separately). Doomscroll always ignores itself."
+              fontSize: 10.5
+              color: inkMuted
+              maxLines: 3
+            }
+          }
+
+          // Collapsible Diagnostics & Data Card
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            background: cardBg
+            border: 1
+            borderColor: cardBorder
+            radius: 16 * corners
+
+            Row {
+              fill: width
+              align: center
+              onTap: {
+                haptic("light")
+                showDiag = !showDiag
+              }
+              Text { text: "DIAGNOSTICS"; fontSize: 10; fontWeight: 700; letterSpacing: 1.0; color: inkMuted; weight: 1 }
+              Text { text: showDiag ? "Hide ▴" : "${pollMode} · ${fmtNum(checks)} checks ▾"; font: mono; fontSize: 9.8; color: inkSub }
+            }
+
+            if showDiag {
+              Column {
+                fill: width
+                gap: 8
+                Row {
+                  fill: width
+                  Text { text: "Tracker version"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text { text: "v${trackerVer}"; font: mono; fontSize: 11; color: trackerOutdated ? thWarn : ink }
+                }
+                Box { fill: width; height: 1; background: dividerCol }
+                Row {
+                  fill: width
+                  Text { text: "Poll mode"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text { text: pollMode == "locked" ? "locked (60s pause)" : pollMode; font: mono; fontSize: 11; color: pollMode == "active" ? thAccent : (pollMode == "locked" ? thWarn : ink) }
+                }
+                Box { fill: width; height: 1; background: dividerCol }
+                Row {
+                  fill: width
+                  Text { text: "Last scroll"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text {
+                    text: lastEventAt > 0 ? "${lastEventApp != '' ? lastEventApp + ' · ' : ''}${eventName} · ${fmtAgo(lastEventAt, now)}" : "none yet"
+                    font: mono
+                    fontSize: 11
+                    color: ink
+                    maxLines: 1
+                  }
+                }
+                Box { fill: width; height: 1; background: dividerCol }
+                Row {
+                  fill: width
+                  Text { text: "Screen checks"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text { text: fmtNum(checks); font: mono; fontSize: 11; color: ink }
+                }
+                Box { fill: width; height: 1; background: dividerCol }
+                Row {
+                  fill: width
+                  Text { text: "Last app seen"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text { text: lastApp != "" ? lastApp : "—"; font: mono; fontSize: 11; color: ink; maxLines: 1 }
+                }
+                Box { fill: width; height: 1; background: dividerCol }
+                Row {
+                  fill: width
+                  Text { text: "Last poll"; fontSize: 12; color: inkMuted; weight: 1 }
+                  Text { text: lastPollAt > 0 ? fmtAgo(lastPollAt, now) : "never"; font: mono; fontSize: 11; color: ink }
+                }
+
+                Spacer { height: 2 }
+              }
+            }
+
+            Box {
+              fill: width
+              padding: [10, 10]
+              radius: 10 * corners
+              background: confirmReset ? alpha(thBad, 0.20) : chipBg
+              border: 1
+              borderColor: confirmReset ? thBad : chipBorder
+              align: center
+              onTap: {
+                haptic("medium")
+                if confirmReset {
+                  confirmReset = false
+                  run("python3 -c ${sh(pyRunner)} ${sh(trackerPy)} reset-today")
+                } else {
+                  confirmReset = true
+                }
+              }
+              Text {
+                text: confirmReset ? "Tap again to reset today's counts" : "Reset today"
+                fontSize: 12
+                fontWeight: 600
+                color: confirmReset ? thBad : inkSub
+                align: center
+              }
+            }
+          }
+
+          Text {
+            text: "Scrolls are estimated by polling omalauncher screen for viewport shifts and swipes. On-screen text is hashed in memory only and never saved to disk."
+            fontSize: 10.5
+            color: inkMuted
+            maxLines: 4
+            padding: [4, 2]
+          }
+        }
+
+        Spacer { height: screenInset + 16 }
+      }
+    }
+  }
+  }
+}
