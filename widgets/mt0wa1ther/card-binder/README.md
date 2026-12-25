@@ -52,18 +52,17 @@ falls back to its first card. Adding the same card again just selects it instead
    - `https://api.tcgdex.net/v2/en/cards?name=<query>` searches cards by name.
 2. Only the fixed TCGdex host and paths go into `http(...)` URLs; card IDs and search text are
    passed through `enc()`. No other website is scraped or called.
-3. Card pictures are the TCGdex assets (`assets.tcgdex.net/.../high.webp` and `.../low.webp`),
-   resized and cached through wsrv.nl.
+3. Card pictures are the TCGdex assets (`assets.tcgdex.net/.../high.webp` and `.../low.webp`).
 4. Prices are the Cardmarket average from TCGdex `pricing` (falling back to trend or low); totals
    and averages use the already loaded cards of the group.
-5. Card pages are fetched every 15 minutes with a 15 second timeout while the home page is
+5. Card pages are fetched every 6 hours with a 15 second timeout while the home page is
    visible. The search request runs only when a query is submitted, and rotation is entirely local.
 
 ## Privacy and permissions
 
 - No shell commands and no packages: nothing is installed or run on the Arch system.
 - Network access through the launcher's `http(...)` source: only `api.tcgdex.net` for card data
-  and search, and `wsrv.nl` for TCGdex card pictures.
+  and search, and `assets.tcgdex.net` for the card pictures.
 - No tokens, personal paths, locations, usernames, list IDs or card IDs are hard-coded in
   `widget.owl`; saved groups and card IDs stay in the launcher's persisted state on the phone.
 - TCGdex is an open card database; this widget is unofficial and not affiliated with The Pokemon
@@ -104,13 +103,13 @@ TCGdex; это написано и в экране виджета.
 `https://api.tcgdex.net/v2/en/cards/<ID>` для карты и
 `https://api.tcgdex.net/v2/en/cards?name=<запрос>` для поиска. В URL подставляются только
 фиксированные хосты и пути, ID и текст запроса передаются через `enc()`. Картинки — ассеты TCGdex
-через wsrv.nl (high.webp и low.webp). Цены — средняя Cardmarket из `pricing` TCGdex (с запасным
-вариантом trend или low). Карты обновляются раз в 15 минут, пока страница видна; поиск идёт
+(high.webp и low.webp). Цены — средняя Cardmarket из `pricing` TCGdex (с запасным
+вариантом trend или low). Карты обновляются раз в 6 часов, пока страница видна; поиск идёт
 только по нажатию кнопки, автопереключение полностью локальное и не делает новых запросов.
 Другие сайты не читаются.
 
 **Приватность:** виджет не запускает команд оболочки и не требует пакетов Arch. Сеть используется
-только для api.tcgdex.net (данные и поиск) и wsrv.nl (картинки TCGdex). В файле нет токенов,
+только для api.tcgdex.net (данные и поиск) и assets.tcgdex.net (картинки TCGdex). В файле нет токенов,
 путей, местоположения, имён пользователей, ID списков и карт — сохранённые группы и ID карт
 хранятся в состоянии лаунчера на телефоне. Виджет неофициальный и не связан с The Pokemon
 Company, Nintendo, Creatures Inc. и GAME FREAK Inc.
