@@ -1,0 +1,368 @@
+widget "antigravity" {
+  size: 2x2
+  minSize: 2x2
+  meta {
+    description: "Antigravity model quota remaining and reset countdown"
+    version: "1.0"
+    license: "MIT"
+    category: "dev"
+    owl: 17
+  }
+
+  requires { pacman: ["jq", "curl"] }
+
+  strings {
+    en {
+      title: "antigravity"
+      quota: "quota"
+      loading: "loading…"
+      notLoggedIn: "sign in to agy"
+      unavailable: "unavailable"
+      resetAt: t => "resets ${t}"
+      countdown: (h, m) => h > 0 ? "in ${h}h ${m}m" : "in ${m}m"
+      ready: "reset ready"
+      account: "account"
+      pools: "quota pools"
+      models: "models"
+      updated: d => "updated ${d}"
+      refresh: "refresh"
+      close: "close"
+      empty: "no active models"
+    }
+    ru {
+      title: "antigravity"
+      quota: "квота"
+      loading: "загрузка…"
+      notLoggedIn: "войдите в agy"
+      unavailable: "нет данных"
+      resetAt: t => "сброс в ${t}"
+      countdown: (h, m) => h > 0 ? "через ${h}ч ${m}м" : "через ${m}м"
+      ready: "квота сброшена"
+      account: "аккаунт"
+      pools: "пулы квот"
+      models: "модели"
+      updated: d => "обновлено ${d}"
+      refresh: "обновить"
+      close: "закрыть"
+      empty: "нет активных моделей"
+    }
+  }
+
+  source now = clock every 30s
+
+  source q = cmd("""
+    tf="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    if [ ! -f "$tf" ]; then
+      echo '{"error":"not_logged_in"}'
+      exit 0
+    fi
+    fetch_models() {
+      local tok
+      tok=$(jq -r '.token.access_token // empty' "$tf")
+      [ -z "$tok" ] && return 1
+      curl -sS --max-time 10 -w '\n%{http_code}' -X POST \
+        'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels' \
+        -H "Authorization: Bearer $tok" \
+        -H 'Content-Type: application/json' \
+        -H 'User-Agent: antigravity/1.5.22 linux/arm64' \
+        -d '{}'
+    }
+    resp=$(fetch_models)
+    code=$(printf '%s\n' "$resp" | tail -n1)
+    body=$(printf '%s\n' "$resp" | sed '$d')
+    if [ "$code" = "401" ] || [ -z "$body" ]; then
+      agy models >/dev/null 2>&1 || true
+      resp=$(fetch_models)
+      code=$(printf '%s\n' "$resp" | tail -n1)
+      body=$(printf '%s\n' "$resp" | sed '$d')
+    fi
+    if [ "$code" != "200" ]; then
+      err=$(printf '%s' "$body" | jq -r '.error.message // empty' 2>/dev/null)
+      jq -nc --arg code "$code" --arg err "$err" '{error: "http_error", code: ($code | tonumber? // 0), message: $err}'
+      exit 0
+    fi
+    meta=$(jq -c '{email: .id_token_email, auth: .auth_method}' "$tf")
+    printf '%s' "$body" | jq -c --argjson meta "$meta" --argjson now "$(date +%s)" '
+      (.models // {} | to_entries
+        | map(select(.value.disabled != true and (.key | startswith("tab_") | not) and .value.quotaInfo != null))
+        | map({
+            id: .key,
+            name: (if (.value.displayName // "") != "" then .value.displayName else .key end),
+            provider: (.value.modelProvider // "MODEL_PROVIDER_GOOGLE"),
+            remaining: (.value.quotaInfo.remainingFraction // 0),
+            pct: (((.value.quotaInfo.remainingFraction // 0) * 1000 | round) / 10),
+            resetTime: .value.quotaInfo.resetTime,
+            recommended: (.value.recommended // false)
+          })
+        | sort_by(.remaining, .id)
+      ) as $active
+      | ($active | first) as $lowest
+      | ($active | group_by([.provider, (.resetTime // ""), (.remaining | tostring)])
+          | map({
+              id: ((.[0].provider | sub("^MODEL_PROVIDER_"; "") | ascii_downcase) + ":" + (.[0].resetTime // "none")),
+              provider: (.[0].provider | sub("^MODEL_PROVIDER_"; "") | ascii_downcase),
+              remaining: .[0].remaining,
+              pct: ((.[0].remaining * 1000 | round) / 10),
+              resetTime: .[0].resetTime,
+              models: (map(.name) | unique)
+            })
+          | sort_by(.remaining)
+        ) as $pools
+      | {
+          email: $meta.email,
+          auth: $meta.auth,
+          fetchedAt: $now,
+          remaining: ($lowest.remaining // null),
+          pct: (if $lowest then (($lowest.remaining * 1000 | round) / 10) else null end),
+          resetTime: $lowest.resetTime,
+          pools: $pools,
+          models: $active
+        }
+    '
+  """) every 2m json timeout 20s status
+
+  let d = q.out
+  let errKind = q == null ? null : !q.ok ? "cmd_error" : d.error
+  let pct = errKind == null ? d.pct : null
+  let resetSec = errKind == null && d.resetTime != null ? parseTime(d.resetTime) : null
+  let secsLeft = resetSec != null ? max(0, resetSec - now) : null
+  let leftH = secsLeft != null ? floor(secsLeft / 3600) : 0
+  let leftM = secsLeft != null ? floor((secsLeft % 3600) / 60) : 0
+  let quotaColor = pct == null ? muted : pct <= 15 ? red : pct <= 40 ? yellow : green
+  let compact = (tileHeight ?? 999) < 170
+  let ringSize = compact ? 64 : 78
+
+  onTap: screen()
+
+  Column {
+    gap: 4
+    fill: true
+
+    Row {
+      fill: width
+      gap: 6
+      align: center
+      Text { text: str.title; style: muted; weight: 1; maxLines: 1 }
+      if pct != null {
+        Text { text: str.quota; style: small; color: muted }
+      }
+    }
+
+    if q == null {
+      Box {
+        weight: 1
+        fill: width
+        align: center
+        Text { text: str.loading; style: small; color: muted }
+      }
+    } else if errKind != null {
+      Box {
+        weight: 1
+        fill: width
+        align: center
+        Text {
+          text: errKind == "not_logged_in" ? str.notLoggedIn : str.unavailable
+          style: small
+          color: red
+          align: center
+          maxLines: 2
+        }
+      }
+    } else {
+      Box {
+        weight: 1
+        fill: width
+        align: center
+        Box {
+          size: ringSize
+          align: center
+          Ring {
+            value: pct ?? 0
+            max: 100
+            size: ringSize
+            thickness: compact ? 6 : 7
+            color: quotaColor
+            animate value: spring()
+          }
+          Text {
+            text: pct == null ? "…" : "${round(pct)}%"
+            fontSize: compact ? 15 : 18
+            bold: true
+            color: quotaColor
+            align: center
+          }
+        }
+      }
+
+      if resetSec != null {
+        Column {
+          gap: 0
+          fill: width
+          align: center
+          Text {
+            text: secsLeft > 0 ? str.countdown(leftH, leftM) : str.ready
+            style: small
+            color: foreground
+            align: center
+            maxLines: 1
+          }
+          if !compact {
+            Text {
+              text: str.resetAt(fmtTime(resetSec, "HH:mm"))
+              style: small
+              color: muted
+              align: center
+              maxLines: 1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  screen {
+    title: "Antigravity"
+    Column {
+      scroll: true
+      onPull: refresh()
+      gap: 14
+      padding: [16, 12]
+
+      if q == null {
+        Text { text: str.loading; color: muted }
+      } else if errKind != null {
+        Column {
+          gap: 8
+          padding: 14
+          background: surface
+          radius: 8 * corners
+          Text { text: errKind == "not_logged_in" ? str.notLoggedIn : str.unavailable; style: title; color: red }
+          if d.message != null && d.message != "" {
+            Text { text: d.message; style: small; color: muted }
+          }
+          if q.err != null && q.err != "" {
+            Text { text: q.err; style: small; color: muted }
+          }
+        }
+      } else {
+        Row {
+          gap: 16
+          padding: 14
+          fill: width
+          align: center
+          background: surface
+          radius: 8 * corners
+          Box {
+            size: 84
+            align: center
+            Ring {
+              value: pct ?? 0
+              max: 100
+              size: 84
+              thickness: 8
+              color: quotaColor
+              animate value: spring()
+            }
+            Text {
+              text: pct == null ? "…" : "${fixed(pct, 1)}%"
+              fontSize: 16
+              bold: true
+              color: quotaColor
+              align: center
+            }
+          }
+          Column {
+            weight: 1
+            gap: 3
+            Text { text: str.quota; style: muted }
+            if resetSec != null {
+              Text {
+                text: secsLeft > 0 ? str.countdown(leftH, leftM) : str.ready
+                style: title
+                color: foreground
+              }
+              Text {
+                text: str.resetAt(fmtTime(resetSec, "HH:mm"))
+                style: small
+                color: muted
+              }
+            }
+            if d.email != null {
+              Text { text: d.email; style: small; color: muted; maxLines: 1 }
+            }
+            if d.fetchedAt != null {
+              Text { text: str.updated(fmtAgo(d.fetchedAt, now)); style: small; color: muted }
+            }
+          }
+        }
+
+        if len(d.pools ?? []) > 0 {
+          Column {
+            gap: 8
+            fill: width
+            Text { text: str.pools; style: label; color: muted }
+            for p in d.pools key p.id {
+              let pColor = p.pct <= 15 ? red : p.pct <= 40 ? yellow : green
+              let pReset = p.resetTime != null ? parseTime(p.resetTime) : null
+              Column {
+                gap: 6
+                padding: 12
+                fill: width
+                background: surface
+                radius: 8 * corners
+                Row {
+                  fill: width
+                  align: center
+                  Text { text: p.provider; bold: true; weight: 1 }
+                  Text { text: "${fixed(p.pct, 1)}%"; bold: true; color: pColor }
+                }
+                Progress { value: p.pct; max: 100; color: pColor }
+                if pReset != null {
+                  Text { text: str.resetAt(fmtTime(pReset, "HH:mm")); style: small; color: muted }
+                }
+                Text { text: join(p.models, ", "); style: small; color: muted; maxLines: 3 }
+              }
+            }
+          }
+        }
+
+        if len(d.models ?? []) > 0 {
+          Column {
+            gap: 6
+            fill: width
+            Text { text: str.models; style: label; color: muted }
+            for m in d.models key m.id {
+              let mColor = m.pct <= 15 ? red : m.pct <= 40 ? yellow : green
+              Row {
+                gap: 10
+                padding: [12, 10]
+                fill: width
+                align: center
+                background: surface
+                radius: 8 * corners
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text { text: m.name; maxLines: 1 }
+                  if m.name != m.id {
+                    Text { text: m.id; style: small; color: muted; maxLines: 1 }
+                  }
+                }
+                Text { text: "${fixed(m.pct, 1)}%"; bold: true; color: mColor }
+              }
+            }
+          }
+        } else {
+          Text { text: str.empty; color: muted }
+        }
+      }
+
+      Row {
+        gap: 10
+        fill: width
+        Button { text: str.refresh; weight: 1; onTap: refresh() }
+        Button { text: str.close; color: muted; weight: 1; onTap: close() }
+      }
+    }
+  }
+}
