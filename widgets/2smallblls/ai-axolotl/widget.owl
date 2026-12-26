@@ -45,7 +45,7 @@ widget "ai axolotl" {
   // "" follows the phone's language; "en" or "ru" is picked on the screen
   state pick = "" persist
   let ru = (pick == "" ? lang() : pick) == "ru"
-  let tx_ = ru ? {
+  let words = ru ? {
     full: "полный бак", d: "д", h: "ч", m: "м", empty: "бак пуст, ждём", t3: "на грани...", t2: "нужно срочно!", t1: "скоро будет плохо",
     outAt: "кончится в ", noWeek: "на неделю не хватит", ok: "хватит до сброса", stale1: "данные ", stale2: " назад",
     left5: "ОСТАЛОСЬ · 5 Ч", spent: "потрачено ", week: "НЕДЕЛЯ", title: "топливо claude", poke: "нажми на аксолотля",
@@ -62,6 +62,13 @@ widget "ai axolotl" {
     faster: "ahead of pace", spare: "to spare", left: "left", day: "last 24 hours", ago: "24h ago", now: "now",
     legend: "Blue is the session, pink the week. The chart fills while the widget is on screen.", updated: "updated ", refresh: "refresh", lang: "language"
   }
+  let tx_ = u.agent != "copilot" ? words : merge(words, ru ? {
+    left5: "ОСТАЛОСЬ · МЕСЯЦ", toLast: "чтобы хватило до сброса", week: "ЕЩЁ", sess: "осталось в этом месяце · потрачено ", reset: "сброс квоты", weekLeft: "вторая квота, осталось",
+    legend: "голубая — основная квота, розовая — вторая."
+  } : {
+    left5: "LEFT · MONTH", toLast: "to last till reset", week: "ALSO", sess: "left this month · used ", reset: "quota reset", weekLeft: "second quota, left",
+    legend: "Blue is the main quota, pink the second one."
+  })
   state jump = 0
   state pokes = 0
   // the preview slider on the screen: a pretend level for a few seconds
@@ -84,22 +91,24 @@ widget "ai axolotl" {
   state bowl = -1
   fps: modes.saver ? 10 : 40
 
-  // Which agent's limits: "" picks the first one signed in here, or "claude", "codex", "gemini".
+  // Which agent's limits: "" follows the default agent (the one you talk to), or an installed agent's command.
   state agent = "" persist
+  source ag = android.agents
+  let chosen = agent != "" ? agent : ag.default.bin ?? ""
 
   // Claude: the usage endpoint behind Claude Code's /usage, with the login it keeps (from "claude limits"
   // by ssalentin, MIT). ChatGPT: Codex CLI's own app server (after "Codex limits" by roman-prizrakjj, MIT).
   // Gemini: Antigravity CLI's /usage, which spends no tokens (after "agy limits" by toniavanza, MIT).
   // The last good result is kept in ~/.cache, so a failed fetch shows it with the error.
-  source u = cmd("p=" + sh(agent) + "\n" + """
+  source u = cmd("p=" + sh(chosen) + "\n" + """
     d=$(date +%s)
     mkdir -p ~/.cache
-    if [ -z "$p" ]; then
-      if [ -s ~/.claude/.credentials.json ]; then p=claude
-      elif [ -s ~/.codex/auth.json ]; then p=codex
-      elif [ -s ~/.gemini/antigravity-cli/antigravity-oauth-token ]; then p=gemini
-      else p=claude; fi
-    fi
+    case $p in
+      ''|claude*) p=claude ;;
+      codex*) p=codex ;;
+      gemini*|agy|antigravity*) p=gemini ;;
+      copilot*|gh) p=copilot ;;
+    esac
     c=~/.cache/$p-limits.json
     fail() { if [ -s "$c" ]; then jq -c --arg e "$1" '. + {error: $e}' "$c"; else jq -nc --arg e "$1" --arg a "$p" --argjson d "$d" '{error: $e, agent: $a, updated: $d}'; fi; }
     # $1: {limits: [...]}; adds the time and a day of samples for the chart, and keeps it
@@ -152,7 +161,17 @@ PY
               pct: ((1 - .remaining_fraction) * 100 | round),
               resets: (if .reset_time then .reset_time | sub("\\.[0-9]+"; "") | fromdateiso8601 else null end)}]}')
       if [ -n "$r" ]; then save "$r"; else fail "no data: log in with agy"; fi ;;
-    *)
+    copilot)
+      t=$(sed '/^[[:space:]]*\/\//d' ~/.copilot/config.json 2>/dev/null | jq -r '[(.copilotTokens // .copilot_tokens // {}) | .[]][0] // empty' 2>/dev/null)
+      [ -n "$t" ] || t=$(gh auth token 2>/dev/null)
+      [ -n "$t" ] || { fail "log in to Copilot or gh"; exit 0; }
+      r=$(printf 'Authorization: token %s\n' "$t" | curl -s -m 15 -H @- https://api.github.com/copilot_internal/user |
+        jq -ce '(.quota_reset_date_utc | if . then sub("\\.[0-9]+"; "") | fromdateiso8601 else null end) as $reset
+          | [.quota_snapshots | (.premium_interactions, .chat, .completions) | select(. != null and .unlimited == false and .entitlement > 0)] as $q
+          | select(($q | length) > 0)
+          | {limits: [$q[0:2] | to_entries[] | {label: .value.quota_id, short: (if .key == 0 then "5h" else "wk" end), pct: (100 - .value.percent_remaining | round), resets: $reset}]}')
+      if [ -n "$r" ]; then save "$r"; else fail "no Copilot quota data"; fi ;;
+    claude)
       b=$(cat ~/.cache/claude-limits.backoff 2>/dev/null || echo 0)
       [ "$d" -lt "$b" ] && { fail "rate limited, retry in $(( (b - d + 59) / 60 ))m"; exit 0; }
       t=$(jq -r '.claudeAiOauth.accessToken // empty' ~/.claude/.credentials.json 2>/dev/null)
@@ -172,9 +191,10 @@ PY
           fail "rate limited, retry in $(( (${ra:-300} + 59) / 60 ))m" ;;
         *) fail "usage unavailable" ;;
       esac ;;
+    *) jq -nc --arg a "$p" --argjson d "$d" '{agent: $a, updated: $d, none: true}' ;;
     esac
   """) every 5m json timeout 45s
-  let who = u.agent == "codex" ? "chatgpt" : u.agent == "gemini" ? "gemini" : "claude"
+  let who = u.agent == "codex" ? "chatgpt" : u.agent ?? "claude"
 
   // Once a window's reset time has passed, its usage is 0 until the next fetch says otherwise.
   let limits = (u.limits ?? []).map(l => {short: l.short, label: l.label, pct: l.resets != null && l.resets <= now ? 0 : l.pct, resets: l.resets})
@@ -196,7 +216,7 @@ PY
   // ---- countdowns ----
   let d5 = five.resets == null ? null : max(0, five.resets - now)
   let dW = week.resets == null ? null : max(0, week.resets - now)
-  let clock5 = d5 == null ? tx_.full : "${int(floor(d5 / 3600))}:${pad(int(floor(d5 % 3600 / 60)), 2, "0")}:${pad(int(floor(d5 % 60)), 2, "0")}"
+  let clock5 = d5 == null ? (u.none == true ? "—" : tx_.full) : d5 >= 86400 ? "${int(floor(d5 / 86400))}${tx_.d} ${int(floor(d5 % 86400 / 3600))}${tx_.h}" : "${int(floor(d5 / 3600))}:${pad(int(floor(d5 % 3600 / 60)), 2, "0")}:${pad(int(floor(d5 % 60)), 2, "0")}"
   let clockW = dW == null ? "" : dW >= 86400 ? "${int(floor(dW / 86400))}${tx_.d} ${int(floor(dW % 86400 / 3600))}${tx_.h}" : "${int(floor(dW / 3600))}${tx_.h} ${int(floor(dW % 3600 / 60))}${tx_.m}"
 
   // ---- forecast: at the average pace of this window, when does it run dry ----
@@ -208,7 +228,7 @@ PY
   let outW = dryW != null && dryW < week.resets
   // 0 while there's room to swim, 1 when the home has almost dried up
   let distress = fuel == null ? 0 : clamp((45 - fuel) / 35, 0, 1)
-  let say = fuel == null ? "…" : fuel <= 0 ? tx_.empty : tier == 3 ? tx_.t3 : tier == 2 ? tx_.t2 : tier == 1 ? tx_.t1 : out5 ? tx_.outAt + fmtTime(dry5, "HH:mm") : outW ? tx_.noWeek : tx_.ok
+  let say = u.none == true ? (ru ? "лимитов не отдаёт" : "shares no limits") : fuel == null ? "…" : fuel <= 0 ? tx_.empty : tier == 3 ? tx_.t3 : tier == 2 ? tx_.t2 : tier == 1 ? tx_.t1 : out5 ? tx_.outAt + fmtTime(dry5, "HH:mm") : outW ? tx_.noWeek : tx_.ok
   let sayColor = col5
 
   let lines0 = ru ? ["хр-р... разбуди к сбросу", "тсс, я коплю силы", "снится чистая вода"] : ["zzz... wake me at reset", "shh, saving energy", "dreaming of clean water"]
@@ -379,7 +399,7 @@ PY
         Card { k: tx_.reset; v: clock5; s: five.resets == null ? "" : tx_.at + fmtTime(five.resets, "HH:mm") ; c: col5 }
         Card { k: tx_.weekLeft; v: leftW == null ? "…" : "${round(leftW)}%"; s: week.resets == null ? "" : tx_.resets + fmtTime(week.resets, "EEE HH:mm"); c: colW }
         Card { k: tx_.perDay; v: dW == null ? "…" : "${round(min(leftW, leftW / max(1, dW / 86400)))}%"; s: tx_.toLast; c: foreground }
-        Card { k: tx_.pace; v: dW == null ? "…" : fmtNum(week.pct - elW / (7 * 86400) * 100, {digits: 0, sign: true}) + "%"; s: week.pct > elW / (7 * 86400) * 100 ? tx_.faster : tx_.spare; c: week.pct > elW / (7 * 86400) * 100 ? orange : green }
+        Card { k: tx_.pace; v: dW == null || elW < 0 || u.agent == "copilot" ? "…" : fmtNum(week.pct - elW / (7 * 86400) * 100, {digits: 0, sign: true}) + "%"; s: u.agent == "copilot" ? "" : week.pct > elW / (7 * 86400) * 100 ? tx_.faster : tx_.spare; c: week.pct > elW / (7 * 86400) * 100 ? orange : green }
         for l in others key l.label {
           Card { k: l.short; v: "${round(100 - l.pct)}%"; s: l.resets == null ? tx_.left : tx_.resets + fmtTime(l.resets, "EEE HH:mm"); c: foreground }
         }
@@ -408,12 +428,12 @@ PY
       if u.error != null { Text { text: u.error; color: red } }
       Text { text: u.updated == null ? "" : tx_.updated + fmtTime(u.updated, "HH:mm"); style: muted }
       Text { text: ru ? "чьи лимиты" : "whose limits"; style: label }
-      Row {
+      Flow {
         gap: 8
-        Button { text: "Auto"; onTap: agent = "" }
-        Button { text: "Claude"; onTap: agent = "claude" }
-        Button { text: "ChatGPT"; onTap: agent = "codex" }
-        Button { text: "Gemini"; onTap: agent = "gemini" }
+        Button { text: agent == "" ? "✓ Auto" : "Auto"; onTap: agent = "" }
+        for a in (ag.installed ?? []) key a.bin {
+          Button { text: agent == a.bin ? "✓ " + a.name : a.name; onTap: agent = a.bin }
+        }
       }
       Row {
         gap: 8
