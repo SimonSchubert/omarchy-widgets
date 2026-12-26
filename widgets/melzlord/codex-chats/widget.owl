@@ -1,0 +1,380 @@
+widget "Codex chats" {
+  meta { owl: 16; description: "Browse local Codex CLI chats and resume them by text or with a browser microphone."; version: "1.0"; license: "MIT"; category: "dev" }
+  requires { pacman: ["python", "libpulse", "pulseaudio", "tmux", "ncurses"] }
+  size: 2x1
+
+  strings {
+    en {
+      title: "Codex chats"
+      text: "Text"
+      textTitle: "Codex chat"
+      voice: "Voice"
+      voiceTitle: "Codex voice chat"
+      back: "Back to chats"
+      loading: "Loading…"
+      empty: "No saved chats"
+      install: "Install and sign in to Codex CLI to open chats."
+    }
+    ru {
+      title: "Чаты Codex"
+      text: "Текстом"
+      textTitle: "Чат Codex"
+      voice: "Голосом"
+      voiceTitle: "Голосовой чат Codex"
+      back: "К списку чатов"
+      loading: "Загрузка…"
+      empty: "Нет сохранённых чатов"
+      install: "Установите Codex CLI и войдите в аккаунт, чтобы открыть чаты."
+    }
+  }
+
+  state selected = null
+
+  source chats = cmd("""python -c 'import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+
+
+def records(path):
+    try:
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except OSError:
+        return
+
+
+codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+titles = {}
+for record in records(codex_home / "session_index.jsonl"):
+    title = record.get("thread_name")
+    if isinstance(title, str) and title.strip():
+        titles[str(record.get("id"))] = title.strip()
+
+sessions = {}
+for path in (codex_home / "sessions").rglob("rollout-*.jsonl"):
+    match = re.search(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$", path.name)
+    if not match:
+        continue
+    session_id = match[1]
+    try:
+        updated = path.stat().st_mtime
+    except OSError:
+        continue
+    if session_id in sessions and sessions[session_id]["updated"] >= updated:
+        continue
+    title = titles.get(session_id)
+    last_message = None
+    for record in records(path):
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = (record.get("type"), payload.get("type"))
+        user_message = kind == ("event_msg", "user_message") or (
+            kind == ("response_item", "message") and payload.get("role") == "user"
+        )
+        assistant_message = kind == ("event_msg", "agent_message") or (
+            kind == ("response_item", "message")
+            and payload.get("role") == "assistant"
+            and payload.get("phase") != "commentary"
+        )
+        if kind == ("event_msg", "user_message") and not title:
+            title = str(payload.get("message") or "").strip()
+        timestamp = record.get("timestamp")
+        if (user_message or assistant_message) and isinstance(timestamp, str):
+            try:
+                last_message = datetime.fromisoformat(timestamp).timestamp()
+            except ValueError:
+                pass
+    if title:
+        sessions[session_id] = {
+            "id": session_id,
+            "title": " ".join(title.split())[:180],
+            "updated": updated,
+            "last_message": last_message,
+        }
+
+print(json.dumps(sorted(sessions.values(), key=lambda session: session["updated"], reverse=True)))'""") json timeout 20s status
+  source codexAvailable = cmd("command -v codex") status
+
+  onTap: { selected = null; refresh(); screen() }
+  Text { text: str.title }
+
+  screen {
+    Column {
+      gap: 8
+      if codexAvailable != null && !codexAvailable.ok {
+        Text { text: str.install }
+      } else if selected != null {
+        Text { text: selected.title; style: title }
+        Button {
+          text: str.text
+          onTap: { close(); terminal("codex resume ${sh(selected.id)}", str.textTitle) }
+        }
+        Button {
+          text: str.voice
+          onTap: { close(); terminal("""python -c 'import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+MIC_PAGE = r'"'"''"'"''"'"'
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Микрофон Codex</title>
+<style>
+body { color-scheme: dark; font: 1.15rem system-ui; margin: 2rem auto; padding: 0 1rem; max-width: 32rem; background: #17191d; color: #f0f1f3; }
+button { font: inherit; padding: .8rem 1rem; }
+</style>
+<h1>Микрофон Codex</h1>
+<button id="mic">Включить микрофон</button>
+<p id="status" role="status"></p>
+<script>
+const button = document.querySelector('"'"'#mic'"'"');
+const status = document.querySelector('"'"'#status'"'"');
+let stop;
+
+button.onclick = async () => {
+  if (stop) {
+    stop();
+    return;
+  }
+  button.disabled = true;
+  let stream, context;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      channelCount: 1, echoCancellation: true, noiseSuppression: true
+    }});
+    context = new AudioContext({ sampleRate: 48000 });
+    if (context.sampleRate !== 48000) throw new Error('"'"'Требуется частота 48 кГц'"'"');
+    await context.resume();
+    const input = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(2048, 1, 1);
+    let sending = false;
+    stop = (message = '"'"'Микрофон выключен'"'"') => {
+      stop = null;
+      processor.onaudioprocess = null;
+      input.disconnect();
+      processor.disconnect();
+      stream.getTracks().forEach(track => track.stop());
+      void context.close();
+      button.textContent = '"'"'Включить микрофон'"'"';
+      status.textContent = message;
+    };
+    processor.onaudioprocess = async event => {
+      if (sending) return;
+      sending = true;
+      const samples = event.inputBuffer.getChannelData(0);
+      const pcm = new DataView(new ArrayBuffer(samples.length * 2));
+      for (let i = 0; i < samples.length; i++) {
+        pcm.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), true);
+      }
+      try {
+        const response = await fetch(location.pathname, {
+          method: '"'"'POST'"'"', body: pcm.buffer, signal: AbortSignal.timeout(2000)
+        });
+        if (!response.ok) throw new Error('"'"'Мост недоступен'"'"');
+        if (stop) status.textContent = '"'"'Звук передаётся. Вернись в терминал Codex.'"'"';
+      } catch {
+        if (stop) stop('"'"'Связь с терминалом потеряна.'"'"');
+      } finally {
+        sending = false;
+      }
+    };
+    input.connect(processor);
+    processor.connect(context.destination);
+    button.textContent = '"'"'Выключить микрофон'"'"';
+    status.textContent = '"'"'Подключение…'"'"';
+  } catch (error) {
+    stream?.getTracks().forEach(track => track.stop());
+    if (context) void context.close();
+    status.textContent = '"'"'Не удалось включить микрофон. '"'"' + error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+</script>
+'"'"''"'"''"'"'
+
+VOICE_COMMAND = r'"'"''"'"''"'"'
+#!/bin/bash
+set -eu
+
+session_id=${1:-}
+if [[ ! $session_id =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+    printf '"'"'Некорректный идентификатор чата Codex.\n'"'"' >&2
+    exit 2
+fi
+
+socket_dir=$(mktemp -d)
+mux=(tmux -S "$socket_dir/tmux" -f /dev/null)
+cleanup() {
+    "${mux[@]}" kill-server 2>/dev/null || true
+    rm -f -- "$socket_dir/tmux"
+    rmdir -- "$socket_dir"
+}
+trap cleanup EXIT
+
+# Keep Codex in a real terminal and send the slash command to its composer.
+"${mux[@]}" new-session -d -x "$(tput cols)" -y "$(tput lines)" codex resume "$session_id"
+(
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        pane=$("${mux[@]}" capture-pane -p) || exit 0
+        if [[ $pane == *"Ask Codex to do anything"* && $pane != *"open in another app"* ]]; then
+            "${mux[@]}" send-keys -l '"'"'/voice'"'"'
+            sleep 0.2
+            "${mux[@]}" send-keys Enter
+            exit
+        fi
+        sleep 0.2
+    done
+    "${mux[@]}" display-message '"'"'Введите /voice, чтобы включить голос.'"'"'
+) &
+"${mux[@]}" attach-session
+'"'"''"'"''"'"'
+
+ENGLISH = {
+    "Микрофон Codex": "Codex microphone",
+    "Включить микрофон": "Enable microphone",
+    "Требуется частота 48 кГц": "A 48 kHz sample rate is required",
+    "Микрофон выключен": "Microphone off",
+    "Выключить микрофон": "Disable microphone",
+    "Мост недоступен": "Microphone connection unavailable",
+    "Звук передаётся. Вернись в терминал Codex.": "Audio is streaming. Return to the Codex terminal.",
+    "Связь с терминалом потеряна.": "The connection to the terminal was lost.",
+    "Подключение…": "Connecting…",
+    "Не удалось включить микрофон. ": "Could not enable the microphone. ",
+    "Открой микрофон в браузере и вернись сюда.": "Enable the microphone in the browser, then return here.",
+    "За две минуты браузер не передал звук.": "The browser did not send audio within two minutes.",
+    "Некорректный идентификатор чата Codex.": "Invalid Codex chat ID.",
+    "Введите /voice, чтобы включить голос.": "Enter /voice to enable voice mode.",
+}
+
+def translate(text):
+    if sys.argv[2] == "ru":
+        return text
+    text = text.replace('"'"'<html lang="ru">'"'"', '"'"'<html lang="en">'"'"')
+    for original, translation in ENGLISH.items():
+        text = text.replace(original, translation)
+    return text
+
+
+def main():
+    page = translate(MIC_PAGE).encode("utf-8")
+    source = f"codex_browser_mic_{os.getpid()}"
+    route = "/" + secrets.token_urlsafe(24)
+    received_audio = threading.Event()
+
+    with tempfile.TemporaryDirectory() as directory:
+        fifo = Path(directory) / "microphone"
+        module = subprocess.check_output(
+            ["pactl", "load-module", "module-pipe-source",
+             f"file={fifo}", f"source_name={source}", "format=s16le",
+             "rate=48000", "channels=1"],
+            text=True,
+        ).strip()
+        try:
+            fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            subprocess.run(["pactl", "unload-module", module], check=False)
+            raise
+
+        class MicrophoneHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != route:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(page)
+
+            def do_POST(self):
+                if self.path != route or self.headers.get("Content-Length") != "4096":
+                    self.send_error(400)
+                    return
+                self.connection.settimeout(2)
+                pcm = self.rfile.read(4096)
+                if len(pcm) != 4096:
+                    self.send_error(400)
+                    return
+                try:
+                    os.write(fd, pcm)
+                except BlockingIOError:
+                    pass
+                received_audio.set()
+                self.send_response(204)
+                self.end_headers()
+
+        try:
+            with ThreadingHTTPServer(("127.0.0.1", 0), MicrophoneHandler) as server:
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    url = f"http://127.0.0.1:{server.server_port}{route}"
+                    print(translate("Открой микрофон в браузере и вернись сюда."), flush=True)
+                    subprocess.run(["xdg-open", url], check=True)
+                    if not received_audio.wait(120):
+                        print(translate("За две минуты браузер не передал звук."), file=sys.stderr)
+                        return 1
+                    env = dict(os.environ, PULSE_SOURCE=source)
+                    return subprocess.call(
+                        ["bash", "-c", translate(VOICE_COMMAND), "codex-voice", sys.argv[1]], env=env
+                    )
+                finally:
+                    server.shutdown()
+        finally:
+            os.close(fd)
+            subprocess.run(["pactl", "unload-module", module], check=False)
+
+
+if __name__ == "__main__":
+    sys.exit(main())'""" + " ${sh(selected.id)} ${sh(lang())}", str.voiceTitle) }
+        }
+        Button { text: str.back; onTap: selected = null }
+      } else if chats == null {
+        Text { text: str.loading }
+      } else if !chats.ok || len(chats.out) == 0 {
+        Text { text: str.empty }
+      } else {
+        Column {
+          lazy: true
+          weight: 1
+          gap: 6
+          for chat in chats.out key chat.id {
+            Row {
+              fill: width
+              align: center
+              padding: 8
+              radius: 8
+              background: surface
+              onTap: selected = chat
+              Text { text: chat.title; weight: 1; maxLines: 2 }
+              Text {
+                text: chat.last_message == null ? "—" : fmtTime(chat.last_message, "dd.MM HH:mm")
+                style: muted
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
