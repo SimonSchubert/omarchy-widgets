@@ -1,0 +1,190 @@
+face "hacker news" {
+  // A terminal page: one monospace column, no cards. Front page, newest, Ask, Show, and a thread.
+  page: 0
+
+  meta { owl: 23; description: "Hacker News as a terminal: front page, newest, Ask and Show, and a thread you can read"; version: "1.1"; license: "MIT"; category: "news" }
+
+  state tag = "front_page" persist
+  state openId = null
+
+  source now = clock every 1m
+  source feed = http("https://hn.algolia.com/api/v1/${enc(tag == "front_page" ? "search" : "search_by_date")}?tags=${enc(tag)}&hitsPerPage=30&attributesToRetrieve=title,url,author,points,num_comments,objectID,created_at&attributesToHighlight=none") every 10m timeout 15s json status
+  source thread = http(openId == null ? null : "https://hn.algolia.com/api/v1/items/${enc(openId)}") every 10m timeout 20s json status
+
+  let mono = "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+  let short = (tileHeight ?? 900) < 600
+  let side = wide ? max(((tileWidth ?? 800) - 640) / 2, 12) : 12
+  let size = short ? 13 : 14
+  let matched = feed.ok == true && contains(feed.out.params ?? "", "tags=${tag}&")
+  let stories = matched ? (feed.out.hits ?? []) : []
+
+  background: background
+  padding: 0
+
+  component Tab(pick, label) {
+    Text {
+      text: label
+      font: mono
+      fontSize: size
+      fontWeight: tag == pick ? 600 : 400
+      color: tag == pick ? accent : muted
+      padding: [8, 6]
+      onTap: { haptic("light"); tag = pick }
+    }
+  }
+
+  // Comment and story HTML, as lines. Tags come off, and the usual entities become characters.
+  component Plain(html, cap = 8) {
+    Column {
+      let raw = html ?? ""
+      let broken = replace(replace(replace(replace(replace(raw, "<br>", "\n"), "<br/>", "\n"), "<p>", "\n"), "</p>", ""), "</a>", "")
+      let parts = split(broken, "<").map(part => split(part, ">")[-1])
+      let joined = trim(join(parts, ""))
+      let plain = replace(replace(replace(replace(replace(replace(replace(replace(replace(joined, "&#x27;", "'"), "&#39;", "'"), "&#x2F;", "/"), "&#x2f;", "/"), "&quot;", "\""), "&nbsp;", " "), "&lt;", "<"), "&gt;", ">"), "&amp;", "&")
+      let paras = lines(plain).map(l => trim(l)).filter(l => l != "").take(cap)
+      gap: 4
+      for p in paras {
+        Text { text: p; font: mono; fontSize: size }
+      }
+    }
+  }
+
+  component Story(story) {
+    Column {
+      let link = story.url ?? ""
+      let found = match(link, "https?://([^/:]+)")
+      let host = found == null ? "" : (found[0] ?? "")
+      let site = replace(host, "www.", "")
+      let pts = story.points ?? 0
+      let comments = story.num_comments ?? 0
+      let ago = fmtAgo(parseTime(story.created_at), now) ?? ""
+      let meta = join([story.author ?? "", "${fmtNum(pts)}p", "${fmtNum(comments)}c", ago].filter(p => p != ""), "  ")
+      gap: 1
+      padding: [0, 4]
+      fill: width
+      onTap: { haptic("light"); openId = story.objectID }
+      Text { text: story.title; font: mono; fontSize: size; fontWeight: 600; maxLines: 3 }
+      Text {
+        font: mono
+        fontSize: size
+        maxLines: 2
+        spans: site != "" ? [{text: site, color: accent}, {text: "  ${meta}", color: muted}] : [{text: meta, color: muted}]
+      }
+    }
+  }
+
+  Column {
+    fill: height
+    if openId == null {
+      Column {
+        fill: height
+        Row {
+          align: center
+          gap: 2
+          padding: [side, short ? 4 : 8, side, 0]
+          Text { text: "hn"; font: mono; fontSize: size; color: muted; padding: [8, 6] }
+          Tab { pick: "front_page"; label: "top" }
+          Tab { pick: "story"; label: "new" }
+          Tab { pick: "ask_hn"; label: "ask" }
+          Tab { pick: "show_hn"; label: "show" }
+        }
+        if len(stories) == 0 {
+          Column {
+            weight: 1
+            scroll: true
+            onPull: refresh()
+            gap: 6
+            padding: [side, 20, side, 0]
+            Text { text: feed.ok == false ? "can't reach hn" : matched ? "nothing here" : "loading…"; font: mono; fontSize: size; color: muted }
+            Text { text: "retry"; font: mono; fontSize: size; color: accent; onTap: refresh() }
+          }
+        } else {
+          Column {
+            weight: 1
+            lazy: true
+            fill: width
+            gap: 0
+            padding: [side, 2, side, screenInset]
+            onPull: refresh()
+            for s in stories key s.objectID {
+              Story { story: s }
+            }
+          }
+        }
+      }
+    } else {
+      Column {
+        fill: height
+        padding: [side, 2, side, 0]
+        Text {
+          text: "< stories"
+          font: mono
+          fontSize: size
+          color: accent
+          padding: [0, 8]
+          onTap: { haptic("light"); openId = null }
+        }
+        if num(thread.out.id) == num(openId) {
+          Column {
+            let post = thread.out
+            let link = post.url ?? ""
+            let found = match(link, "https?://([^/:]+)")
+            let host = found == null ? "" : (found[0] ?? "")
+            let site = replace(host, "www.", "")
+            let pts = post.points ?? 0
+            let ago = fmtAgo(parseTime(post.created_at), now) ?? ""
+            let meta = join([post.author ?? "", "${fmtNum(pts)}p", ago].filter(p => p != ""), "  ")
+            let kids = (post.children ?? []).filter(c => c.author != null && (c.text ?? "") != "").take(16)
+            let rows = flatten(kids.map(c => [{id: c.id, author: c.author, text: c.text, created: c.created_at, depth: 0}] + (c.children ?? []).filter(g => g.author != null && (g.text ?? "") != "").take(2).map(g => ({id: g.id, author: g.author, text: g.text, created: g.created_at, depth: 1}))))
+            let page = "https://news.ycombinator.com/item?id=${openId}"
+            weight: 1
+            scroll: true
+            onPull: refresh()
+            gap: 8
+            padding: [0, 2, 0, screenInset]
+            Text { text: post.title; font: mono; fontSize: size; fontWeight: 600; maxLines: 5 }
+            Text { text: meta; font: mono; fontSize: size; color: muted; maxLines: 2 }
+            if link != "" {
+              Text { text: site != "" ? site : "open"; font: mono; fontSize: size; color: accent; onTap: url(link) }
+            }
+            if (post.text ?? "") != "" {
+              Plain { html: post.text; cap: 14 }
+            }
+            if len(rows) == 0 {
+              Text { text: "no comments"; font: mono; fontSize: size; color: muted }
+            }
+            for r in rows key r.id {
+              Column {
+                gap: 2
+                padding: [r.depth * 14, 2, 0, 2]
+                Text { text: "${r.author}  ${fmtAgo(parseTime(r.created), now) ?? ""}"; font: mono; fontSize: size; color: muted; maxLines: 1 }
+                Plain { html: r.text; cap: r.depth == 0 ? 6 : 4 }
+              }
+            }
+            Text { text: "full thread"; font: mono; fontSize: size; color: accent; padding: [0, 6]; onTap: url(page) }
+          }
+        } else if thread.ok == false {
+          Column {
+            weight: 1
+            scroll: true
+            onPull: refresh()
+            gap: 6
+            padding: [0, 16, 0, 0]
+            Text { text: "can't load this thread"; font: mono; fontSize: size; color: muted }
+            Text { text: "open"; font: mono; fontSize: size; color: accent; onTap: url("https://news.ycombinator.com/item?id=${openId}") }
+            Text { text: "retry"; font: mono; fontSize: size; color: muted; onTap: refresh() }
+          }
+        } else {
+          Column {
+            weight: 1
+            scroll: true
+            onPull: refresh()
+            padding: [0, 16, 0, 0]
+            Text { text: "loading…"; font: mono; fontSize: size; color: muted }
+          }
+        }
+      }
+    }
+  }
+}
