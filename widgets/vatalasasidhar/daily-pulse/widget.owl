@@ -1,0 +1,755 @@
+widget "daily pulse" {
+  page: 7
+  order: 10
+  size: 6x4
+  minSize: 3x3
+  padding: 12
+  meta {
+    description: "Weather, air quality, market indices, and live headlines (top, markets, AI) filtered to the last N hours and sorted newest-first. Tap for full briefing, city, and hours setting."
+    version: "1.1"
+    license: "MIT"
+    category: "news"
+    owl: 17
+  }
+
+  source now = clock every 1m
+  state city = "" persist
+  state tab = "top" persist
+  state newsHours = 8 persist
+  state rev = 0
+  state lastUpdated = 0 persist
+  state lastWx = null persist
+  state lastAir = null persist
+  state lastMarkets = {} persist
+
+  let winHours = clamp(int(newsHours ?? 8), 1, 72)
+
+  source wx = http("https://wttr.in/${enc(trim(city))}?format=j1") every 10m timeout 20s json status
+
+  let wxC0 = wx.ok ? wx.out.current_condition[0] : null
+  let wxA0 = wx.ok ? wx.out.nearest_area[0] : null
+  let wxLive = wxC0 != null && wxA0 != null ? {
+    areaName: wxA0.areaName[0].value,
+    country: lower(trim(wxA0.country[0].value ?? "")),
+    lat: num(wxA0.latitude),
+    lon: num(wxA0.longitude),
+    night: contains(wxC0.weatherIconUrl[0].value ?? "", "_night"),
+    tempC: wxC0.temp_C,
+    feelsC: wxC0.FeelsLikeC,
+    skyDesc: lower(trim(wxC0.weatherDesc[0].value ?? "")),
+    weatherCode: wxC0.weatherCode,
+    humidity: wxC0.humidity,
+    windspeedKmph: wxC0.windspeedKmph,
+    visibility: num(wxC0.visibility),
+    uvIndex: num(wxC0.uvIndex)
+  } : null
+
+  on wx first {
+    if value.ok {
+      let c0 = value.out.current_condition[0]
+      let a0 = value.out.nearest_area[0]
+      if c0 != null && a0 != null {
+        lastWx = {
+          areaName: a0.areaName[0].value,
+          country: lower(trim(a0.country[0].value ?? "")),
+          lat: num(a0.latitude),
+          lon: num(a0.longitude),
+          night: contains(c0.weatherIconUrl[0].value ?? "", "_night"),
+          tempC: c0.temp_C,
+          feelsC: c0.FeelsLikeC,
+          skyDesc: lower(trim(c0.weatherDesc[0].value ?? "")),
+          weatherCode: c0.weatherCode,
+          humidity: c0.humidity,
+          windspeedKmph: c0.windspeedKmph,
+          visibility: num(c0.visibility),
+          uvIndex: num(c0.uvIndex)
+        }
+      }
+    }
+  }
+
+  let cur = wxLive ?? lastWx
+  let areaName = cur.areaName
+  let country = cur.country ?? ""
+  let isIndia = contains(country, "india")
+  let lat = cur.lat
+  let lon = cur.lon
+  let night = cur.night ?? false
+  let tempC = cur.tempC
+  let feelsC = cur.feelsC
+  let skyDesc = cur.skyDesc ?? ""
+
+  source air = http(lat != null ? "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${enc(str(lat))}&longitude=${enc(str(lon))}&current=us_aqi,european_aqi,pm2_5,pm10,ozone,nitrogen_dioxide,uv_index&timezone=auto" : null) every 10m timeout 15s json status
+
+  let airLive = air.ok && air.out.current != null ? {
+    usAqi: air.out.current.us_aqi,
+    euAqi: air.out.current.european_aqi,
+    pm25: air.out.current.pm2_5,
+    pm10: air.out.current.pm10,
+    o3: air.out.current.ozone,
+    no2: air.out.current.nitrogen_dioxide,
+    uvIndex: air.out.current.uv_index
+  } : null
+
+  on air first {
+    if value.ok && value.out.current != null {
+      let ac = value.out.current
+      lastAir = {
+        usAqi: ac.us_aqi,
+        euAqi: ac.european_aqi,
+        pm25: ac.pm2_5,
+        pm10: ac.pm10,
+        o3: ac.ozone,
+        no2: ac.nitrogen_dioxide,
+        uvIndex: ac.uv_index
+      }
+    }
+  }
+
+  let airCur = airLive ?? lastAir
+  let usAqi = airCur.usAqi
+  let euAqi = airCur.euAqi
+  let pm25 = airCur.pm25
+  let pm10 = airCur.pm10
+  let o3 = airCur.o3
+  let no2 = airCur.no2
+  let uvVal = airCur.uvIndex ?? cur.uvIndex
+
+  let aqiSteps = [50, 100, 150, 200, 300]
+  let aqiLabels = ["good", "moderate", "sensitive", "unhealthy", "very bad", "hazardous"]
+  let aqiAdvice = [
+    "Clean air for outdoor activity.",
+    "Acceptable air; sensitive groups take minor care.",
+    "Limit prolonged outdoor exertion if sensitive.",
+    "Consider lighter outdoor activity or a mask.",
+    "Reduce outdoor time and keep windows closed.",
+    "Avoid outdoor exertion; stay indoors."
+  ]
+  let aqiColors = [green, yellow, orange, red, magenta, magenta]
+  let aqiLevel = usAqi == null ? null : count(aqiSteps, s => usAqi > s)
+  let aqiLabel = aqiLevel == null ? "…" : aqiLabels[aqiLevel]
+  let aqiColor = aqiLevel == null ? muted : aqiColors[aqiLevel]
+  let aqiTip = aqiLevel == null ? "Fetching local air quality…" : aqiAdvice[aqiLevel]
+
+  let yfHeaders = {"User-Agent": "Mozilla/5.0"}
+  source nifty = http("https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=1d&range=2d", yfHeaders) every 5m timeout 12s json status
+  source sensex = http("https://query1.finance.yahoo.com/v8/finance/chart/%5EBSESN?interval=1d&range=2d", yfHeaders) every 5m timeout 12s json status
+  source spx = http("https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=2d", yfHeaders) every 5m timeout 12s json status
+
+  on nifty first {
+    if value.ok && value.out.chart.result[0].meta != null {
+      let mt = value.out.chart.result[0].meta
+      lastMarkets = set(lastMarkets, "nifty", {price: mt.regularMarketPrice, pct: mt.regularMarketChangePercent, high: mt.regularMarketDayHigh, low: mt.regularMarketDayLow})
+    }
+  }
+  on sensex first {
+    if value.ok && value.out.chart.result[0].meta != null {
+      let mt = value.out.chart.result[0].meta
+      lastMarkets = set(lastMarkets, "sensex", {price: mt.regularMarketPrice, pct: mt.regularMarketChangePercent, high: mt.regularMarketDayHigh, low: mt.regularMarketDayLow})
+    }
+  }
+  on spx first {
+    if value.ok && value.out.chart.result[0].meta != null {
+      let mt = value.out.chart.result[0].meta
+      lastMarkets = set(lastMarkets, "spx", {price: mt.regularMarketPrice, pct: mt.regularMarketChangePercent, high: mt.regularMarketDayHigh, low: mt.regularMarketDayLow})
+    }
+  }
+
+  let niftyM = nifty.ok && nifty.out.chart.result[0].meta != null ? {price: nifty.out.chart.result[0].meta.regularMarketPrice, pct: nifty.out.chart.result[0].meta.regularMarketChangePercent, high: nifty.out.chart.result[0].meta.regularMarketDayHigh, low: nifty.out.chart.result[0].meta.regularMarketDayLow} : lastMarkets.nifty
+  let sensexM = sensex.ok && sensex.out.chart.result[0].meta != null ? {price: sensex.out.chart.result[0].meta.regularMarketPrice, pct: sensex.out.chart.result[0].meta.regularMarketChangePercent, high: sensex.out.chart.result[0].meta.regularMarketDayHigh, low: sensex.out.chart.result[0].meta.regularMarketDayLow} : lastMarkets.sensex
+  let spxM = spx.ok && spx.out.chart.result[0].meta != null ? {price: spx.out.chart.result[0].meta.regularMarketPrice, pct: spx.out.chart.result[0].meta.regularMarketChangePercent, high: spx.out.chart.result[0].meta.regularMarketDayHigh, low: spx.out.chart.result[0].meta.regularMarketDayLow} : lastMarkets.spx
+
+  let markets = [
+    merge({name: "NIFTY"}, niftyM ?? {}),
+    merge({name: "SENSEX"}, sensexM ?? {}),
+    merge({name: "S&P 500"}, spxM ?? {})
+  ]
+
+  source topRss = http(tab != "top" ? null : isIndia ? "https://news.google.com/rss/search?q=(India+OR+world+OR+news)+when:${int(winHours)}h&hl=en-IN&gl=IN&ceid=IN:en&_=${int(rev)}" : "https://news.google.com/rss/search?q=(US+OR+world+OR+news)+when:${int(winHours)}h&hl=en-US&gl=US&ceid=US:en&_=${int(rev)}") every 5m timeout 20s status
+  source mktRss = http(tab != "markets" ? null : isIndia ? "https://news.google.com/rss/search?q=(markets+OR+stocks+OR+nifty+OR+sensex+OR+economy)+when:${int(winHours)}h&hl=en-IN&gl=IN&ceid=IN:en&_=${int(rev)}" : "https://news.google.com/rss/search?q=(markets+OR+stocks+OR+business+OR+economy)+when:${int(winHours)}h&hl=en-US&gl=US&ceid=US:en&_=${int(rev)}") every 5m timeout 20s status
+  source aiRss = http(tab != "ai" ? null : isIndia ? "https://news.google.com/rss/search?q=(%22artificial+intelligence%22+OR+OpenAI+OR+Anthropic+OR+Gemini)+when:${int(winHours)}h&hl=en-IN&gl=IN&ceid=IN:en&_=${int(rev)}" : "https://news.google.com/rss/search?q=(%22artificial+intelligence%22+OR+OpenAI+OR+Anthropic+OR+Gemini)+when:${int(winHours)}h&hl=en-US&gl=US&ceid=US:en&_=${int(rev)}") every 5m timeout 20s status
+
+  on topRss first { if value.ok { lastUpdated = now } }
+  on mktRss first { if value.ok { lastUpdated = now } }
+  on aiRss first { if value.ok { lastUpdated = now } }
+
+  let activeRss = tab == "markets" ? mktRss : tab == "ai" ? aiRss : topRss
+  let cutoff = now - winHours * 3600
+  let rawItems = activeRss.ok ? drop(split(activeRss.out ?? "", "<item>"), 1).map(it => first(split(it, "</item>")) ?? "") : []
+  let parsedArticles = rawItems.map(it => {
+    tParts: split(it, "<title>"),
+    sParts: split(it, "<source"),
+    lParts: split(it, "<link>"),
+    pParts: split(it, "<pubDate>")
+  }).map(p => {
+    tRaw: len(p.tParts) > 1 ? (first(split(p.tParts[1], "</title>")) ?? "") : "",
+    sRaw: len(p.sParts) > 1 ? (first(split(p.sParts[1], "</source>")) ?? "") : "",
+    link: len(p.lParts) > 1 ? trim(first(split(p.lParts[1], "</link>")) ?? "") : "",
+    pubStr: len(p.pParts) > 1 ? trim(first(split(p.pParts[1], "</pubDate>")) ?? "") : null
+  }).map(a => {
+    rawTitle: replace(replace(replace(replace(replace(replace(replace(replace(trim(a.tRaw), "&amp;", "&"), "&#39;", "'"), "&#x27;", "'"), "&apos;", "'"), "&quot;", "\""), "&#34;", "\""), "&lt;", "<"), "&gt;", ">"),
+    src: replace(replace(replace(replace(trim(join(drop(split(a.sRaw, ">"), 1), ">")), "&amp;", "&"), "&#39;", "'"), "&apos;", "'"), "&quot;", "\""),
+    link: a.link,
+    pubStr: a.pubStr
+  }).map(a => {
+    title: a.src != "" && endsWith(a.rawTitle, " - " + a.src) ? sub(a.rawTitle, 0, len(a.rawTitle) - len(a.src) - 3) : a.rawTitle,
+    src: a.src,
+    link: a.link,
+    ts: a.pubStr != null && a.pubStr != "" ? parseTime(a.pubStr) : null
+  }).filter(a => a.title != "" && a.link != "")
+  let articles = sortBy(parsedArticles.filter(a => a.ts != null && a.ts >= cutoff), a => -a.ts)
+
+  let updatedText = lastUpdated > 0 ? "updated ${fmtAgo(lastUpdated, now)}" : "loading…"
+  let wxWarn = wx != null && !wx.ok ? " · wx offline" : ""
+  let emptyMsg = activeRss == null ? "loading headlines…" : !activeRss.ok ? (activeRss.code > 0 ? "couldn't load headlines (${activeRss.code})" : "couldn't load headlines (offline)") : "no headlines in the last ${winHours}h"
+  let hourPresets = [1, 4, 8, 12, 24]
+
+  let narrow = (tileWidth ?? 999) < 260
+  let maxTileItems = (tileHeight ?? 999) < 300 ? 2 : 3
+
+  onTap: screen()
+
+  component TabChip(id, label) {
+    let active = tab == id
+    Text {
+      text: label
+      style: label
+      fontSize: 10
+      color: active ? accent : muted
+      bold: active
+      maxLines: 1
+      padding: [9, 3]
+      radius: 6 * corners
+      background: active ? alpha(accent, 0.22) : alpha(foreground, 0.06)
+      border: active ? 1 : 0
+      borderColor: alpha(accent, 0.45)
+      onTap: tab = id
+    }
+  }
+
+  component HourChip(h) {
+    let active = winHours == h
+    Text {
+      text: "${h}h"
+      style: label
+      fontSize: 10
+      color: active ? accent : muted
+      bold: active
+      maxLines: 1
+      padding: [9, 4]
+      radius: 6 * corners
+      background: active ? alpha(accent, 0.22) : alpha(foreground, 0.06)
+      border: active ? 1 : 0
+      borderColor: alpha(accent, 0.45)
+      onTap: newsHours = h
+    }
+  }
+
+  component MarketPill(m) {
+    let up = (m.pct ?? 0) >= 0
+    let pColor = m.pct == null ? muted : up ? green : red
+    Column {
+      gap: 0
+      padding: [7, 4]
+      radius: 6 * corners
+      background: alpha(foreground, 0.05)
+      Text { text: m.name; style: label; fontSize: 9; color: muted; maxLines: 1 }
+      Row {
+        gap: 4
+        align: bottom
+        Text {
+          text: m.price == null ? "…" : fmtNum(m.price, 0)
+          style: small
+          fontSize: 11
+          bold: true
+          color: foreground
+          maxLines: 1
+        }
+        Text {
+          text: m.pct == null ? "" : "${fmtNum(m.pct, {digits: 1, sign: true})}%"
+          style: small
+          fontSize: 9
+          color: pColor
+          maxLines: 1
+        }
+      }
+    }
+  }
+
+  component PollutantStat(label, val, unit = "") {
+    Column {
+      gap: 0
+      padding: [8, 6]
+      radius: 6 * corners
+      background: alpha(foreground, 0.05)
+      Text { text: label; style: label; fontSize: 10; color: muted; maxLines: 1 }
+      Text {
+        text: val == null ? "…" : "${fmtNum(val, 1)}${unit}"
+        style: small
+        bold: true
+        color: foreground
+        maxLines: 1
+      }
+    }
+  }
+
+  Column {
+    gap: 8
+    fill: true
+
+    // Header: Weather + AQI
+    Row {
+      gap: 8
+      align: center
+      fill: width
+
+      if cur != null {
+        Text {
+          text: weatherIcon(cur.weatherCode, night)
+          font: icon
+          fontSize: 28
+          color: accent
+        }
+      }
+      Column {
+        gap: 0
+        weight: 1
+        Row {
+          gap: 6
+          align: bottom
+          Text {
+            text: tempC == null ? "…" : "${tempC}°"
+            style: title
+            fontSize: 20
+            color: foreground
+            maxLines: 1
+          }
+          Text {
+            text: skyDesc != "" ? skyDesc : "weather"
+            style: small
+            color: muted
+            maxLines: 1
+          }
+        }
+        Text {
+          text: areaName ?? (wx == null ? "loading…" : "location offline")
+          style: label
+          fontSize: 10
+          color: muted
+          maxLines: 1
+        }
+      }
+
+      Column {
+        gap: 1
+        align: end
+        padding: [8, 4]
+        radius: 6 * corners
+        background: alpha(aqiColor, 0.16)
+        border: 1
+        borderColor: alpha(aqiColor, 0.4)
+        Text {
+          text: usAqi == null ? "AQI …" : "AQI ${round(usAqi)}"
+          style: small
+          fontSize: 11
+          bold: true
+          color: aqiColor
+          maxLines: 1
+        }
+        Text {
+          text: pm25 != null ? "${aqiLabel} · PM2.5 ${round(pm25)}" : aqiLabel
+          style: label
+          fontSize: 9
+          color: aqiColor
+          maxLines: 1
+        }
+      }
+    }
+
+    // Market Snapshot
+    if !narrow {
+      Row {
+        gap: 6
+        fill: width
+        for m in markets key m.name {
+          MarketPill { m: m; weight: 1 }
+        }
+      }
+    }
+
+    // Divider + Window + News Tabs + Refresh
+    Row {
+      gap: 5
+      align: center
+      fill: width
+      Text {
+        text: "${winHours}h"
+        style: label
+        fontSize: 10
+        color: accent
+        bold: true
+        maxLines: 1
+        padding: [7, 3]
+        radius: 6 * corners
+        background: alpha(accent, 0.14)
+        border: 1
+        borderColor: alpha(accent, 0.35)
+        onTap: newsHours = winHours == 4 ? 8 : winHours == 8 ? 12 : winHours == 12 ? 24 : 4
+      }
+      Text {
+        text: "↻"
+        style: label
+        fontSize: 12
+        color: foreground
+        maxLines: 1
+        padding: [8, 2]
+        radius: 6 * corners
+        background: alpha(foreground, 0.08)
+        onTap: {
+          rev = rev + 1
+          refresh()
+        }
+      }
+      Spacer { weight: 1 }
+      TabChip { id: "top"; label: "top" }
+      TabChip { id: "markets"; label: "markets" }
+      TabChip { id: "ai"; label: "ai" }
+    }
+
+    // Headlines
+    if len(articles) > 0 {
+      Column {
+        gap: 6
+        weight: 1
+        fill: width
+        for a in take(articles, maxTileItems) key a.link {
+          Column {
+            gap: 2
+            padding: [8, 6]
+            radius: 6 * corners
+            background: alpha(foreground, 0.04)
+            fill: width
+            onTap: url(a.link)
+            Text {
+              text: a.title
+              style: small
+              fontSize: 11
+              color: foreground
+              maxLines: 2
+            }
+            Row {
+              gap: 6
+              fill: width
+              Text {
+                text: a.src != "" ? a.src : tab
+                style: label
+                fontSize: 9
+                color: accent
+                weight: 1
+                maxLines: 1
+              }
+              Text {
+                text: a.ts != null ? fmtAgo(a.ts, now) : ""
+                style: label
+                fontSize: 9
+                color: muted
+                maxLines: 1
+              }
+            }
+          }
+        }
+      }
+    } else {
+      Box {
+        weight: 1
+        fill: width
+        align: center
+        Text {
+          text: emptyMsg
+          style: small
+          color: muted
+        }
+      }
+    }
+
+    Text {
+      text: "last ${winHours}h · ${len(articles)} stories · ${updatedText}${wxWarn}"
+      style: label
+      fontSize: 9
+      color: muted
+      align: end
+      maxLines: 1
+    }
+  }
+
+  screen {
+    title: "daily pulse"
+    Column {
+      scroll: true
+      onPull: {
+        rev = rev + 1
+        refresh()
+      }
+      gap: 14
+
+      // Location input
+      Row {
+        gap: 8
+        align: center
+        fill: width
+        Input {
+          text: city
+          placeholder: "city (empty = auto by IP)"
+          onSubmit: city = value
+          weight: 1
+        }
+        if trim(city) != "" {
+          Button { text: "auto"; color: muted; onTap: city = "" }
+        }
+        Button {
+          text: "refresh"
+          color: accent
+          onTap: {
+            rev = rev + 1
+            refresh()
+          }
+        }
+      }
+
+      // Weather & Pollution Card
+      Column {
+        gap: 10
+        padding: 12
+        radius: 10 * corners
+        background: alpha(surface, 0.75)
+        border: borderWidth
+        borderColor: border
+        fill: width
+
+        Row {
+          gap: 10
+          align: center
+          fill: width
+          if cur != null {
+            Text {
+              text: weatherIcon(cur.weatherCode, night)
+              font: icon
+              fontSize: 44
+              color: accent
+            }
+          }
+          Column {
+            gap: 2
+            weight: 1
+            Text {
+              text: tempC == null ? "…" : "${tempC}°C  ${skyDesc}"
+              style: title
+              fontSize: 20
+              color: foreground
+            }
+            Text {
+              text: areaName != null ? "${areaName} · feels ${feelsC}° · humidity ${cur.humidity}% · wind ${cur.windspeedKmph} km/h" : "waiting for weather…"
+              style: small
+              color: muted
+            }
+          }
+        }
+
+        Row {
+          gap: 8
+          align: center
+          fill: width
+          padding: [10, 8]
+          radius: 8 * corners
+          background: alpha(aqiColor, 0.14)
+          border: 1
+          borderColor: alpha(aqiColor, 0.35)
+          Column {
+            gap: 0
+            weight: 1
+            Text {
+              text: usAqi == null ? "US AQI …" : "US AQI ${round(usAqi)} · ${aqiLabel}"
+              style: body
+              bold: true
+              color: aqiColor
+            }
+            Text {
+              text: aqiTip
+              style: small
+              color: foreground
+            }
+          }
+          if euAqi != null {
+            Column {
+              gap: 0
+              align: end
+              Text { text: "EU AQI"; style: label; fontSize: 9; color: muted }
+              Text { text: "${round(euAqi)}"; style: body; bold: true; color: foreground }
+            }
+          }
+        }
+
+        Grid {
+          columns: 3
+          gap: 6
+          fill: width
+          PollutantStat { label: "PM2.5"; val: pm25; unit: " µg" }
+          PollutantStat { label: "PM10"; val: pm10; unit: " µg" }
+          PollutantStat { label: "UV"; val: uvVal }
+          PollutantStat { label: "OZONE"; val: o3; unit: " µg" }
+          PollutantStat { label: "NO₂"; val: no2; unit: " µg" }
+          PollutantStat { label: "VISIBILITY"; val: cur.visibility; unit: " km" }
+        }
+      }
+
+      // Markets Section
+      Column {
+        gap: 6
+        fill: width
+        Text { text: "markets"; style: label; color: muted }
+        Row {
+          gap: 6
+          fill: width
+          for m in markets key m.name {
+            let up = (m.pct ?? 0) >= 0
+            let pColor = m.pct == null ? muted : up ? green : red
+            Column {
+              gap: 2
+              weight: 1
+              padding: [10, 8]
+              radius: 8 * corners
+              background: alpha(surface, 0.75)
+              border: borderWidth
+              borderColor: border
+              Text { text: m.name; style: label; fontSize: 10; color: muted }
+              Text {
+                text: m.price == null ? "…" : fmtNum(m.price, 2)
+                style: small
+                bold: true
+                color: foreground
+                maxLines: 1
+              }
+              Text {
+                text: m.pct == null ? "" : "${fmtNum(m.pct, {digits: 2, sign: true})}%"
+                style: small
+                fontSize: 11
+                color: pColor
+                maxLines: 1
+              }
+              if m.low != null && m.high != null {
+                Text {
+                  text: "${fmtNum(m.low, 0)}–${fmtNum(m.high, 0)}"
+                  style: label
+                  fontSize: 9
+                  color: muted
+                  maxLines: 1
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // News Section
+      Column {
+        gap: 8
+        fill: width
+        Row {
+          gap: 6
+          align: center
+          fill: width
+          Text { text: "headlines"; style: label; color: muted; weight: 1 }
+          TabChip { id: "top"; label: "top" }
+          TabChip { id: "markets"; label: "markets" }
+          TabChip { id: "ai"; label: "ai" }
+        }
+
+        // Time window picker + custom hours input
+        Row {
+          gap: 6
+          align: center
+          fill: width
+          for h in hourPresets key h {
+            HourChip { h: h }
+          }
+          Spacer { weight: 1 }
+          Row {
+            gap: 3
+            align: center
+            Input {
+              text: str(winHours)
+              placeholder: "hrs"
+              width: 56
+              onSubmit: {
+                let digits = first(match(trim(value), "[0-9]+"))
+                let n = digits != null ? num(digits) : null
+                if n != null { newsHours = clamp(round(n), 1, 72) }
+              }
+            }
+            Text { text: "h"; style: label; fontSize: 10; color: muted }
+          }
+        }
+
+        Text {
+          text: activeRss.ok ? "latest ${min(len(articles), 30)} of ${len(articles)} · last ${winHours}h · ${updatedText}" : emptyMsg
+          style: label
+          fontSize: 10
+          color: muted
+        }
+
+        if len(articles) > 0 {
+          for a in take(articles, 30) key a.link {
+            Column {
+              gap: 3
+              padding: [10, 8]
+              radius: 8 * corners
+              background: alpha(surface, 0.75)
+              border: borderWidth
+              borderColor: border
+              fill: width
+              onTap: url(a.link)
+              Text {
+                text: a.title
+                style: body
+                fontSize: 13
+                color: foreground
+                maxLines: 3
+              }
+              Row {
+                gap: 6
+                Text {
+                  text: a.src != "" ? a.src : tab
+                  style: label
+                  fontSize: 10
+                  color: accent
+                  weight: 1
+                  maxLines: 1
+                }
+                Text {
+                  text: a.ts != null ? fmtAgo(a.ts, now) : ""
+                  style: label
+                  fontSize: 10
+                  color: muted
+                }
+              }
+            }
+          }
+        } else {
+          Text {
+            text: emptyMsg
+            style: body
+            color: muted
+          }
+        }
+      }
+
+      Text {
+        text: "sources: wttr.in · open-meteo · yahoo finance · google news"
+        style: label
+        fontSize: 9
+        color: muted
+        align: center
+      }
+    }
+  }
+}
