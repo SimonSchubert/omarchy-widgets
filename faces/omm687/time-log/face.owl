@@ -1,0 +1,2296 @@
+face "timelog" {
+  // A pocket timesheet on the home screen. Clock in, clock out, and read the
+  // day from one big clock, a punched day rail and a week of bars. Study and
+  // work, on the same card: name the activity, optionally a note, and the
+  // session lands in the ledger below.
+  //
+  // Design, "the punched timesheet": quiet glass panels, hairline rules and
+  // fixed cells for changing numbers. The clock is the day's total, never a
+  // countdown, so the number the log exists for never hides. Accent fills
+  // exactly one primary action; the theme's warm orange marks the live state
+  // and the present moment, so the two never read as the same thing, and
+  // because a theme may be one colour, every "goal met" carries a word or a
+  // check as well as a tint.
+
+  meta { owl: 23; description: "A whole-screen timesheet with Pomodoro, stopwatch, timed sessions and backfill, daily and weekly goals, subjects, notes and a seven-day chart. Shares timelog.json in Download with the Time Log app."; version: "10.2"; license: "MIT"; category: "productivity" }
+
+  state subject = "work" persist
+  state note = "" persist
+  state since = 0 persist
+  state endsAt = 0 persist
+  state length = 25 * 60 persist
+  state log = [] persist
+  state goal = 2 * 3600 persist
+  state celebrated = "" persist
+  state undo = null persist
+  state undoAt = 0
+  state editStart = 0
+  state editName = ""
+  state editNote = ""
+  state customOpen = ""
+  state customMin = "30"
+  state customDate = ""
+  state customStart = ""
+  state customEnd = ""
+  state armed = 0 persist
+  state topics = ["work", "study", "reading", "meeting", "code"] persist
+  // Pomodoro state: phase and accumulated running seconds survive restarts.
+  state phase = "work" persist
+  state pomoAccum = 0 persist
+  state pomoRunSince = 0 persist
+  state cyclesDone = 0 persist
+  state alertAt = 0 persist
+  state alertPhase = "" persist
+  // Shared settings live in Download/timelog-settings.json; state carries the
+  // loaded copy. lastActive keeps the face's subject in step with the app.
+  state settings = null
+  state settingsSeen = false
+  state settingsLast = ""
+  state settingsAt = 0
+  state lastActive = ""
+  state dayOffset = 0
+  // Press feedback and direct manipulation (Apple-style): `down` is the key of
+  // the control under the finger, so it scales the instant the finger lands;
+  // the day panels and ledger rows follow the finger 1:1 (with rubber-band
+  // resistance past the ends) and settle elastically on release.
+  state down = ""
+  state bootAt = 0
+  state pending = null persist
+  state dayDrag = 0
+  state dayRaw = 0
+  state rowDrag = 0
+  state rowRaw = 0
+  state rowKey = 0
+  state lastWritten = ""
+  state lastWriteAt = 0
+
+  source now = clock every 1s
+  source backed = file("/sdcard/Download/timelog.json") json
+  source cfgFile = file("/sdcard/Download/timelog-settings.json") json
+
+  let palette = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16", "#6366f1", "#14b8a6", "#d946ef", "#eab308", "#f97316", "#64748b"]
+  let defaultSubjects = (topics ?? ["work"]).map((t, i) => ({name: t, color: palette[i % len(palette)], archived: false}))
+  let defaultCfg = {subjects: defaultSubjects, activeSubject: trim(subject) != "" ? trim(subject) : "work", mode: "stopwatch", preset: "standard", workMin: 25, shortMin: 5, longMin: 15, cyclesTarget: 4, goalMode: "hours", goalHours: clamp((goal ?? 7200) / 3600, 0.5, 12), goalBlocks: 2, blockPreset: "deepWork", weekends: false, sound: true, stickyAlerts: true}
+  let cfg = merge(defaultCfg, settings ?? {})
+  let inPomodoro = (cfg.mode ?? "stopwatch") == "pomodoro"
+  let workMin = max(num(cfg.workMin, 25), 1)
+  let shortMin = max(num(cfg.shortMin, 5), 1)
+  let longMin = max(num(cfg.longMin, 15), 0)
+  let cyclesTarget = max(round(num(cfg.cyclesTarget, 4)), 1)
+  let workSec = workMin * 60
+  let shortSec = shortMin * 60
+  let longSec = longMin * 60
+  let goalMode = (cfg.goalMode ?? "hours") == "blocks" ? "blocks" : "hours"
+  let goalHours = clamp(num(cfg.goalHours, 2), 0.5, 12)
+  let goalBlocks = clamp(round(num(cfg.goalBlocks, 2)), 1, 8)
+  let blockMin = (cfg.blockPreset ?? "deepWork") == "ultradian" ? 90 : 50
+  let blockSec = blockMin * 60
+  let weekendsEnabled = cfg.weekends == true
+  let soundOn = cfg.sound != false
+  let cfgSubjects = cfg.subjects ?? []
+  let activeSubjects = cfgSubjects.filter(s => !(s.archived ?? false))
+  let dowNames = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+  let todayDow = max(0, indexOf(dowNames, lower(fmtTime(now, "EEE", null, "en"))))
+  let todayRest = !weekendsEnabled && (todayDow == 0 || todayDow == 6)
+
+  let pomoRunning = pomoRunSince > 0
+  let phaseElapsed = pomoAccum + (pomoRunning ? max(0, now - pomoRunSince) : 0)
+  let phaseTotal = phase == "shortBreak" ? shortSec : phase == "longBreak" ? longSec : workSec
+  let phaseLeft = max(phaseTotal - phaseElapsed, 0)
+  let alertVisible = alertAt > 0
+  let alertAge = alertAt > 0 ? max(0, now - alertAt) : 0
+  let running = inPomodoro ? (phase == "work" && phaseElapsed > 0) : since > 0
+  let timed = !inPomodoro && since > 0 && endsAt > now
+  let countdown = timed ? max(endsAt - now, 0) : 0
+  let day = fmtTime(now, "yyyy-MM-dd")
+  let dayStart = parseTime(day)
+  let dayNoon = dayStart + 43200
+  // The log grouped by day once: a tick of the clock then costs no scan of it,
+  // and a year of entries still opens fast.
+  let byDay = groupBy(log ?? [], x => fmtTime(x.start, "yyyy-MM-dd"))
+  let today = get(byDay, day, [])
+  let done = sum(today, x => max(0, x.end - x.start))
+  let live = inPomodoro ? (phase == "work" ? phaseElapsed : 0) : (since > 0 ? max(0, now - since) : 0)
+  // Only the part of a live session that falls on today counts toward today
+  // (a stopwatch clocked in before midnight splits across days when logged).
+  let liveToday = inPomodoro ? (phase == "work" ? (dayStart != null ? min(phaseElapsed, max(0, now - dayStart)) : phaseElapsed) : 0) : (since > 0 && dayStart != null ? max(0, now - max(since, dayStart)) : 0)
+  let total = done + liveToday
+  let goalSec = max(goalHours * 3600, 60)
+  let todayBlocks = sum(today, x => floor((max(0, x.end - x.start) + 120) / blockSec)) + (running && liveToday > 0 ? floor((liveToday + 120) / blockSec) : 0)
+  let target = goalMode == "blocks" ? max(goalBlocks * blockSec, 60) : goalSec
+  let hourProgress = clamp(total / goalSec, 0, 1)
+  let blockProgress = clamp(todayBlocks / max(goalBlocks, 1), 0, 1)
+  let progress = goalMode == "blocks" ? blockProgress : hourProgress
+  let left = max(goalSec - total, 0)
+  let met = todayRest ? false : goalMode == "blocks" ? todayBlocks >= goalBlocks : total >= goalSec
+  // The bar under the clock is always the day's goal: logged so far against
+  // the goal, live time included. A timed session shows its countdown in the
+  // badge instead, so there is only ever one progress bar to read.
+  let barPct = progress * 100
+  let sessions = len(today)
+  let sessionWord = sessions == 1 ? "entry" : "entries"
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+  let pulse = floor(now) % 2 == 0
+  let subjectName = trim(subject) != "" ? trim(subject) : (trim(cfg.activeSubject ?? "") != "" ? trim(cfg.activeSubject ?? "") : "work")
+  let stopTint = mix(orange, foreground, 0.55)
+  // Live is the one warm signal on the sheet: a clocked-in session, the
+  // present moment on the rail, and the running row. Goal and action stay
+  // in the theme's accent, so the two never read as the same thing.
+  let liveTint = mix(orange, foreground, 0.28)
+  let todayActive = len(today) > 0 || running
+  let startOffset = todayActive ? 0 : 1
+  let streak = reduce(range(366), (acc, i) => acc.active && (len(get(byDay, fmtTime(dayNoon - (startOffset + i) * 86400, "yyyy-MM-dd"), [])) > 0 || (i == 0 && startOffset == 0 && running)) ? {active: true, n: acc.n + 1} : {active: false, n: acc.n}, {active: true, n: 0}).n
+  let todayDurs = today.map(x => max(0, x.end - x.start))
+  let depthDeep = sum(todayDurs, s => s >= 48 * 60 ? s : 0) + (running && liveToday >= 48 * 60 ? liveToday : 0)
+  let depthFocused = sum(todayDurs, s => s >= 23 * 60 && s < 48 * 60 ? s : 0) + (running && liveToday >= 23 * 60 && liveToday < 48 * 60 ? liveToday : 0)
+  let depthShallow = max(total - depthDeep - depthFocused, 0)
+
+  // Short, quiet durations: "2h 10m", "45m", "40s" — never "30m 0s".
+  let totalH = floor(total / 3600)
+  let totalShort = totalH > 0 ? (floor((total % 3600) / 60) > 0 ? "${totalH}h ${floor((total % 3600) / 60)}m" : "${totalH}h") : floor(total / 60) > 0 ? "${floor(total / 60)}m" : "${floor(total)}s"
+  let liveShort = floor(live / 3600) > 0 ? (floor((live % 3600) / 60) > 0 ? "${floor(live / 3600)}h ${floor((live % 3600) / 60)}m" : "${floor(live / 3600)}h") : floor(live / 60) > 0 ? "${floor(live / 60)}m" : "${floor(live)}s"
+  let leftShort = floor(left / 3600) > 0 ? (floor((left % 3600) / 60) > 0 ? "${floor(left / 3600)}h ${floor((left % 3600) / 60)}m" : "${floor(left / 3600)}h") : floor(left / 60) > 0 ? "${floor(left / 60)}m" : "${floor(left)}s"
+  let targetShort = floor(target / 3600) > 0 ? (floor((target % 3600) / 60) > 0 ? "${floor(target / 3600)}h ${floor((target % 3600) / 60)}m" : "${floor(target / 3600)}h") : "${floor(target / 60)}m"
+  let goalShort = goalMode == "blocks" ? "${goalBlocks} blk" : targetShort
+  let phaseLabel = phase == "shortBreak" ? "SHORT BREAK" : phase == "longBreak" ? "LONG BREAK" : "FOCUS"
+  let phaseClock = "${floor(phaseLeft / 60)}:${pad(floor(phaseLeft % 60), 2, "0")}"
+  let alertLabel = alertPhase == "work" ? "FOCUS DONE" : alertPhase == "longBreak" ? "LONG BREAK OVER" : "BREAK OVER"
+  let alertAgeShort = alertAge >= 3600 ? "${floor(alertAge / 3600)}h ago" : alertAge >= 60 ? "${floor(alertAge / 60)}m ago" : "${floor(alertAge)}s ago"
+
+  // The big clock is the day's total as h:mm:ss, ticking while clocked in. A
+  // timed session's countdown is the badge beside it, so the day's number
+  // never hides. The seconds ride smaller and muted beside the main digits,
+  // in a fixed cell, so the clock never shifts as digits change.
+  let shown = total
+  let heroMain = "${floor(shown / 3600)}:${pad(floor((shown % 3600) / 60), 2, "0")}"
+  let heroSec = ":${pad(floor(shown % 60), 2, "0")}"
+
+  let subjects = entries(groupBy((liveToday > 0 ? today + [{name: subjectName, start: now - liveToday, end: now}] : today), x => x.name != "" ? x.name : "untitled"))
+    .map(e => {
+      name: e.key,
+      secs: sum(e.value, x => max(0, x.end - x.start)),
+      n: len(e.value),
+      color: (cfgSubjects.filter(s => lower(s.name ?? "") == lower(e.key))[0] ?? {color: accent}).color
+    })
+    .sortBy(s => -s.secs)
+    .take(5)
+  let week = reverse(range(7).map(i => ({
+    day: fmtTime(dayNoon - i * 86400, "yyyy-MM-dd"),
+    label: fmtTime(dayNoon - i * 86400, "EEE", null, "en"),
+    num: fmtTime(dayNoon - i * 86400, "d"),
+    secs: sum(get(byDay, fmtTime(dayNoon - i * 86400, "yyyy-MM-dd"), []), x => max(0, x.end - x.start)) + (i == 0 ? liveToday : 0)
+  })))
+  let weekTotal = sum(week, d => d.secs)
+  let weekDays = count(week, d => d.secs > 0)
+  let weekDayWord = weekDays == 1 ? "day" : "days"
+  let weekBest = week.sortBy(d => -d.secs)[0]
+  let weekAvg = weekTotal / 7
+  let weekShort = floor(weekTotal / 3600) > 0 ? (floor((weekTotal % 3600) / 60) > 0 ? "${floor(weekTotal / 3600)}h ${floor((weekTotal % 3600) / 60)}m" : "${floor(weekTotal / 3600)}h") : floor(weekTotal / 60) > 0 ? "${floor(weekTotal / 60)}m" : "${floor(weekTotal)}s"
+  let bestShort = floor(weekBest.secs / 3600) > 0 ? (floor((weekBest.secs % 3600) / 60) > 0 ? "${floor(weekBest.secs / 3600)}h ${floor((weekBest.secs % 3600) / 60)}m" : "${floor(weekBest.secs / 3600)}h") : floor(weekBest.secs / 60) > 0 ? "${floor(weekBest.secs / 60)}m" : "${floor(weekBest.secs)}s"
+  let weekAvgShort = floor(weekAvg / 3600) > 0 ? (floor((weekAvg % 3600) / 60) > 0 ? "${floor(weekAvg / 3600)}h ${floor((weekAvg % 3600) / 60)}m" : "${floor(weekAvg / 3600)}h") : floor(weekAvg / 60) > 0 ? "${floor(weekAvg / 60)}m" : "${floor(weekAvg)}s"
+  let weekTarget = target * 7
+  let weekProgress = clamp(weekTotal / max(weekTarget, 1), 0, 1)
+  // Bars share one scale with the goal line, so a good day and a quiet one
+  // compare honestly, and the goal stays on the same line every week.
+  let weekScale = max(weekBest.secs * 1.12, target * 1.15, 60)
+  let breakNudge = running && !timed && live > 90 * 60
+
+  // Browsing past days: the rail and ledger follow dayOffset, the hero and
+  // week always stay on today. dayOffset is not persisted, so a fresh load
+  // lands back on today.
+  let viewStart = parseTime(fmtTime(dayNoon - dayOffset * 86400, "yyyy-MM-dd"))
+  let viewDay = fmtTime(viewStart, "yyyy-MM-dd")
+  let viewingToday = dayOffset == 0
+  let viewEntries = get(byDay, viewDay, []).sortBy(x => -x.start)
+  let viewDone = sum(viewEntries, x => max(0, x.end - x.start)) + (viewingToday ? liveToday : 0)
+  let viewSessions = len(viewEntries)
+  // What kind of day it was: when it started, and the longest single entry.
+  let viewFirst = viewSessions > 0 ? viewEntries.sortBy(x => x.start)[0].start : 0
+  let viewFirstAt = viewFirst > 0 ? viewFirst : running && viewingToday ? now - liveToday : 0
+  let viewLongest = viewSessions > 0 ? viewEntries.sortBy(x => -(max(0, x.end - x.start)))[0] : null
+  let viewLongestSecs = viewLongest ? max(0, viewLongest.end - viewLongest.start) : 0
+  let viewDoneShort = floor(viewDone / 3600) > 0 ? (floor((viewDone % 3600) / 60) > 0 ? "${floor(viewDone / 3600)}h ${floor((viewDone % 3600) / 60)}m" : "${floor(viewDone / 3600)}h") : floor(viewDone / 60) > 0 ? "${floor(viewDone / 60)}m" : "${floor(viewDone)}s"
+  let viewLongestShort = viewLongestSecs <= 0 ? "—" : floor(viewLongestSecs / 3600) > 0 ? (floor((viewLongestSecs % 3600) / 60) > 0 ? "${floor(viewLongestSecs / 3600)}h ${floor((viewLongestSecs % 3600) / 60)}m" : "${floor(viewLongestSecs / 3600)}h") : floor(viewLongestSecs / 60) > 0 ? "${floor(viewLongestSecs / 60)}m" : "${floor(viewLongestSecs)}s"
+
+  // The record file: timelog.json in Download is where the log actually
+  // lives. logJson is its canonical form; backedJson is the same form for
+  // whatever the file currently holds, so the face can tell its own writes
+  // from edits made outside it.
+  let logJson = toJson((log ?? []).map(e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})))
+  let backedJson = toJson((backed ?? []).map(e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})))
+
+  // Each finished session is split at local midnight into one record per day
+  // (newest segment first), so goals, streaks and the ledger stay accurate.
+  when pending != null {
+    let p = pending
+    let ps = floor(p.start ?? 0)
+    let pe = floor(p.end ?? 0)
+    if pe > ps {
+      let firstDay = parseTime(fmtTime(ps, "yyyy-MM-dd"))
+      let lastDay = parseTime(fmtTime(pe - 1, "yyyy-MM-dd"))
+      let count = max(1, round((lastDay - firstDay) / 86400) + 1)
+      let baseName = p.name ?? ""
+      let baseNote = p.note ?? ""
+      let baseMode = p.mode ?? "stopwatch"
+      let baseConf = p.confidence ?? ""
+      let pieces = range(count).map(i => ({
+        name: baseName,
+        note: baseNote,
+        start: max(ps, parseTime(fmtTime(firstDay + i * 86400 + 43200, "yyyy-MM-dd"))),
+        end: min(pe, parseTime(fmtTime(firstDay + i * 86400 + 86400 + 43200, "yyyy-MM-dd"))),
+        mode: baseMode,
+        confidence: baseConf
+      })).filter(x => x.end > x.start).reverse()
+      log = pieces + log
+    }
+    pending = null
+  }
+
+  at endsAt {
+    if endsAt > 0 && !inPomodoro && since > 0 && endsAt >= since {
+      pending = {name: subjectName, note: trim(note), start: since, end: endsAt, mode: "stopwatch", confidence: ""}
+      since = 0
+      endsAt = 0
+      note = ""
+      notify("time log", "${floor(length / 60)} minute session recorded")
+    } else if endsAt > 0 && (inPomodoro || since <= 0 || endsAt < since) {
+      endsAt = 0
+    }
+  }
+
+  // Pomodoro phase completion: record a finished focus block, advance to the
+  // next phase, and raise the overtime alert until the next phase starts.
+  when inPomodoro && pomoRunSince > 0 && phaseTotal > 0 && phaseElapsed >= phaseTotal {
+    let finished = phase
+    let duration = min(phaseElapsed, phaseTotal)
+    let endedAt = pomoRunSince + max(phaseTotal - pomoAccum, 0)
+    pomoRunSince = 0
+    pomoAccum = 0
+    alertAt = endedAt
+    alertPhase = finished
+    if finished == "work" {
+      if duration >= 60 {
+        pending = {name: subjectName, note: trim(note), start: endedAt - duration, end: endedAt, mode: "pomodoro", confidence: ""}
+        note = ""
+      }
+      let nextCycles = cyclesDone + 1
+      cyclesDone = nextCycles
+      let nextLong = longSec > 0 && nextCycles % cyclesTarget == 0
+      phase = nextLong ? "longBreak" : "shortBreak"
+      if soundOn { sound("~/.config/omalauncher/widgets/assets/study-break-end.ogg") }
+      if cfg.stickyAlerts != false { notify("study tracker", nextLong ? "focus done · long break ready" : "focus done · take a break") }
+    } else {
+      let wasLong = finished == "longBreak"
+      phase = "work"
+      if soundOn { sound("~/.config/omalauncher/widgets/assets/study-break-end.ogg") }
+      if cfg.stickyAlerts != false { notify("study tracker", wasLong ? "long break over · ready to focus" : "break over · ready to focus") }
+    }
+  }
+
+  // A zero-length long break never completes: fall straight back to work.
+  when inPomodoro && phase == "longBreak" && longSec <= 0 {
+    phase = "work"
+    pomoRunSince = 0
+    pomoAccum = 0
+    alertAt = 0
+    alertPhase = ""
+  }
+
+  when met && !todayRest && celebrated != day {
+    celebrated = day
+    notify("time log", "today's goal is met · ${totalShort} logged")
+  }
+
+  // Undo is a short-lived offer, shown for 15 seconds after a delete.
+  when undo != null && undoAt > 0 && now - undoAt >= 15 {
+    undo = null
+    undoAt = 0
+  }
+
+  // Boot grace: let the async file sources load before treating a missing
+  // file as empty and overwriting it.
+  when now > 0 && bootAt == 0 {
+    bootAt = now
+  }
+  // Shared settings file: same atomic write / external-adopt scheme as the log.
+  when !settingsSeen && now > 0 && cfgFile != null {
+    let incoming = merge(defaultCfg, cfgFile)
+    settingsLast = toJson(incoming)
+    settings = incoming
+    settingsSeen = true
+  }
+  when !settingsSeen && now > 0 && cfgFile == null && bootAt > 0 && now - bootAt > 3 {
+    let fresh = defaultCfg
+    settingsLast = toJson(fresh)
+    settings = fresh
+    settingsSeen = true
+    settingsAt = now
+    run("printf %s ${sh(toJson(fresh))} > /sdcard/Download/.timelog-settings.tmp && mv /sdcard/Download/.timelog-settings.tmp /sdcard/Download/timelog-settings.json")
+  }
+  when settingsSeen && cfgFile != null && toJson(merge(defaultCfg, cfgFile)) != settingsLast && now - settingsAt > 5 {
+    let incoming = merge(defaultCfg, cfgFile)
+    settingsLast = toJson(incoming)
+    settings = incoming
+  }
+  on settings {
+    if settingsSeen {
+      let js = toJson(merge(defaultCfg, settings ?? {}))
+      if js != settingsLast {
+        settingsLast = js
+        settingsAt = now
+        run("printf %s ${sh(js)} > /sdcard/Download/.timelog-settings.tmp && mv /sdcard/Download/.timelog-settings.tmp /sdcard/Download/timelog-settings.json")
+      }
+    }
+  }
+  when settingsSeen && !running && !pomoRunning && (cfg.activeSubject ?? "") != lastActive {
+    lastActive = cfg.activeSubject ?? ""
+    if trim(cfg.activeSubject ?? "") != "" { subject = cfg.activeSubject }
+  }
+
+  // If the mode changes outside the face (settings edited in the app), close
+  // the session that belongs to the old mode instead of leaving it hidden.
+  when settingsSeen && inPomodoro && since > 0 {
+    if now - since >= 60 {
+      let stopEnd = endsAt >= since && endsAt <= now ? endsAt : now
+      pending = {name: subjectName, note: trim(note), start: since, end: stopEnd, mode: "stopwatch", confidence: ""}
+      note = ""
+    }
+    since = 0
+    endsAt = 0
+  }
+  when settingsSeen && !inPomodoro && (pomoRunSince > 0 || pomoAccum > 0 || alertAt > 0 || phase != "work") {
+    if phase == "work" {
+      let worked = pomoAccum + (pomoRunSince > 0 ? max(0, now - pomoRunSince) : 0)
+      if worked >= 60 {
+        let dur = min(worked, workSec)
+        pending = {name: subjectName, note: trim(note), start: now - dur, end: now, mode: "pomodoro", confidence: ""}
+        note = ""
+      }
+    }
+    pomoRunSince = 0
+    pomoAccum = 0
+    alertAt = 0
+    alertPhase = ""
+    phase = "work"
+  }
+
+  // Keep the record file in step, atomically (write a temp file, rename):
+  // a non-empty file wins at startup; afterwards the face's own writes are
+  // recognised by content and ignored, while edits made outside the face
+  // (more than 5 s after its last write) are adopted into the log.
+  on backed first {
+    if backed != null {
+      log = backed
+      lastWritten = backedJson
+      lastWriteAt = now
+    }
+  }
+
+  when backed != null && backedJson != lastWritten && now - lastWriteAt > 5 {
+    log = backed
+  }
+
+  on log {
+    lastWritten = logJson
+    lastWriteAt = now
+    run("printf %s ${sh(logJson)} > /sdcard/Download/.timelog.tmp && mv /sdcard/Download/.timelog.tmp /sdcard/Download/timelog.json")
+  }
+
+  // If the file goes missing (deleted, or not yet there at startup), rewrite
+  // it from the log after the boot grace, once the file source has settled.
+  when bootAt > 0 && now - bootAt > 3 && backed == null && (backedJson != logJson || (lastWritten == "" && len(log) == 0)) {
+    lastWritten = logJson
+    lastWriteAt = now
+    run("printf %s ${sh(logJson)} > /sdcard/Download/.timelog.tmp && mv /sdcard/Download/.timelog.tmp /sdcard/Download/timelog.json")
+  }
+
+  background: linear(0, 0, 1, 1, [mix(accent, background, 0.9), background, background, mix(orange, background, 0.92)])
+
+  // ---- Redesigned interface -------------------------------------------------
+  // Bento dashboard: one clear hero, a calm composer, then the day as a
+  // timeline, a live ledger and compact insights. Subject colour follows each
+  // activity everywhere; accent belongs to goal and primary action.
+
+  let liveColor = (cfgSubjects.filter(s => lower(s.name ?? "") == lower(subjectName))[0] ?? {color: orange}).color
+  let viewRows = viewEntries.map(s => merge(s, {
+    tint: (cfgSubjects.filter(z => lower(z.name ?? "") == lower(s.name ?? ""))[0] ?? {color: accent}).color
+  }))
+  let prevWeekTotal = sum(range(7), i => sum(get(byDay, fmtTime(dayNoon - (i + 7) * 86400, "yyyy-MM-dd"), []), x => max(0, x.end - x.start)))
+  let weekDelta = prevWeekTotal > 0 ? round((weekTotal - prevWeekTotal) / prevWeekTotal * 100) : null
+  let canUndo = undo != null && undoAt > 0 && now - undoAt < 15
+  let viewLive = running && viewingToday
+  let viewCount = len(viewRows) + (viewLive ? 1 : 0)
+  let viewLongestAll = max(viewLongestSecs, viewLive ? liveToday : 0)
+  let viewLongestAllShort = viewLongestAll <= 0 ? "—" : floor(viewLongestAll / 3600) > 0 ? (floor((viewLongestAll % 3600) / 60) > 0 ? "${floor(viewLongestAll / 3600)}h ${floor((viewLongestAll % 3600) / 60)}m" : "${floor(viewLongestAll / 3600)}h") : floor(viewLongestAll / 60) > 0 ? "${floor(viewLongestAll / 60)}m" : "${floor(viewLongestAll)}s"
+  let weekBars = week.map(d => merge(d, {
+    segs: entries(groupBy(
+      (d.day == day && liveToday > 0 ? get(byDay, d.day, []) + [{name: subjectName, start: now - liveToday, end: now}] : get(byDay, d.day, [])),
+      x => x.name != "" ? x.name : "untitled"
+    ))
+      .map(e => ({
+        name: e.key,
+        secs: sum(e.value, x => max(0, x.end - x.start)),
+        color: (cfgSubjects.filter(s => lower(s.name ?? "") == lower(e.key))[0] ?? {color: accent}).color
+      }))
+      .filter(s => s.secs > 0)
+      .sortBy(s => -s.secs)
+  }))
+
+  let cardBg = linear(0, 0, 1, 1, [alpha(foreground, 0.085), alpha(foreground, 0.048), alpha(accent, 0.068)])
+  let raisedBg = linear(0, 0, 1, 1, [alpha(foreground, 0.095), alpha(foreground, 0.055), alpha(accent, 0.06)])
+  let hair = alpha(foreground, 0.14)
+  let mutedInk = alpha(foreground, 0.64)
+
+  component PanelLabel(t) {
+    Text { text: t; fontSize: 11; bold: true; letterSpacing: 1.3; color: alpha(foreground, 0.68) }
+  }
+
+  component ShortDur(s, tint = muted, isBold = false, alignEnd = false) {
+    let h = floor(s / 3600)
+    let m = floor((s % 3600) / 60)
+    Text {
+      text: h > 0 ? (m > 0 ? "${h}h ${m}m" : "${h}h") : m > 0 ? "${m}m" : "${floor(s)}s"
+      style: small
+      color: tint
+      bold: isBold
+      align: alignEnd ? "end" : "start"
+    }
+  }
+
+  component StatusPill(label, tint = accent) {
+    Row {
+      align: center
+      gap: 6
+      padding: [9, 6]
+      radius: 6 * corners
+      background: alpha(tint, 0.16)
+      border: 1
+      borderColor: alpha(tint, 0.34)
+      Canvas {
+        width: 7
+        height: 7
+        circle(3.5, 3.5, 2.6, fill: alpha(tint, pulse ? 1 : 0.38))
+      }
+      Text { text: label; fontSize: 10; bold: true; letterSpacing: 1; color: tint }
+    }
+  }
+
+  component StatCell(label, value, tint = foreground) {
+    Box {
+      background: alpha(foreground, 0.032)
+      border: 1
+      borderColor: alpha(foreground, 0.055)
+      radius: 11 * corners
+      padding: [8, 7]
+      weight: 1
+      Column {
+        gap: 0
+        Text { text: label; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.56); maxLines: 1 }
+        Text { text: value; fontSize: wide ? 15 : 14; bold: true; color: tint; maxLines: 1 }
+      }
+    }
+  }
+
+  component PunchRail() {
+    let startDay = viewStart
+    Canvas {
+      height: 78
+      fill: width
+      // A ruled day: a quiet track, coloured session blocks, and the now
+      // marker in warm orange.
+      let base = 62
+      rect(0, 20, width, 34, fill: alpha(foreground, 0.032), radius: 7 * corners)
+      for h in [6, 12, 18] {
+        let gx = h / 24 * width
+        rect(gx, 20, 1, 34, fill: alpha(foreground, 0.05))
+      }
+      if viewingToday {
+        let hereBand = clamp((now - startDay) / 86400, 0, 1) * width
+        rect(hereBand - 14, 20, 28, 34, fill: alpha(orange, 0.055))
+      }
+      for x in viewRows {
+        let a = clamp((x.start - startDay) / 86400, 0, 1) * width
+        let b = clamp((x.end - startDay) / 86400, 0, 1) * width
+        if b > a {
+          rect(a, 27, max(b - a, 3), 20, fill: alpha(x.tint, 0.86), radius: 5)
+          rect(a, 27, min(max(b - a, 3), 3), 20, fill: alpha(foreground, 0.28), radius: 2)
+          if b - a > 34 {
+            text("${max(1, round((x.end - x.start) / 60))}m", a + 6, 37, size: 8, bold: true, color: background)
+          }
+        }
+      }
+      if running && viewingToday {
+        let a = clamp((now - live - startDay) / 86400, 0, 1) * width
+        let b = clamp((now - startDay) / 86400, 0, 1) * width
+        if b > a {
+          rect(a, 26, max(b - a, 3), 22, fill: alpha(orange, 0.76), radius: 5)
+          if b - a > 38 {
+            text("live", a + 6, 37, size: 8, bold: true, color: background)
+          }
+        }
+      }
+      for h in range(25) {
+        let x = h / 24 * width
+        let major = h % 6 == 0
+        rect(x, base, 1, major ? 8 : 4, fill: alpha(foreground, major ? 0.34 : 0.14))
+      }
+      if viewingToday {
+        let here = clamp((now - startDay) / 86400, 0, 1) * width
+        let tx = clamp(here, 25, width - 25)
+        rect(tx - 23, 0, 46, 15, fill: alpha(background, 0.88), radius: 5 * corners)
+        rect(tx - 23, 0, 46, 15, stroke: alpha(orange, 0.25), width: 1, radius: 5 * corners)
+        text(fmtTime(now, "HH:mm"), tx, 8, size: 8, bold: true, color: liveTint, align: "center")
+        rect(here - 1, 16, 2, 50, fill: alpha(liveTint, 0.9))
+        circle(here, 16, 3, fill: liveTint)
+      }
+      for h in [0, 6, 12, 18, 24] {
+        let x = h / 24 * width
+        text(h < 10 ? "0${h}" : "${h}", x, 74, size: 9, color: alpha(foreground, 0.52), align: h == 0 ? "start" : h == 24 ? "end" : "center")
+      }
+    }
+  }
+
+  component Header() {
+    Row {
+      align: center
+      gap: 12
+      Canvas {
+        width: 40
+        height: 40
+        rect(0, 0, 40, 40, fill: alpha(accent, 0.15), radius: 12 * corners)
+        rect(0.5, 0.5, 39, 39, stroke: alpha(accent, 0.28), width: 1, radius: 12 * corners)
+        circle(20, 20, 11, stroke: accent, width: 1.8)
+        line(20, 20, 20, 12.5, stroke: accent, width: 1.8, cap: round)
+        line(20, 20, 26, 23, stroke: accent, width: 1.8, cap: round)
+        circle(20, 20, 2, fill: accent)
+        if running {
+          circle(33, 8, 3.2, fill: alpha(orange, pulse ? 1 : 0.35))
+        }
+      }
+      Column {
+        weight: 1
+        gap: 0
+        Text { text: "time log"; fontSize: wide ? 28 : 25; fontWeight: 300; letterSpacing: -0.4; maxLines: 1 }
+        Text {
+          text: fmtTime(now, "EEEE d MMMM") + (todayRest ? " · weekend rest" : running ? " · in session" : " · ready")
+          fontSize: 11
+          color: mutedInk
+          maxLines: 1
+        }
+      }
+      if wide && weekTotal > 0 {
+        Row {
+          align: center
+          gap: 6
+          padding: [9, 11]
+          background: alpha(foreground, 0.045)
+          border: 1
+          borderColor: alpha(foreground, 0.07)
+          radius: 8 * corners
+          Text { text: "THIS WEEK"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.55) }
+          Text { text: weekShort; fontSize: 11; bold: true; color: foreground }
+          if weekDelta != null {
+            Text {
+              text: weekDelta >= 0 ? "↑ ${weekDelta}%" : "↓ ${abs(weekDelta)}%"
+              fontSize: 9.5
+              bold: true
+              color: weekDelta >= 0 ? accent : muted
+            }
+          }
+        }
+      }
+      if streak > 0 {
+        Row {
+          align: center
+          gap: 6
+          padding: [9, 11]
+          background: alpha(accent, 0.12)
+          border: 1
+          borderColor: alpha(accent, 0.26)
+          radius: 8 * corners
+          Canvas {
+            width: 7
+            height: 7
+            circle(3.5, 3.5, 2.8, fill: accent)
+          }
+          Text { text: "${streak} ${streak == 1 ? "day" : "days"} streak"; fontSize: 11; bold: true; color: foreground; maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  component ClockButton() {
+    let busy = inPomodoro ? pomoRunning : since > 0
+    let ink = busy ? foreground : background
+    let buttonBg = busy ? linear(0, 0, 0, 1, [mix(orange, background, 0.58), mix(orange, background, 0.68), mix(accent, background, 0.74)]) : linear(0, 0, 0, 1, [mix(accent, foreground, 0.16), accent, mix(accent, background, 0.12)])
+    let phaseWord = phase == "shortBreak" ? "short break" : phase == "longBreak" ? "long break" : "focus"
+    let label = inPomodoro ? (alertAt > 0 ? "start ${phaseWord}" : pomoRunning ? (phase == "work" ? "pause focus" : "pause break") : (phaseElapsed > 0 ? "resume ${phaseWord}" : "start ${phaseWord}")) : (since > 0 ? (timed ? "stop early & log" : "clock out & log") : "clock in")
+    let sub = inPomodoro ? (alertAt > 0 ? "${alertLabel} · ${alertAgeShort}" : pomoRunning ? "${subjectName} · ${phaseLabel} · ${phaseClock} left" : "${subjectName} · ${phaseClock} left") : (since > 0 ? (timed ? "${subjectName} · ${liveShort} · ends ${fmtTime(endsAt, "HH:mm")}" : "${subjectName} · ${liveShort} so far") : "starts a session at ${fmtTime(now, "HH:mm")}")
+    Row {
+      fill: width
+      align: center
+      gap: 11
+      padding: [11, 14]
+      background: buttonBg
+      border: busy ? 1 : 0
+      borderColor: alpha(orange, 0.6)
+      radius: 18 * corners
+      scale: down == "clock" ? 0.975 : 1
+      animate scale: spring(1, 450)
+      ripple: false
+      onPress: down = "clock"
+      onRelease: down = ""
+      onTap: {
+        haptic()
+        customOpen = ""
+        if inPomodoro {
+          if alertAt > 0 {
+            alertAt = 0
+            alertPhase = ""
+            pomoAccum = 0
+            pomoRunSince = now
+          } else if pomoRunning {
+            pomoAccum = phaseElapsed
+            pomoRunSince = 0
+          } else {
+            pomoRunSince = now
+          }
+        } else if since > 0 {
+          pending = {name: subjectName, note: trim(note), start: since, end: now, mode: "stopwatch", confidence: ""}
+          since = 0
+          endsAt = 0
+          note = ""
+        } else {
+          subject = subjectName
+          since = now
+          endsAt = 0
+        }
+      }
+      Canvas {
+        width: 36
+        height: 36
+        circle(18, 18, 17, fill: alpha(ink, 0.13))
+        if busy {
+          rect(12, 12, 12, 12, fill: ink, radius: 2.5)
+        } else {
+          circle(18, 18, 10, stroke: ink, width: 2)
+          for i in range(4) {
+            rotate(i * 90, 18, 18) { line(18, 8.5, 18, 10.5, stroke: alpha(ink, 0.5), width: 1) }
+          }
+          line(18, 18, 12.5, 14, stroke: ink, width: 2.5, cap: round)
+          line(18, 18, 25.8, 13.5, stroke: ink, width: 1.8, cap: round)
+          circle(18, 18, 1.8, fill: ink)
+        }
+      }
+      Column {
+        weight: 1
+        gap: 0
+        Text { text: label; fontSize: 17; bold: true; color: ink; maxLines: 1 }
+        Text { text: sub; fontSize: 10.5; color: alpha(ink, 0.68); maxLines: 1 }
+      }
+      Text { text: "→"; fontSize: 18; color: alpha(ink, 0.72); padding: [0, 2] }
+    }
+  }
+
+  component Hero() {
+    let activeAny = running || (inPomodoro && pomoRunning)
+    let heroBg = activeAny ? linear(0, 0, 1, 1, [alpha(orange, 0.13), alpha(foreground, 0.055), alpha(orange, 0.035)]) : met ? linear(0, 0, 1, 1, [alpha(accent, 0.15), alpha(foreground, 0.055), alpha(orange, 0.025)]) : linear(0, 0, 1, 1, [alpha(foreground, 0.1), alpha(foreground, 0.052), alpha(accent, 0.085)])
+    let heroEdge = activeAny ? alpha(orange, 0.36) : met ? alpha(accent, 0.4) : hair
+    let cyclePos = cyclesDone > 0 && cyclesDone % cyclesTarget == 0 ? cyclesTarget : cyclesDone % cyclesTarget
+    let goalLine = todayRest ? "weekend rest" : met ? "✓ goal met" : goalMode == "blocks" ? "${max(goalBlocks - todayBlocks, 0)} blocks left" : total == 0 ? "${goalShort} to goal" : "${leftShort} left"
+    Box {
+      fill: width
+      background: heroBg
+      frost: 24
+      border: 1
+      borderColor: heroEdge
+      radius: 26 * corners
+      padding: [14, 15]
+      Column {
+        gap: 9
+        Row {
+          align: center
+          gap: 8
+          if inPomodoro {
+            if alertAt > 0 {
+              StatusPill { label: alertLabel; tint: orange }
+              Text { text: "${alertAgeShort}"; style: small; bold: true; color: liveTint }
+              Spacer { weight: 1 }
+              Text { text: "overtime"; style: small; bold: true; color: yellow }
+            } else {
+              StatusPill { label: phaseLabel; tint: phase == "work" ? orange : accent }
+              Text { text: pomoRunning ? "ends ${fmtTime(now + phaseLeft, "HH:mm")}" : (phaseElapsed > 0 ? "paused" : "ready"); style: small; bold: true; color: liveTint }
+              Spacer { weight: 1 }
+              Row {
+                align: center
+                gap: 3
+                for i in range(cyclesTarget) {
+                  Box { width: 6; height: 6; radius: 3; background: i < cyclePos ? accent : alpha(foreground, 0.18) }
+                }
+              }
+            }
+          } else if running {
+            StatusPill { label: timed ? "TIMED" : "CLOCKED IN"; tint: orange }
+            Text { text: timed ? "ends ${fmtTime(endsAt, "HH:mm")}" : "since ${fmtTime(since, "HH:mm")}"; style: small; bold: true; color: liveTint }
+            Spacer { weight: 1 }
+            if timed {
+              ShortDur { s: countdown; tint: liveTint; isBold: true }
+              Text { text: "left"; style: small; color: muted }
+            } else if breakNudge {
+              Text { text: "take a break"; style: small; bold: true; color: yellow }
+            }
+          } else {
+            PanelLabel { t: "DAY TOTAL" }
+            Spacer { weight: 1 }
+            Text {
+              text: todayRest ? "rest day" : met ? "✓ ${round(barPct)}%" : "goal ${goalShort}"
+              fontSize: 10
+              bold: true
+              color: met ? foreground : accent
+              padding: [9, 5]
+              background: alpha(accent, met ? 0.18 : 0.09)
+              border: 1
+              borderColor: alpha(accent, met ? 0.35 : 0.16)
+              radius: 6 * corners
+            }
+          }
+        }
+        Row {
+          align: center
+          gap: 12
+          Column {
+            weight: 1
+            gap: 1
+            Text {
+              spans: [heroMain, {text: heroSec, color: mutedInk, fontSize: wide ? 24 : 20, fontWeight: 200, letterSpacing: -1}]
+              fontSize: wide ? 54 : 46
+              fontWeight: 200
+              letterSpacing: -2
+              color: foreground
+              maxLines: 1
+            }
+            if inPomodoro {
+              Text {
+                text: alertAt > 0 ? "${alertLabel} · next ${phaseLabel}" : phase == "work" ? (running ? "${subjectName} · ${liveShort} focus${pomoRunning ? "" : " · paused"}" : "${subjectName} · ${workMin}m focus · ${shortMin}m break") : "${subjectName} · ${phaseLabel}${pomoRunning ? " · ${phaseClock} left" : " · paused"}"
+                fontSize: 12
+                color: liveTint
+                maxLines: 1
+              }
+            } else if running {
+              Text {
+                text: timed ? "${subjectName} · ${floor(length / 60)} min session" : "${subjectName} · clocked in ${fmtAgo(since, now)}"
+                fontSize: 12
+                color: liveTint
+                maxLines: 1
+              }
+            } else {
+              Text {
+                text: sessions > 0 ? "${sessions} ${sessionWord} today" : "not clocked in yet"
+                fontSize: 12
+                color: mutedInk
+                maxLines: 1
+              }
+            }
+          }
+          Box {
+            width: 86
+            height: 86
+            align: center
+            Canvas {
+              width: 86
+              height: 86
+              circle(43, 43, 35, stroke: alpha(foreground, 0.1), width: 7)
+              if progress > 0 {
+                arc(43, 43, 35, 0, max(progress * 359.9, 2), stroke: met ? foreground : todayRest ? alpha(accent, 0.6) : accent, width: 7, cap: round)
+              }
+            }
+            Column {
+              width: 86
+              align: center
+              justify: center
+              gap: 0
+              Text { text: todayRest ? "rest" : "${round(barPct)}%"; fontSize: todayRest ? 13 : 17; bold: true; align: center; fill: width }
+              Text { text: todayRest ? "weekend" : goalMode == "blocks" ? "${todayBlocks}/${goalBlocks}" : "of goal"; fontSize: 8; color: mutedInk; align: center; fill: width }
+            }
+          }
+        }
+        Row {
+          align: center
+          gap: 6
+          Text {
+            text: goalLine
+            fontSize: 11
+            bold: met
+            color: met ? foreground : mutedInk
+            weight: 1
+            maxLines: 1
+          }
+          Row {
+            align: center
+            gap: 2
+            padding: 3
+            background: alpha(foreground, 0.04)
+            border: 1
+            borderColor: alpha(foreground, 0.06)
+            radius: 9 * corners
+            Text {
+              text: "−"
+              fontSize: 15
+              width: 30
+              align: center
+              padding: [0, 8]
+              color: (goalMode == "blocks" ? goalBlocks <= 1 : goalHours <= 0.5) ? muted : foreground
+              background: alpha(foreground, 0.06)
+              radius: 6 * corners
+              scale: down == "goalMinus" ? 0.92 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "goalMinus"
+              onRelease: down = ""
+              onTap: { haptic("light"); if goalMode == "blocks" { settings = merge(cfg, {goalBlocks: max(goalBlocks - 1, 1)}) } else { settings = merge(cfg, {goalHours: clamp(goalHours - 0.5, 0.5, 12)}) } }
+            }
+            Text { text: goalShort; fontSize: 11; bold: true; width: 44; align: center }
+            Text {
+              text: "+"
+              fontSize: 15
+              width: 30
+              align: center
+              padding: [0, 8]
+              color: (goalMode == "blocks" ? goalBlocks >= 8 : goalHours >= 12) ? muted : foreground
+              background: alpha(foreground, 0.06)
+              radius: 6 * corners
+              scale: down == "goalPlus" ? 0.92 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "goalPlus"
+              onRelease: down = ""
+              onTap: { haptic("light"); if goalMode == "blocks" { settings = merge(cfg, {goalBlocks: min(goalBlocks + 1, 8)}) } else { settings = merge(cfg, {goalHours: clamp(goalHours + 0.5, 0.5, 12)}) } }
+            }
+          }
+        }
+        ClockButton { }
+        if inPomodoro {
+          Row {
+            align: center
+            gap: 8
+            wrap: true
+            Text {
+              text: "stop & log"
+              fontSize: 11
+              bold: true
+              color: alpha(foreground, 0.78)
+              padding: [10, 8]
+              background: alpha(foreground, 0.05)
+              border: 1
+              borderColor: alpha(foreground, 0.07)
+              radius: 8 * corners
+              scale: down == "pomoStop" ? 0.95 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "pomoStop"
+              onRelease: down = ""
+              onTap: {
+                haptic("light")
+                if phase == "work" && live >= 60 {
+                  pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                  note = ""
+                }
+                pomoRunSince = 0
+                pomoAccum = 0
+                alertAt = 0
+                alertPhase = ""
+                phase = "work"
+              }
+            }
+            Text {
+              text: "skip phase"
+              fontSize: 11
+              bold: true
+              color: alpha(foreground, 0.72)
+              padding: [10, 8]
+              background: alpha(foreground, 0.05)
+              border: 1
+              borderColor: alpha(foreground, 0.07)
+              radius: 8 * corners
+              scale: down == "pomoSkip" ? 0.95 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "pomoSkip"
+              onRelease: down = ""
+              onTap: {
+                haptic("light")
+                if phase == "work" {
+                  if live >= 60 {
+                    pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                    note = ""
+                  }
+                  let nextCycles = cyclesDone + 1
+                  cyclesDone = nextCycles
+                  let nextLong = longSec > 0 && nextCycles % cyclesTarget == 0
+                  phase = nextLong ? "longBreak" : "shortBreak"
+                } else {
+                  phase = "work"
+                }
+                pomoRunSince = 0
+                pomoAccum = 0
+                alertAt = 0
+                alertPhase = ""
+              }
+            }
+            Spacer { weight: 1 }
+            Text { text: "${workMin}/${shortMin}/${longMin}m"; style: small; color: muted }
+          }
+        }
+      }
+    }
+  }
+
+  component ModeToggle() {
+    Row {
+      gap: 3
+      padding: 3
+      background: alpha(foreground, 0.04)
+      border: 1
+      borderColor: alpha(foreground, 0.06)
+      radius: 10 * corners
+      for m in [{key: "stopwatch", label: "stopwatch"}, {key: "pomodoro", label: "pomodoro"}] {
+        let activeMode = (inPomodoro ? "pomodoro" : "stopwatch") == m.key
+        Text {
+          text: m.label
+          fontSize: 10.5
+          bold: activeMode
+          color: activeMode ? background : alpha(foreground, 0.72)
+          background: activeMode ? accent : transparent
+          padding: [8, 7]
+          radius: 7 * corners
+          scale: down == "mode:" + m.key ? 0.95 : 1
+          animate scale: spring(1, 450)
+          ripple: false
+          onPress: down = "mode:" + m.key
+          onRelease: down = ""
+          onTap: {
+            haptic("light")
+            customOpen = ""
+            if m.key != (inPomodoro ? "pomodoro" : "stopwatch") {
+              if inPomodoro {
+                if phase == "work" && live >= 60 {
+                  pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                  note = ""
+                }
+                pomoRunSince = 0
+                pomoAccum = 0
+                alertAt = 0
+                alertPhase = ""
+                phase = "work"
+              } else {
+                if since > 0 && live >= 60 {
+                  pending = {name: subjectName, note: trim(note), start: since, end: now, mode: "stopwatch", confidence: ""}
+                  note = ""
+                }
+                since = 0
+                endsAt = 0
+              }
+              settings = merge(cfg, {mode: m.key})
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component SubjectChip(s) {
+    let on = lower(trim(subject)) == lower(s.name ?? "")
+    let chipColor = s.color ?? accent
+    Row {
+      align: center
+      gap: 6
+      padding: [11, 8]
+      background: on ? alpha(chipColor, 0.24) : alpha(foreground, 0.035)
+      border: 1
+      borderColor: on ? alpha(chipColor, 0.78) : alpha(foreground, 0.075)
+      radius: 9 * corners
+      animate background: tween(180ms, "out")
+      scale: down == "subject:" + (s.name ?? "") ? 0.96 : 1
+      animate scale: spring(1, 450)
+      ripple: false
+      onPress: down = "subject:" + (s.name ?? "")
+      onRelease: down = ""
+      onTap: {
+        haptic("light")
+        subject = s.name ?? ""
+        settings = merge(cfg, {activeSubject: s.name ?? ""})
+      }
+      onLongPress: {
+        haptic("medium")
+        let rest = activeSubjects.filter(z => lower(z.name ?? "") != lower(s.name ?? ""))
+        let firstRest = rest[0] ?? {name: ""}
+        let nextName = firstRest.name ?? ""
+        let nextSubjects = (cfg.subjects ?? []).map(z => lower(z.name ?? "") == lower(s.name ?? "") ? merge(z, {archived: true}) : z)
+        let wasActive = lower(trim(subject)) == lower(s.name ?? "") || lower(cfg.activeSubject ?? "") == lower(s.name ?? "")
+        settings = merge(cfg, {subjects: nextSubjects, activeSubject: wasActive ? nextName : (cfg.activeSubject ?? "")})
+        if wasActive && nextName != "" { subject = nextName }
+      }
+      Canvas {
+        width: 8
+        height: 8
+        circle(4, 4, 3.2, fill: chipColor)
+      }
+      Text { text: lower(s.name ?? ""); fontSize: 11.5; bold: on; color: on ? foreground : alpha(foreground, 0.76) }
+    }
+  }
+
+  component Topics() {
+    Row {
+      gap: 6
+      wrap: true
+      for s in activeSubjects key s.name {
+        SubjectChip { s: s }
+      }
+      if trim(subject) != "" && count(activeSubjects, s => lower(s.name ?? "") == lower(trim(subject))) == 0 {
+        Text {
+          text: "+ save subject"
+          fontSize: 11
+          bold: true
+          color: foreground
+          padding: [12, 8]
+          border: 1
+          borderColor: alpha(foreground, 0.14)
+          background: alpha(foreground, 0.035)
+          radius: 9 * corners
+          scale: down == "saveTopic" ? 0.96 : 1
+          animate scale: spring(1, 450)
+          ripple: false
+          onPress: down = "saveTopic"
+          onRelease: down = ""
+          onTap: {
+            haptic("light")
+            let clean = trim(subject)
+            if clean != "" {
+              let existing = (cfg.subjects ?? []).filter(s => lower(s.name ?? "") == lower(clean))[0]
+              let next = existing != null ? (cfg.subjects ?? []).map(s => lower(s.name ?? "") == lower(clean) ? merge(s, {archived: false}) : s) : (cfg.subjects ?? []) + [{name: clean, color: palette[len(cfg.subjects ?? []) % len(palette)], archived: false}]
+              settings = merge(cfg, {subjects: next, activeSubject: clean})
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component SessionFields() {
+    Box {
+      fill: width
+      background: alpha(foreground, 0.045)
+      border: 1
+      borderColor: alpha(foreground, 0.09)
+      radius: 13 * corners
+      padding: [9, 4]
+      Column {
+        gap: 2
+        Input {
+          fill: width
+          text: subject
+          placeholder: "what are you doing?"
+          fontSize: 16
+          underline: false
+          onChange: subject = value
+        }
+        Box { height: 1; fill: width; background: alpha(foreground, 0.065) }
+        Input {
+          fill: width
+          text: note
+          placeholder: "add a note (optional)"
+          fontSize: 12
+          underline: false
+          onChange: note = value
+        }
+      }
+    }
+  }
+
+  component QuickActions() {
+    Column {
+      gap: 6
+      if !inPomodoro {
+        if !running {
+          Row {
+            gap: 6
+            align: center
+            wrap: true
+            Text { text: "timer"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.52); width: 58 }
+            for m in [25, 45, 60] {
+              Text {
+                text: "${m}m"
+                fontSize: 11
+                bold: true
+                color: foreground
+                padding: [10, 8]
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.075)
+                radius: 8 * corners
+                scale: down == "timed${m}" ? 0.94 : 1
+                animate scale: spring(1, 450)
+                ripple: false
+                onPress: down = "timed${m}"
+                onRelease: down = ""
+                onTap: { haptic(); customOpen = ""; length = m * 60; subject = subjectName; since = now; endsAt = now + length }
+              }
+            }
+            Text {
+              text: "custom…"
+              fontSize: 11
+              bold: true
+              color: accent
+              padding: [10, 8]
+              background: alpha(accent, 0.1)
+              border: 1
+              borderColor: alpha(accent, 0.26)
+              radius: 8 * corners
+              scale: down == "customTimerBtn" ? 0.94 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "customTimerBtn"
+              onRelease: down = ""
+              onTap: { haptic("light"); customOpen = customOpen == "timer" ? "" : "timer" }
+            }
+          }
+        }
+        Row {
+          gap: 6
+          align: center
+          wrap: true
+          Text { text: "backfill"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.52); width: 58 }
+          for m in [15, 30, 60] {
+            Text {
+              text: "+${m}m"
+              fontSize: 11
+              bold: true
+              color: foreground
+              padding: [10, 8]
+              background: alpha(foreground, 0.045)
+              border: 1
+              borderColor: alpha(foreground, 0.075)
+              radius: 8 * corners
+              scale: down == "back${m}" ? 0.94 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "back${m}"
+              onRelease: down = ""
+              onTap: { haptic(); customOpen = ""; pending = {name: subjectName, note: trim(note), start: now - m * 60, end: now, mode: "stopwatch", confidence: ""}; note = "" }
+            }
+          }
+          Text {
+            text: customOpen == "entry" ? "close" : "custom…"
+            fontSize: 11
+            bold: true
+            color: customOpen == "entry" ? foreground : accent
+            padding: [10, 8]
+            background: customOpen == "entry" ? alpha(foreground, 0.08) : alpha(accent, 0.1)
+            border: 1
+            borderColor: customOpen == "entry" ? alpha(foreground, 0.18) : alpha(accent, 0.26)
+            radius: 8 * corners
+            scale: down == "customEntryBtn" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "customEntryBtn"
+            onRelease: down = ""
+            onTap: {
+              haptic("light")
+              if customOpen == "entry" {
+                customOpen = ""
+              } else {
+                if viewingToday {
+                  let s0 = max(now - 3600, dayStart)
+                  let e0 = max(now, s0 + 60)
+                  customDate = fmtTime(s0, "yyyy-MM-dd")
+                  customStart = fmtTime(s0, "HH:mm")
+                  customEnd = fmtTime(e0, "HH:mm")
+                } else {
+                  customDate = fmtTime(dayNoon - dayOffset * 86400, "yyyy-MM-dd")
+                  customStart = "09:00"
+                  customEnd = "10:00"
+                }
+                customOpen = "entry"
+              }
+            }
+          }
+        }
+      } else {
+        Row {
+          gap: 6
+          align: center
+          wrap: true
+          Text { text: "preset"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.52); width: 58 }
+          for p in [{key: "standard", label: "Standard", w: 25, s: 5, l: 15}, {key: "deepWork", label: "Deep Work", w: 50, s: 10, l: 30}, {key: "ultradian", label: "Ultradian", w: 90, s: 20, l: 0}] {
+            let pOn = (cfg.preset ?? "standard") == p.key
+            Text {
+              text: p.label
+              fontSize: 10.5
+              bold: pOn
+              color: pOn ? background : alpha(foreground, 0.76)
+              background: pOn ? accent : alpha(foreground, 0.04)
+              border: 1
+              borderColor: pOn ? accent : alpha(foreground, 0.075)
+              padding: [10, 8]
+              radius: 8 * corners
+              scale: down == "preset:" + p.key ? 0.95 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "preset:" + p.key
+              onRelease: down = ""
+              onTap: {
+                haptic("light")
+                if p.key != (cfg.preset ?? "standard") {
+                  if inPomodoro {
+                    if phase == "work" && live >= 60 {
+                      pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                      note = ""
+                    }
+                    pomoRunSince = 0
+                    pomoAccum = 0
+                    alertAt = 0
+                    alertPhase = ""
+                    phase = "work"
+                    cyclesDone = 0
+                  }
+                  settings = merge(cfg, {preset: p.key, workMin: p.w, shortMin: p.s, longMin: p.l})
+                }
+              }
+            }
+          }
+          if indexOf(["standard", "deepWork", "ultradian"], cfg.preset ?? "standard") < 0 {
+            Text { text: "custom ${workMin}/${shortMin}/${longMin}m"; style: small; color: muted; padding: [10, 4] }
+          }
+        }
+      }
+    }
+  }
+
+  component CustomTimePanel() {
+    let mins = round(num(customMin, 0))
+    let timerValid = mins >= 1 && mins <= 600
+    let fromAt = parseTime(trim(customDate) + " " + trim(customStart), "yyyy-MM-dd HH:mm")
+    let toAt = parseTime(trim(customDate) + " " + trim(customEnd), "yyyy-MM-dd HH:mm")
+    let entryValid = fromAt != null && toAt != null && toAt > fromAt
+    let entryDur = entryValid ? toAt - fromAt : 0
+    let eh = floor(entryDur / 3600)
+    let em = floor((entryDur % 3600) / 60)
+    let entryDurText = entryDur <= 0 ? "" : eh > 0 ? "${eh}h${em > 0 ? " ${em}m" : ""}" : em > 0 ? "${em}m" : "${entryDur}s"
+    if customOpen == "timer" && !inPomodoro && !running {
+      Column {
+        fill: width
+        gap: 7
+        background: alpha(accent, 0.08)
+        border: 1
+        borderColor: alpha(accent, 0.28)
+        radius: 13 * corners
+        padding: [9, 10]
+        Row {
+          align: center
+          gap: 6
+          Text { text: "CUSTOM TIMER"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.55) }
+          Spacer { weight: 1 }
+          Text {
+            text: "close"
+            fontSize: 10
+            bold: true
+            color: muted
+            padding: [5, 6]
+            radius: 7 * corners
+            onTap: { haptic("light"); customOpen = "" }
+          }
+        }
+        Row {
+          align: center
+          gap: 6
+          Box {
+            weight: 1
+            background: alpha(foreground, 0.05)
+            border: 1
+            borderColor: alpha(foreground, 0.1)
+            radius: 9 * corners
+            padding: [4, 7]
+            Input {
+              fill: width
+              text: customMin
+              placeholder: "minutes"
+              fontSize: 14
+              underline: false
+              focus: true
+              onChange: customMin = value
+              onSubmit: {
+                if timerValid {
+                  haptic("light")
+                  length = mins * 60
+                  subject = subjectName
+                  since = now
+                  endsAt = now + length
+                  customOpen = ""
+                }
+              }
+            }
+          }
+          Text {
+            text: "start timer"
+            fontSize: 10.5
+            bold: true
+            color: background
+            background: timerValid ? accent : alpha(accent, 0.35)
+            padding: [10, 12]
+            radius: 9 * corners
+            scale: down == "customStart" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "customStart"
+            onRelease: down = ""
+            onTap: {
+              if timerValid {
+                haptic("light")
+                length = mins * 60
+                subject = subjectName
+                since = now
+                endsAt = now + length
+                customOpen = ""
+              }
+            }
+          }
+        }
+        if timerValid {
+          Text { text: "${mins}m focused session · ends ${fmtTime(now + mins * 60, "HH:mm")}"; fontSize: 10; color: muted; maxLines: 1 }
+        } else {
+          Text { text: "enter 1 to 600 minutes"; fontSize: 10; color: stopTint; maxLines: 1 }
+        }
+      }
+    }
+    if customOpen == "entry" && !inPomodoro {
+      Column {
+        fill: width
+        gap: 7
+        background: alpha(accent, 0.08)
+        border: 1
+        borderColor: alpha(accent, 0.28)
+        radius: 13 * corners
+        padding: [9, 10]
+        Row {
+          align: center
+          gap: 6
+          Text { text: "CUSTOM TIME"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.55) }
+          Spacer { weight: 1 }
+          Text {
+            text: "close"
+            fontSize: 10
+            bold: true
+            color: muted
+            padding: [5, 6]
+            radius: 7 * corners
+            onTap: { haptic("light"); customOpen = "" }
+          }
+        }
+        Row {
+          gap: 5
+          Column {
+            weight: 1.3
+            gap: 3
+            Text { text: "DATE"; fontSize: 8.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+            Box {
+              fill: width
+              background: alpha(foreground, 0.05)
+              border: 1
+              borderColor: alpha(foreground, 0.1)
+              radius: 8 * corners
+              padding: [3, 6]
+              Input { fill: width; text: customDate; placeholder: "YYYY-MM-DD"; fontSize: 11; underline: false; focus: true; onChange: customDate = value }
+            }
+          }
+          Column {
+            weight: 0.85
+            gap: 3
+            Text { text: "START"; fontSize: 8.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+            Box {
+              fill: width
+              background: alpha(foreground, 0.05)
+              border: 1
+              borderColor: alpha(foreground, 0.1)
+              radius: 8 * corners
+              padding: [3, 6]
+              Input { fill: width; text: customStart; placeholder: "HH:mm"; fontSize: 11; underline: false; onChange: customStart = value }
+            }
+          }
+          Column {
+            weight: 0.85
+            gap: 3
+            Text { text: "END"; fontSize: 8.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+            Box {
+              fill: width
+              background: alpha(foreground, 0.05)
+              border: 1
+              borderColor: alpha(foreground, 0.1)
+              radius: 8 * corners
+              padding: [3, 6]
+              Input {
+                fill: width
+                text: customEnd
+                placeholder: "HH:mm"
+                fontSize: 11
+                underline: false
+                onChange: customEnd = value
+                onSubmit: {
+                  if entryValid {
+                    haptic("light")
+                    pending = {name: subjectName, note: trim(note), start: floor(fromAt), end: floor(toAt), mode: "stopwatch", confidence: ""}
+                    note = ""
+                    customOpen = ""
+                  }
+                }
+              }
+            }
+          }
+        }
+        Row {
+          align: center
+          gap: 5
+          Text {
+            text: "today"
+            fontSize: 9.5
+            bold: true
+            color: customDate == day ? accent : alpha(foreground, 0.65)
+            padding: [6, 7]
+            background: alpha(foreground, 0.04)
+            border: 1
+            borderColor: customDate == day ? alpha(accent, 0.35) : alpha(foreground, 0.08)
+            radius: 6 * corners
+            onTap: { haptic("light"); customDate = day }
+          }
+          Text {
+            text: "yesterday"
+            fontSize: 9.5
+            bold: true
+            color: customDate == fmtTime(now - 86400, "yyyy-MM-dd") ? accent : alpha(foreground, 0.65)
+            padding: [6, 7]
+            background: alpha(foreground, 0.04)
+            border: 1
+            borderColor: customDate == fmtTime(now - 86400, "yyyy-MM-dd") ? alpha(accent, 0.35) : alpha(foreground, 0.08)
+            radius: 6 * corners
+            onTap: { haptic("light"); customDate = fmtTime(now - 86400, "yyyy-MM-dd") }
+          }
+          Spacer { weight: 1 }
+          if entryValid {
+            Text { text: "${entryDurText} · ${fmtTime(fromAt, "d MMM")}"; fontSize: 9.5; bold: true; color: mutedInk; maxLines: 1 }
+          }
+        }
+        if !entryValid {
+          Text { text: "use YYYY-MM-DD and HH:mm, with end after start"; fontSize: 9.5; color: stopTint; maxLines: 1 }
+        }
+        Row {
+          align: center
+          gap: 6
+          Text {
+            text: "logs as ${subjectName}${trim(note) != "" ? " · " + trim(note) : ""}"
+            fontSize: 9.5
+            color: muted
+            weight: 1
+            maxLines: 1
+          }
+          Text {
+            text: "add time"
+            fontSize: 10
+            bold: true
+            color: background
+            background: entryValid ? accent : alpha(accent, 0.35)
+            padding: [7, 11]
+            radius: 7 * corners
+            scale: down == "customAdd" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "customAdd"
+            onRelease: down = ""
+            onTap: {
+              if entryValid {
+                haptic("light")
+                pending = {name: subjectName, note: trim(note), start: floor(fromAt), end: floor(toAt), mode: "stopwatch", confidence: ""}
+                note = ""
+                customOpen = ""
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component SessionControls() {
+    Box {
+      fill: width
+      background: cardBg
+      frost: 24
+      border: 1
+      borderColor: hair
+      radius: 26 * corners
+      padding: [14, 15]
+      Column {
+        gap: 9
+        Row {
+          align: center
+          PanelLabel { t: "SESSION" }
+          Spacer { weight: 1 }
+          ModeToggle { }
+        }
+        SessionFields { }
+        CustomTimePanel { }
+        Topics { }
+        QuickActions { }
+      }
+    }
+  }
+
+  component DayNav(small = false) {
+    Row {
+      gap: small ? 5 : 6
+      align: center
+      Text {
+        text: "‹"
+        fontSize: small ? 15 : 17
+        width: small ? 32 : 34
+        align: center
+        padding: [0, small ? 8 : 9]
+        color: foreground
+        background: alpha(foreground, 0.055)
+        border: 1
+        borderColor: alpha(foreground, 0.07)
+        radius: 9 * corners
+        scale: down == "dayOlder" ? 0.92 : 1
+        animate scale: spring(1, 450)
+        ripple: false
+        onPress: down = "dayOlder"
+        onRelease: down = ""
+        onTap: { haptic("light"); editStart = 0; dayOffset = min(dayOffset + 1, 365) }
+      }
+      Text {
+        text: "›"
+        fontSize: small ? 15 : 17
+        width: small ? 32 : 34
+        align: center
+        padding: [0, small ? 8 : 9]
+        color: dayOffset == 0 ? muted : foreground
+        background: alpha(foreground, 0.055)
+        border: 1
+        borderColor: alpha(foreground, 0.07)
+        radius: 9 * corners
+        scale: down == "dayNewer" ? 0.92 : 1
+        animate scale: spring(1, 450)
+        ripple: false
+        onPress: down = "dayNewer"
+        onRelease: down = ""
+        onTap: { haptic("light"); editStart = 0; dayOffset = max(dayOffset - 1, 0) }
+      }
+      if !viewingToday {
+        Text {
+          text: "today"
+          fontSize: 11
+          bold: true
+          color: background
+          padding: [10, 10]
+          background: accent
+          radius: 9 * corners
+          scale: down == "dayToday" ? 0.94 : 1
+          animate scale: spring(1, 450)
+          ripple: false
+          onPress: down = "dayToday"
+          onRelease: down = ""
+          onTap: { haptic("light"); editStart = 0; dayOffset = 0 }
+        }
+      }
+    }
+  }
+
+  component TodayPanel() {
+    Box {
+      fill: width
+      background: cardBg
+      frost: 24
+      border: 1
+      borderColor: hair
+      radius: 26 * corners
+      padding: [14, 16]
+      drag: horizontal
+      offset: [dayDrag, 0]
+      animate offset: spring(0.9, 350)
+      onDrag: {
+        dayRaw = dayRaw + dx
+        if dayOffset == 0 && dayRaw > 0 {
+          dayDrag = dayRaw * 180 * 0.55 / (180 + 0.55 * dayRaw)
+        } else if dayOffset >= 365 && dayRaw < 0 {
+          dayDrag = dayRaw * 180 * 0.55 / (180 - 0.55 * dayRaw)
+        } else {
+          dayDrag = dayRaw
+        }
+      }
+      onDragEnd: {
+        let proj = dayDrag + vx * 0.45
+        if proj < -90 && dayOffset < 365 { editStart = 0; dayOffset = dayOffset + 1; haptic("light") }
+        if proj > 90 && dayOffset > 0 { editStart = 0; dayOffset = dayOffset - 1; haptic("light") }
+        dayRaw = 0
+        dayDrag = 0
+      }
+      Column {
+        gap: 7
+        Row {
+          align: center
+          gap: 8
+          Column {
+            weight: 1
+            gap: 0
+            PanelLabel { t: viewingToday ? "TODAY" : upper(fmtTime(viewStart, "EEE d MMM")) }
+            Text {
+              text: viewingToday ? "live day · swipe sideways" : "past day · swipe to browse"
+              fontSize: 10.5
+              color: mutedInk
+              maxLines: 1
+            }
+          }
+          DayNav { }
+        }
+        PunchRail { }
+        Row {
+          gap: 7
+          fill: width
+          align: center
+          StatCell { label: "TOTAL"; value: viewSessions > 0 || (running && viewingToday) ? viewDoneShort : "—"; tint: viewDone > 0 ? accent : muted }
+          StatCell { label: "FIRST"; value: viewFirstAt > 0 ? fmtTime(viewFirstAt, "HH:mm") : "—"; tint: viewFirstAt > 0 ? foreground : muted }
+          StatCell { label: "ENTRIES"; value: "${viewCount}"; tint: viewCount > 0 ? foreground : muted }
+          StatCell { label: "LONGEST"; value: viewLongestAllShort; tint: viewLongestAll > 0 ? foreground : muted }
+        }
+      }
+    }
+  }
+
+  component DayTab(d, i) {
+    let sel = dayOffset == 6 - i
+    let dh = floor(d.secs / 3600)
+    let dm = floor((d.secs % 3600) / 60)
+    let dayDur = d.secs <= 0 ? "—" : dh > 0 ? "${dh}h${dm > 0 ? "${dm}m" : ""}" : dm > 0 ? "${dm}m" : "${floor(d.secs)}s"
+    Box {
+      background: sel ? alpha(accent, 0.13) : transparent
+      border: 1
+      borderColor: sel ? alpha(accent, 0.3) : transparent
+      radius: 9 * corners
+      padding: [4, 3]
+      weight: 1
+      scale: down == "week${i}" ? 0.94 : 1
+      animate scale: spring(1, 450)
+      ripple: false
+      onPress: down = "week${i}"
+      onRelease: down = ""
+      onTap: { haptic("light"); editStart = 0; dayOffset = 6 - i }
+      Column {
+        align: center
+        gap: 0
+        Text { text: d.label; fontSize: 9; bold: sel; color: sel ? accent : alpha(foreground, 0.6); align: center; fill: width }
+        Text { text: d.num; fontSize: 12; bold: sel; color: sel ? foreground : mutedInk; align: center; fill: width }
+        Text { text: dayDur; fontSize: 8.5; bold: sel; color: d.secs > 0 ? (sel ? foreground : alpha(foreground, 0.55)) : alpha(foreground, 0.25); align: center; fill: width }
+      }
+    }
+  }
+
+  component WeekPanel() {
+    Box {
+      fill: width
+      background: cardBg
+      frost: 24
+      border: 1
+      borderColor: hair
+      radius: 26 * corners
+      padding: [14, 16]
+      Column {
+        gap: 6
+        Row {
+          align: center
+          gap: 8
+          PanelLabel { t: wide ? "LAST 7 DAYS" : "7 DAYS" }
+          Text { text: "goal ${goalShort}${wide && !weekendsEnabled ? " · weekends rest" : ""}"; fontSize: 10.5; color: mutedInk; maxLines: 1 }
+          Spacer { weight: 1 }
+          if weekTotal > 0 {
+            Text { text: wide ? "${weekShort} · best ${bestShort} ${lower(weekBest.label)}" : weekShort; fontSize: 10.5; color: mutedInk; maxLines: 1 }
+          } else {
+            Text { text: "tap a day to open it"; fontSize: 10.5; color: mutedInk; maxLines: 1 }
+          }
+        }
+        Canvas {
+          height: 70
+          fill: width
+          let base = 62
+          let plot = 50
+          let goalY = base - plot * target / weekScale
+          rect(0, base, width, 1, fill: alpha(foreground, 0.18))
+          for d, i in weekBars {
+            let bw = width / 7
+            let sel = dayOffset == 6 - i
+            let cx = i * bw + bw / 2
+            let barW = min(bw * 0.48, 36)
+            if d.secs > 0 {
+              for seg, j in d.segs {
+                let before = sum(take(d.segs, j), p => p.secs)
+                let yTop = base - plot * (before + seg.secs) / weekScale
+                let yBot = base - plot * before / weekScale
+                rect(cx - barW / 2, max(yTop, 0), barW, max(yBot - max(yTop, 0), 1.5), fill: alpha(seg.color ?? accent, sel ? 1 : 0.72), radius: j == len(d.segs) - 1 ? 5 : 1)
+              }
+            }
+          }
+          if weekTotal == 0 {
+            text("no sessions in the last 7 days", width / 2, 32, size: 10, color: alpha(foreground, 0.42), align: "center")
+          }
+          rect(0, goalY, width, 1, fill: alpha(accent, 0.6))
+        }
+        Row {
+          fill: width
+          gap: 4
+          for d, i in weekBars {
+            DayTab { d: d; i: i }
+          }
+        }
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          Text { text: "avg ${weekAvgShort} · ${weekDays} active ${weekDayWord}"; fontSize: 10.5; color: mutedInk; maxLines: 1 }
+          Spacer { weight: 1 }
+          Canvas {
+            width: wide ? 108 : 64
+            height: 6
+            rect(0, 2, width, 2, fill: alpha(foreground, 0.12), radius: 1)
+            if weekProgress > 0 {
+              rect(0, 2, width * weekProgress, 2, fill: accent, radius: 1)
+            }
+          }
+          if weekProgress >= 1 {
+            Text { text: "✓ week goal"; fontSize: 10.5; bold: true; color: foreground }
+          } else {
+            Text { text: wide ? "${round(weekProgress * 100)}% of week goal" : "${round(weekProgress * 100)}%"; fontSize: 10.5; color: mutedInk }
+          }
+        }
+      }
+    }
+  }
+
+  component SplitPanel() {
+    Box {
+      fill: width
+      background: cardBg
+      frost: 24
+      border: 1
+      borderColor: hair
+      radius: 26 * corners
+      padding: [14, 15]
+      Column {
+        gap: 9
+        Row {
+          align: center
+          PanelLabel { t: "WHERE IT WENT" }
+          Spacer { weight: 1 }
+          Text { text: totalShort; fontSize: 10.5; color: mutedInk; maxLines: 1 }
+        }
+        if total > 0 {
+          Row {
+            align: center
+            gap: 12
+            Box {
+              width: 82
+              height: 82
+              align: center
+              Canvas {
+                width: 82
+                height: 82
+                circle(41, 41, 32, stroke: alpha(foreground, 0.09), width: 10)
+                for s, i in subjects {
+                  let a0 = sum(take(subjects, i), p => p.secs) / max(total, 1) * 360
+                  let sw = s.secs / max(total, 1) * 360
+                  if sw > 0 {
+                    arc(41, 41, 32, a0, max(sw - 1.2, 0.8), stroke: s.color ?? accent, width: 10)
+                  }
+                }
+              }
+              Column {
+                width: 82
+                align: center
+                justify: center
+                gap: 0
+                Text { text: totalShort; fontSize: 12; bold: true; align: center; fill: width }
+                Text { text: "logged"; fontSize: 8; color: mutedInk; align: center; fill: width }
+              }
+            }
+            Column {
+              weight: 1
+              gap: 4
+              for s in subjects {
+                Row {
+                  align: center
+                  gap: 6
+                  Canvas {
+                    width: 7
+                    height: 7
+                    circle(3.5, 3.5, 3, fill: s.color ?? accent)
+                  }
+                  Text { text: s.name; fontSize: 10.5; color: alpha(foreground, 0.82); weight: 1; maxLines: 1 }
+                  ShortDur { s: s.secs; tint: foreground; isBold: true }
+                }
+              }
+            }
+          }
+          Column {
+            gap: 4
+            Row {
+              align: center
+              gap: 6
+              Text { text: "DEPTH"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.55); width: 44 }
+              Canvas {
+                weight: 1
+                height: 8
+                rect(0, 2, width, 4, fill: alpha(foreground, 0.08), radius: 2)
+                let wd = width * depthDeep / max(total, 1)
+                let wf = width * depthFocused / max(total, 1)
+                if wd > 0 { rect(0, 1, wd, 6, fill: accent, radius: 2) }
+                if wf > 0 { rect(wd, 1, max(wf, 0.5), 6, fill: mix(accent, foreground, 0.45), radius: 2) }
+                if depthShallow > 0 { rect(wd + wf, 1, max(width - wd - wf, 0.5), 6, fill: alpha(foreground, 0.28), radius: 2) }
+              }
+            }
+            Text { text: "deep ${round(100 * depthDeep / max(total, 1))}% · focused ${round(100 * depthFocused / max(total, 1))}% · shallow ${round(100 * depthShallow / max(total, 1))}%"; fontSize: 9.5; color: mutedInk; maxLines: 1 }
+          }
+        } else {
+          Column {
+            weight: 1
+            justify: center
+            align: center
+            gap: 7
+            padding: [6, 0]
+            Canvas {
+              width: 72
+              height: 72
+              circle(36, 36, 27, stroke: alpha(foreground, 0.12), width: 8)
+              for i in range(5) {
+                let a = i * 72
+                rotate(a, 36, 36) { line(36, 8, 36, 12, stroke: alpha(foreground, 0.22), width: 2, cap: round) }
+              }
+              circle(36, 36, 3, fill: alpha(foreground, 0.25))
+            }
+            Text { text: "no time logged yet"; fontSize: 11.5; bold: true; align: center; fill: width }
+            Text { text: "start a session to see the day split"; fontSize: 10; color: mutedInk; align: center; fill: width }
+          }
+        }
+      }
+    }
+  }
+
+  component SessionRow(s) {
+    let dur = max(0, s.end - s.start)
+    let durText = dur >= 3600 ? (floor((dur % 3600) / 60) > 0 ? "${floor(dur / 3600)}h ${floor((dur % 3600) / 60)}m" : "${floor(dur / 3600)}h") : dur >= 60 ? "${floor(dur / 60)}m" : "${floor(dur)}s"
+    if editStart == s.start {
+      Column {
+        fill: width
+        gap: 5
+        background: alpha(accent, 0.1)
+        border: 1
+        borderColor: alpha(accent, 0.38)
+        radius: 12 * corners
+        padding: [6, 7]
+        Row {
+          align: center
+          gap: 6
+          Box { width: 3; height: 24; radius: 1.5; background: alpha(s.tint ?? accent, 0.95) }
+          Text { text: fmtTime(s.start, "HH:mm"); fontSize: 10.5; bold: true; color: alpha(foreground, 0.9) }
+          Text { text: "–"; fontSize: 10; color: muted }
+          Text { text: fmtTime(s.end, "HH:mm"); fontSize: 10.5; color: muted }
+          Text { text: durText; fontSize: 10.5; bold: true; color: foreground }
+          Spacer { weight: 1 }
+          Text {
+            text: "cancel"
+            fontSize: 10
+            bold: true
+            color: muted
+            padding: [5, 6]
+            radius: 7 * corners
+            onTap: { haptic("light"); editStart = 0 }
+          }
+          Text {
+            text: "save"
+            fontSize: 10
+            bold: true
+            color: background
+            background: accent
+            padding: [5, 10]
+            radius: 7 * corners
+            scale: down == "editSave${int(s.start)}" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "editSave${int(s.start)}"
+            onRelease: down = ""
+            onTap: {
+              haptic("light")
+              log = log.map(z => z.start == editStart ? merge(z, {name: trim(editName), note: trim(editNote)}) : z)
+              editStart = 0
+            }
+          }
+        }
+        Row {
+          fill: width
+          align: center
+          gap: 4
+          background: alpha(foreground, 0.05)
+          border: 1
+          borderColor: alpha(foreground, 0.1)
+          radius: 8 * corners
+          padding: [2, 5]
+          Input {
+            weight: 1
+            text: editName
+            placeholder: "subject"
+            fontSize: 12
+            underline: false
+            focus: true
+            onChange: editName = value
+          }
+          Box { width: 1; height: 24; background: alpha(foreground, 0.1) }
+          Input {
+            weight: 1.35
+            text: editNote
+            placeholder: "note (optional)"
+            fontSize: 10.5
+            underline: false
+            onChange: editNote = value
+            onSubmit: {
+              haptic("light")
+              log = log.map(z => z.start == editStart ? merge(z, {name: trim(editName), note: trim(editNote)}) : z)
+              editStart = 0
+            }
+          }
+        }
+      }
+    } else {
+      Row {
+        gap: 9
+        align: center
+        background: alpha(foreground, 0.032)
+        border: 1
+        borderColor: alpha(foreground, 0.052)
+        radius: 12 * corners
+        padding: [6, 7]
+        drag: horizontal
+        offset: [rowKey == s.start ? rowDrag : 0, 0]
+        animate offset: spring(0.85, 380)
+        opacity: rowKey == s.start ? max(0.25, 1 - abs(rowDrag) / 300) : 1
+        onTap: {
+          haptic("light")
+          editStart = s.start
+          editName = s.name ?? ""
+          editNote = s.note ?? ""
+        }
+        onDrag: {
+          rowKey = s.start
+          rowRaw = rowRaw + dx
+          rowDrag = rowRaw < 0 ? rowRaw : rowRaw * 0.3
+        }
+        onDragEnd: {
+          let proj = rowDrag + vx * 0.45
+          if proj < -110 {
+            undo = s
+            undoAt = now
+            log = log.filter(z => z.start != s.start)
+            haptic("medium")
+          }
+          rowRaw = 0
+          rowDrag = 0
+          rowKey = 0
+        }
+        Box { width: 3; height: 30; radius: 1.5; background: alpha(s.tint ?? accent, 0.95) }
+        Column {
+          width: 46
+          gap: 0
+          Text { text: fmtTime(s.start, "HH:mm"); fontSize: 11; bold: true; color: alpha(foreground, 0.9) }
+          Text { text: fmtTime(s.end, "HH:mm"); fontSize: 10; color: muted }
+        }
+        Column {
+          gap: 0
+          weight: 1
+          Text { text: s.name != "" ? s.name : "untitled"; fontSize: 12.5; bold: true; maxLines: 1 }
+          if (s.note ?? "") != "" {
+            Text { text: s.note; fontSize: 10; color: muted; maxLines: 1 }
+          }
+        }
+        Text {
+          text: durText
+          fontSize: 11
+          bold: true
+          color: foreground
+          padding: [6, 6]
+          background: alpha(foreground, 0.055)
+          radius: 7 * corners
+        }
+        Text {
+          text: "↻"
+          fontSize: 13
+          width: 28
+          align: center
+          padding: [7, 5]
+          color: alpha(foreground, 0.82)
+          background: alpha(foreground, 0.05)
+          radius: 8 * corners
+          scale: down == "relog${int(s.start)}" ? 0.94 : 1
+          animate scale: spring(1, 450)
+          ripple: false
+          onPress: down = "relog${int(s.start)}"
+          onRelease: down = ""
+          onTap: {
+            haptic("light")
+            let relogName = s.name != "" ? s.name : "work"
+            subject = relogName
+            note = s.note ?? ""
+            dayOffset = 0
+            editStart = 0
+            if inPomodoro {
+              if phase != "work" || !pomoRunning {
+                phase = "work"
+                pomoAccum = 0
+                pomoRunSince = now
+                alertAt = 0
+                alertPhase = ""
+              }
+            } else if since <= 0 {
+              since = now
+              endsAt = 0
+            }
+          }
+        }
+        Text {
+          text: "✕"
+          fontSize: 12
+          width: 28
+          align: center
+          padding: [7, 5]
+          color: muted
+          background: alpha(foreground, 0.05)
+          radius: 8 * corners
+          scale: down == "del${int(s.start)}" ? 0.94 : 1
+          animate scale: spring(1, 450)
+          ripple: false
+          onPress: down = "del${int(s.start)}"
+          onRelease: down = ""
+          onTap: { haptic("light"); undo = s; undoAt = now; log = log.filter(z => z.start != s.start) }
+        }
+      }
+    }
+  }
+
+  component LedgerPanel() {
+    Column {
+      fill: width
+      background: cardBg
+      frost: 24
+      border: 1
+      borderColor: hair
+      radius: 26 * corners
+      padding: [14, 15]
+      gap: 7
+      Row {
+        align: center
+        gap: 7
+        PanelLabel { t: "LEDGER" }
+        Text {
+          text: viewingToday ? "today · ${viewCount} ${viewCount == 1 ? "entry" : "entries"}" : "${fmtTime(viewStart, "EEE d MMM")} · ${viewCount}"
+          fontSize: 10.5
+          color: mutedInk
+          maxLines: 1
+        }
+        Spacer { weight: 1 }
+        if canUndo {
+          Text {
+            text: wide ? "undo ${max(ceil(15 - (now - undoAt)), 0)}s" : "undo"
+            fontSize: 10.5
+            bold: true
+            color: foreground
+            padding: [9, 9]
+            background: alpha(accent, 0.18)
+            border: 1
+            borderColor: alpha(accent, 0.35)
+            radius: 8 * corners
+            scale: down == "undo" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "undo"
+            onRelease: down = ""
+            onTap: { haptic("light"); log = [undo] + log; undo = null; undoAt = 0 }
+          }
+        }
+        if len(log) > 0 || running {
+          Text {
+            text: now < armed ? "tap again" : "clear all"
+            fontSize: 10.5
+            bold: now < armed
+            padding: [9, 8]
+            border: 1
+            borderColor: now < armed ? alpha(orange, 0.5) : alpha(foreground, 0.07)
+            color: now < armed ? stopTint : muted
+            radius: 8 * corners
+            scale: down == "clearAll" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "clearAll"
+            onRelease: down = ""
+            onTap: { haptic("light"); if now < armed {
+              log = []
+              since = 0
+              endsAt = 0
+              pomoRunSince = 0
+              pomoAccum = 0
+              alertAt = 0
+              alertPhase = ""
+              phase = "work"
+              cyclesDone = 0
+              armed = 0
+              undo = null
+              undoAt = 0
+              pending = null
+              editStart = 0
+              note = ""
+              celebrated = ""
+            } else {
+              armed = now + 5
+            } }
+          }
+        }
+      }
+      Column {
+        gap: 5
+        weight: 1
+        scroll: true
+        if running && viewingToday {
+          Row {
+            gap: 8
+            align: center
+            padding: [7, 7]
+            background: alpha(orange, 0.1)
+            border: 1
+            borderColor: alpha(orange, 0.28)
+            radius: 12 * corners
+            Canvas {
+              width: 8
+              height: 8
+              circle(4, 4, 3.5, fill: alpha(liveTint, pulse ? 1 : 0.35))
+            }
+            Column {
+              width: 46
+              gap: 0
+              Text { text: fmtTime(now - live, "HH:mm"); fontSize: 11; bold: true; color: liveTint }
+              Text { text: "now"; fontSize: 10; color: muted }
+            }
+            Text { text: subjectName; fontSize: 12.5; bold: true; weight: 1; color: liveTint; maxLines: 1 }
+            ShortDur { s: inPomodoro ? phaseLeft : timed ? countdown : live; tint: liveTint; isBold: true }
+            Text { text: inPomodoro ? (pomoRunning ? "left" : "paused") : timed ? "left" : "live"; fontSize: 10; color: muted }
+          }
+        }
+        if running && viewingToday && len(viewRows) == 0 {
+          Column {
+            weight: 1
+            justify: center
+            align: center
+            gap: 4
+            padding: [6, 0]
+            Canvas {
+              width: 46
+              height: 46
+              circle(23, 23, 17, stroke: alpha(orange, 0.45), width: 2.5)
+              line(23, 23, 23, 12, stroke: liveTint, width: 2.5, cap: round)
+              line(23, 23, 30, 26, stroke: liveTint, width: 2.2, cap: round)
+            }
+            Text { text: "the session lands here when you clock out"; fontSize: 11; color: muted; align: center; fill: width }
+            Text { text: "started ${fmtTime(now - live, "HH:mm")} · ${liveShort} so far"; fontSize: 10; color: alpha(liveTint, 0.85); align: center; fill: width }
+          }
+        }
+        if len(viewRows) == 0 && !(running && viewingToday) {
+          Column {
+            weight: 1
+            justify: center
+            align: center
+            gap: 6
+            padding: [6, 0]
+            Canvas {
+              width: 62
+              height: 62
+              rect(9, 13, 44, 38, stroke: alpha(foreground, 0.28), width: 2, radius: 7 * corners)
+              line(9, 24, 53, 24, stroke: alpha(foreground, 0.22), width: 2)
+              for i in range(3) {
+                let lx = 18 + i * 10
+                line(lx, 9, lx, 17, stroke: alpha(accent, 0.65), width: 2.5, cap: round)
+                rect(lx, 31, 3, 7, fill: alpha(foreground, 0.16 + i * 0.1), radius: 1.5)
+              }
+              circle(40, 42, 5, fill: alpha(accent, 0.22))
+              circle(40, 42, 2, fill: accent)
+            }
+            Text { text: viewingToday ? "no punches yet today" : "nothing on this day"; fontSize: 12; bold: true; align: center; fill: width }
+            Text { text: viewingToday ? "clock in above, or add custom time" : "tap a day above to browse"; fontSize: 10.5; color: muted; align: center; fill: width }
+          }
+        }
+        for x in viewRows key x.start {
+          SessionRow { s: x }
+        }
+        if len(viewRows) > 4 {
+          Text { text: "scroll for more ↓"; fontSize: 10; color: muted }
+        }
+      }
+      Row {
+        align: center
+        Text { text: wide ? "saved to Download/timelog.json" : "Download/timelog.json"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
+        Spacer { weight: 1 }
+        if len(viewRows) > 0 {
+          Text { text: wide ? (len(viewRows) > 3 ? "scroll · tap edit · swipe remove" : "tap edit · swipe left to remove") : "edit · swipe remove"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  if wide {
+    Column {
+      fill: true
+      gap: 10
+      padding: [12, 16, 14, 16 + screenInset]
+      Header { }
+      Row {
+        weight: 1
+        gap: 14
+        Column {
+          width: 382
+          gap: 10
+          scroll: true
+          Hero { }
+          SessionControls { }
+        }
+        Column {
+          weight: 1
+          gap: 10
+          TodayPanel { }
+          Row {
+            weight: 1
+            gap: 10
+            LedgerPanel { weight: 1.42 }
+            SplitPanel { width: 286 }
+          }
+          WeekPanel { }
+        }
+      }
+    }
+  } else {
+    Column {
+      fill: true
+      gap: 10
+      scroll: true
+      padding: [12, 14, 14, 12 + screenInset]
+      Header { }
+      Hero { }
+      SessionControls { }
+      TodayPanel { }
+      WeekPanel { }
+      if len(subjects) > 0 {
+        SplitPanel { }
+      }
+      LedgerPanel { height: 290 }
+    }
+  }
+}

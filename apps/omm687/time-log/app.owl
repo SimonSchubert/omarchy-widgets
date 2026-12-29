@@ -1,0 +1,1862 @@
+app "time log" {
+  // The record book behind the time-log face. The face is the front end for
+  // clocking in and reading the day; this app owns the ledger itself: every
+  // completed record, grouped by day, searchable, editable, addable and
+  // removable. Both sides read and write the same timelog.json in Download.
+  //
+  // Design: the same quiet sheet as the face — a deep theme surface, fixed
+  // cells, hairline rules and one accent action. A press answers on the way
+  // down, edits happen in place, and a deletion always keeps an undo.
+
+  meta { owl: 23; description: "The record book behind the Time Log home face: sessions grouped by day, searchable and editable, with an activity heatmap, streak, goals, subjects, session depth and shared settings."; version: "2.1"; license: "MIT"; category: "productivity" }
+
+  title: ""
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#0D141F"/>
+    <rect x="56" y="42" width="144" height="172" rx="20" fill="#E9EEF6"/>
+    <path d="M56 62a20 20 0 0 1 20-20h104a20 20 0 0 1 20 20v14H56z" fill="#B9C4D4"/>
+    <rect x="78" y="98" width="100" height="9" rx="4.5" fill="#9AA8BA"/>
+    <rect x="78" y="121" width="74" height="9" rx="4.5" fill="#C3CDDA"/>
+    <rect x="78" y="144" width="86" height="9" rx="4.5" fill="#C3CDDA"/>
+    <circle cx="164" cy="178" r="42" fill="#101A28"/>
+    <circle cx="164" cy="178" r="33" fill="none" stroke="currentColor" stroke-width="7"/>
+    <path d="M164 158v21l14 10" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="164" cy="178" r="4" fill="currentColor"/>
+    <circle cx="88" cy="178" r="12" fill="#E2687C"/>
+    <circle cx="78" cy="56" r="4" fill="#8492A6"/>
+    <circle cx="96" cy="56" r="4" fill="#8492A6"/>
+  </svg>"""
+
+  state log = []
+  state lastWritten = ""
+  state lastWriteAt = 0
+  state down = ""
+  state undo = null
+  state query = ""
+  state scope = "all"
+  state addOpen = false
+  state addName = ""
+  state addNote = ""
+  state addDate = ""
+  state addStart = ""
+  state addEnd = ""
+  state editKey = 0
+  state editName = ""
+  state editNote = ""
+  state editDate = ""
+  state editStart = ""
+  state editEnd = ""
+  state editConfidence = ""
+  state bootAt = 0
+  state pending = null persist
+  // Shared subjects and study settings (also read by the home face).
+  state settings = null
+  state settingsSeen = false
+  state settingsLast = ""
+  state settingsAt = 0
+  // Tabs and view state.
+  state tab = "records"
+  state statScope = "week"
+  state statYear = 0
+  state heatSel = ""
+  state subjectQuery = ""
+  state newSubject = ""
+  state newColor = "#3b82f6"
+
+  source now = clock every 1s
+  source backed = file("/sdcard/Download/timelog.json") json
+  source cfgFile = file("/sdcard/Download/timelog-settings.json") json
+
+  let day = fmtTime(now, "yyyy-MM-dd")
+  let yesterday = fmtTime(max(parseTime(day) - 43200, 0), "yyyy-MM-dd")
+  let allLog = log ?? []
+  let byDay = groupBy(allLog, x => fmtTime(x.start, "yyyy-MM-dd"))
+  let activeDays = len(keys(byDay))
+  let allSecs = sum(allLog, x => max(0, x.end - x.start))
+  let allShort = floor(allSecs / 3600) > 0 ? (floor((allSecs % 3600) / 60) > 0 ? "${floor(allSecs / 3600)}h ${floor((allSecs % 3600) / 60)}m" : "${floor(allSecs / 3600)}h") : floor(allSecs / 60) > 0 ? "${floor(allSecs / 60)}m" : "${floor(allSecs)}s"
+  let weekSecs = sum(allLog.filter(x => x.start >= now - 6 * 86400), x => max(0, x.end - x.start))
+  let weekShort = floor(weekSecs / 3600) > 0 ? (floor((weekSecs % 3600) / 60) > 0 ? "${floor(weekSecs / 3600)}h ${floor((weekSecs % 3600) / 60)}m" : "${floor(weekSecs / 3600)}h") : floor(weekSecs / 60) > 0 ? "${floor(weekSecs / 60)}m" : "${floor(weekSecs)}s"
+
+  let palette = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16", "#6366f1", "#14b8a6", "#d946ef", "#eab308", "#f97316", "#64748b"]
+  let defaultSubjects = ["work", "study", "reading", "meeting", "code"].map((t, i) => ({name: t, color: palette[i % len(palette)], archived: false}))
+  let defaultCfg = {subjects: defaultSubjects, activeSubject: "work", mode: "stopwatch", preset: "standard", workMin: 25, shortMin: 5, longMin: 15, cyclesTarget: 4, goalMode: "hours", goalHours: 2, goalBlocks: 2, blockPreset: "deepWork", weekends: false, sound: true, stickyAlerts: true}
+  let cfg = merge(defaultCfg, settings ?? {})
+  let cfgSubjects = cfg.subjects ?? []
+  let activeSubjects = cfgSubjects.filter(s => !(s.archived ?? false))
+  let inPomodoro = (cfg.mode ?? "stopwatch") == "pomodoro"
+  let workMin = max(num(cfg.workMin, 25), 1)
+  let shortMin = max(num(cfg.shortMin, 5), 1)
+  let longMin = max(num(cfg.longMin, 15), 0)
+  let cyclesTarget = max(round(num(cfg.cyclesTarget, 4)), 1)
+  let goalMode = (cfg.goalMode ?? "hours") == "blocks" ? "blocks" : "hours"
+  let goalHours = clamp(num(cfg.goalHours, 2), 0.5, 12)
+  let goalBlocks = clamp(round(num(cfg.goalBlocks, 2)), 1, 8)
+  let blockMin = (cfg.blockPreset ?? "deepWork") == "ultradian" ? 90 : 50
+  let blockSec = blockMin * 60
+  let weekendsEnabled = cfg.weekends == true
+  let soundOn = cfg.sound != false
+  let stickyOn = cfg.stickyAlerts != false
+  let dowNames = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+  let goalShort = goalMode == "blocks" ? "${goalBlocks} blk" : "${goalHours}h"
+
+  let stopTint = mix(red, foreground, 0.6)
+  let wide = (screenWidth ?? 0) >= 720
+  let cleanQuery = lower(trim(query))
+  let filtered = allLog.filter(x =>
+    (scope == "all" || (scope == "today" && fmtTime(x.start, "yyyy-MM-dd") == day) || (scope == "week" && x.start >= now - 6 * 86400) || (scope == "month" && x.start >= now - 29 * 86400))
+    && (cleanQuery == "" || contains(lower((x.name ?? "") + " " + (x.note ?? "") + " " + (x.confidence ?? "")), cleanQuery))
+  )
+  let groups = reverse(entries(groupBy(filtered, x => fmtTime(x.start, "yyyy-MM-dd"))).map(e => {
+    day: e.key,
+    label: e.key == day ? "today" : e.key == yesterday ? "yesterday" : fmtTime(parseTime(e.key), "EEEE d MMMM"),
+    secs: sum(e.value, x => max(0, x.end - x.start)),
+    entries: e.value.sortBy(x => -x.start)
+  }).sortBy(g => g.day))
+  let scopeName = scope == "all" ? "all records" : scope == "today" ? "today" : scope == "month" ? "last 30 days" : "last 7 days"
+
+  let logJson = toJson((log ?? []).map(e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})))
+  let backedJson = toJson((backed ?? []).map(e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})))
+
+  let addFromRaw = parseTime(addDate + " " + addStart, "yyyy-MM-dd HH:mm")
+  let addToRaw = parseTime(addDate + " " + addEnd, "yyyy-MM-dd HH:mm")
+  let addNextMid = addFromRaw != null ? parseTime(fmtTime(addFromRaw + 129600, "yyyy-MM-dd")) : null
+  let addFrom = addFromRaw
+  let addTo = addToRaw != null && addFromRaw != null && trim(addEnd) == "00:00" && addToRaw <= addFromRaw && trim(addStart) != "00:00" ? addNextMid : addToRaw
+  let addValid = addFrom != null && addTo != null && addTo > addFrom
+
+  // A new or edited record that crosses midnight is split into per-day
+  // segments before it enters the ledger, newest segment first.
+  let pend = pending ?? {}
+  let pendStart = floor(pend.start ?? 0)
+  let pendEnd = floor(pend.end ?? 0)
+  let pendFirstDay = parseTime(fmtTime(pendStart, "yyyy-MM-dd"))
+  let pendLastDay = parseTime(fmtTime(max(pendEnd - 1, pendStart), "yyyy-MM-dd"))
+  let pendCount = max(1, round((pendLastDay - pendFirstDay) / 86400) + 1)
+  let pendingPieces = pending == null ? [] : range(pendCount).map(i => ({
+    name: pend.name ?? "",
+    note: pend.note ?? "",
+    start: max(pendStart, parseTime(fmtTime(pendFirstDay + i * 86400 + 43200, "yyyy-MM-dd"))),
+    end: min(pendEnd, parseTime(fmtTime(pendFirstDay + i * 86400 + 86400 + 43200, "yyyy-MM-dd"))),
+    mode: pend.mode ?? "stopwatch",
+    confidence: pend.confidence ?? ""
+  })).filter(x => x.end > x.start).reverse()
+
+  when pending != null {
+    if len(pendingPieces) > 0 {
+      if pend.replace == true {
+        log = pendingPieces + log.filter(z => z.start != (pend.replaceStart ?? -1))
+      } else {
+        log = pendingPieces + log
+      }
+    }
+    pending = null
+  }
+
+  // Stats period: today, last 7 days, last 30 days, or all records.
+  let statEntries = allLog.filter(x => statScope == "all" || (statScope == "today" && fmtTime(x.start, "yyyy-MM-dd") == day) || (statScope == "week" && x.start >= now - 6 * 86400) || (statScope == "month" && x.start >= now - 29 * 86400))
+  let statSecs = sum(statEntries, x => max(0, x.end - x.start))
+  let statShort = floor(statSecs / 3600) > 0 ? (floor((statSecs % 3600) / 60) > 0 ? "${floor(statSecs / 3600)}h ${floor((statSecs % 3600) / 60)}m" : "${floor(statSecs / 3600)}h") : floor(statSecs / 60) > 0 ? "${floor(statSecs / 60)}m" : "${floor(statSecs)}s"
+  let statCount = len(statEntries)
+  let statDays = len(keys(groupBy(statEntries, x => fmtTime(x.start, "yyyy-MM-dd"))))
+  let todayActive = len(get(byDay, day, [])) > 0
+  let startOffset = todayActive ? 0 : 1
+  let streak = reduce(range(366), (acc, i) => acc.active && len(get(byDay, fmtTime(parseTime(day) + 43200 - (startOffset + i) * 86400, "yyyy-MM-dd"), [])) > 0 ? {active: true, n: acc.n + 1} : {active: false, n: acc.n}, {active: true, n: 0}).n
+  let statTotal = max(statSecs, 1)
+  let statSubjects = entries(groupBy(statEntries, x => (x.name ?? "") != "" ? x.name : "untitled")).map((e, i) => ({name: e.key, secs: sum(e.value, x => max(0, x.end - x.start)), n: len(e.value), color: (cfgSubjects.filter(s => lower(s.name ?? "") == lower(e.key))[0] ?? {color: palette[i % len(palette)]}).color})).sortBy(s => -s.secs)
+  let donutSlices = statSubjects.map((s, i) => ({name: s.name, secs: s.secs, n: s.n, color: s.color, start: sum(statSubjects.take(i), t => t.secs) * 360 / statTotal, sweep: s.secs * 360 / statTotal}))
+  let statDeep = sum(statEntries, x => max(0, x.end - x.start) >= 48 * 60 ? max(0, x.end - x.start) : 0)
+  let statFocused = sum(statEntries, x => max(0, x.end - x.start) >= 23 * 60 && max(0, x.end - x.start) < 48 * 60 ? max(0, x.end - x.start) : 0)
+  let statShallow = max(statSecs - statDeep - statFocused, 0)
+  // Goal consistency across the last year: rest days skipped, today not yet
+  // met does not break the streak.
+  let goalDays = range(366).map(i => ({
+    i: i,
+    key: fmtTime(parseTime(day) + 43200 - i * 86400, "yyyy-MM-dd"),
+    rest: !weekendsEnabled && (indexOf(dowNames, lower(fmtTime(parseTime(day) + 43200 - i * 86400, "EEE", null, "en"))) == 0 || indexOf(dowNames, lower(fmtTime(parseTime(day) + 43200 - i * 86400, "EEE", null, "en"))) == 6),
+    met: goalMode == "blocks"
+      ? sum(get(byDay, fmtTime(parseTime(day) + 43200 - i * 86400, "yyyy-MM-dd"), []), x => floor((max(0, x.end - x.start) + 120) / blockSec)) >= goalBlocks
+      : sum(get(byDay, fmtTime(parseTime(day) + 43200 - i * 86400, "yyyy-MM-dd"), []), x => max(0, x.end - x.start)) >= goalHours * 3600
+  }))
+  let goalStreak = reduce(goalDays, (acc, d) => !acc.active ? acc : d.rest ? acc : d.i == 0 ? {active: true, n: acc.n + (d.met ? 1 : 0)} : d.met ? {active: true, n: acc.n + 1} : {active: false, n: acc.n}, {active: true, n: 0}).n
+  let req30 = goalDays.take(30).filter(d => !d.rest)
+  let reqTotal30 = len(req30)
+  let reqMet30 = count(req30, d => d.met)
+  let hitRate30 = reqTotal30 > 0 ? round(100 * reqMet30 / reqTotal30) : 0
+  let todayGoal = goalDays[0] ?? {rest: false, met: false, key: day}
+  let todayBlocks = sum(get(byDay, day, []), x => floor((max(0, x.end - x.start) + 120) / blockSec))
+  let todaySecs = sum(get(byDay, day, []), x => max(0, x.end - x.start))
+  // Year heatmap grid: 7 rows (Mon..Sun), one column per week.
+  let year = statYear > 0 ? statYear : round(num(fmtTime(now, "yyyy"), 2026))
+  let yearStart = parseTime("${year}-01-01")
+  let yearEnd = parseTime("${year + 1}-01-01")
+  let yearDays = round((yearEnd - yearStart) / 86400)
+  let firstDowMon = max(0, indexOf(["mon", "tue", "wed", "thu", "fri", "sat", "sun"], lower(fmtTime(yearStart + 43200, "EEE", null, "en"))))
+  let heatWeeks = ceil((firstDowMon + yearDays) / 7)
+  let heatKeys = range(yearDays).map(i => fmtTime(yearStart + i * 86400 + 43200, "yyyy-MM-dd"))
+  let heatSecs = heatKeys.map(k => sum(get(byDay, k, []), x => max(0, x.end - x.start)))
+  let heatActive = count(heatSecs, s => s > 0)
+  let heatSelSecs = heatSel != "" ? sum(get(byDay, heatSel, []), x => max(0, x.end - x.start)) : 0
+  let heatSelShort = floor(heatSelSecs / 3600) > 0 ? (floor((heatSelSecs % 3600) / 60) > 0 ? "${floor(heatSelSecs / 3600)}h ${floor((heatSelSecs % 3600) / 60)}m" : "${floor(heatSelSecs / 3600)}h") : floor(heatSelSecs / 60) > 0 ? "${floor(heatSelSecs / 60)}m" : "${floor(heatSelSecs)}s"
+  let heatSelEntries = heatSel != "" ? get(byDay, heatSel, []) : []
+  let subjClean = lower(trim(subjectQuery))
+  let shownSubjects = cfgSubjects.filter(s => subjClean == "" || contains(lower(s.name ?? ""), subjClean))
+
+  // Boot grace: let the async file sources load before treating a missing
+  // file as empty and overwriting it.
+  when now > 0 && bootAt == 0 {
+    bootAt = now
+  }
+  // Shared settings file: same atomic write / external-adopt scheme as the log.
+  when !settingsSeen && now > 0 && cfgFile != null {
+    let incoming = merge(defaultCfg, cfgFile)
+    settingsLast = toJson(incoming)
+    settings = incoming
+    settingsSeen = true
+  }
+  when !settingsSeen && now > 0 && cfgFile == null && bootAt > 0 && now - bootAt > 3 {
+    let fresh = defaultCfg
+    settingsLast = toJson(fresh)
+    settings = fresh
+    settingsSeen = true
+    settingsAt = now
+    run("printf %s ${sh(toJson(fresh))} > /sdcard/Download/.timelog-settings.tmp && mv /sdcard/Download/.timelog-settings.tmp /sdcard/Download/timelog-settings.json")
+  }
+  when settingsSeen && cfgFile != null && toJson(merge(defaultCfg, cfgFile)) != settingsLast && now - settingsAt > 5 {
+    let incoming = merge(defaultCfg, cfgFile)
+    settingsLast = toJson(incoming)
+    settings = incoming
+  }
+  on settings {
+    if settingsSeen {
+      let js = toJson(merge(defaultCfg, settings ?? {}))
+      if js != settingsLast {
+        settingsLast = js
+        settingsAt = now
+        run("printf %s ${sh(js)} > /sdcard/Download/.timelog-settings.tmp && mv /sdcard/Download/.timelog-settings.tmp /sdcard/Download/timelog-settings.json")
+      }
+    }
+  }
+
+  on backed first {
+    if backed != null {
+      if len(backed) > 0 {
+        log = backed
+      }
+      lastWritten = backedJson
+      lastWriteAt = now
+    }
+  }
+
+  when backed != null && backedJson != lastWritten && now - lastWriteAt > 5 {
+    log = backed
+  }
+
+  on log {
+    lastWritten = logJson
+    lastWriteAt = now
+    run("printf %s ${sh(logJson)} > /sdcard/Download/.timelog.tmp && mv /sdcard/Download/.timelog.tmp /sdcard/Download/timelog.json")
+  }
+
+  when bootAt > 0 && now - bootAt > 3 && backed == null && (backedJson != logJson || (lastWritten == "" && len(log) == 0)) {
+    lastWritten = logJson
+    lastWriteAt = now
+    run("printf %s ${sh(logJson)} > /sdcard/Download/.timelog.tmp && mv /sdcard/Download/.timelog.tmp /sdcard/Download/timelog.json")
+  }
+
+  component Rule() {
+    Box { height: 1; fill: width; background: alpha(foreground, 0.08) }
+  }
+
+  component PanelLabel(t) {
+    Text { text: t; fontSize: 11; bold: true; letterSpacing: 1.4; color: alpha(foreground, 0.68) }
+  }
+
+  component ShortDur(s, tint = muted, isBold = false, alignEnd = false) {
+    let h = floor(s / 3600)
+    let m = floor((s % 3600) / 60)
+    Text {
+      text: h > 0 ? (m > 0 ? "${h}h ${m}m" : "${h}h") : m > 0 ? "${m}m" : "${floor(s)}s"
+      style: small
+      color: tint
+      bold: isBold
+      align: alignEnd ? "end" : "start"
+    }
+  }
+
+  component StatCell(label, value, tint = foreground) {
+    Box {
+      background: alpha(foreground, 0.035)
+      border: 1
+      borderColor: alpha(foreground, 0.05)
+      radius: 10 * corners
+      padding: [9, 7]
+      Column {
+        gap: 1
+        Text { text: label; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5); maxLines: 1 }
+        Text { text: value; fontSize: 14; bold: true; color: tint; maxLines: 1 }
+      }
+    }
+  }
+
+  component Header() {
+    Row {
+      align: center
+      gap: 12
+      Box { width: 3; height: 38; background: accent; radius: 1.5 }
+      Column {
+        weight: 1
+        gap: 1
+        Text { text: "time log"; fontSize: 28; fontWeight: 300; letterSpacing: -0.5 }
+        Text { text: "the records behind the home face"; style: small; color: alpha(foreground, 0.68) }
+      }
+      Text {
+        text: "Download"
+        fontSize: 10
+        bold: true
+        letterSpacing: 0.6
+        color: alpha(foreground, 0.62)
+        background: alpha(foreground, 0.05)
+        border: 1
+        borderColor: alpha(foreground, 0.08)
+        padding: [10, 8]
+        radius: 7 * corners
+      }
+    }
+  }
+
+  // The face writes records; the app reads them. Everything here edits the
+  // same file, so the face picks up a change within a few seconds and the
+  // app adopts a record clocked out on home the same way.
+  component Summary() {
+    Box {
+      fill: width
+      background: linear(0, 0, 1, 1, [alpha(foreground, 0.11), alpha(foreground, 0.055), alpha(accent, 0.09)])
+      frost: 24
+      border: 1
+      borderColor: alpha(accent, 0.32)
+      radius: 24 * corners
+      padding: [18, 16]
+      Column {
+        gap: 10
+        Row {
+          align: center
+          gap: 8
+          PanelLabel { t: "THE LOG" }
+          Spacer { weight: 1 }
+          Text {
+            text: "copy json"
+            style: small
+            bold: true
+            color: accent
+            padding: [9, 6]
+            radius: 7 * corners
+            scale: down == "copyJson" ? 0.95 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "copyJson"
+            onRelease: down = ""
+            onTap: { haptic("light"); copy(logJson) }
+          }
+        }
+        Row {
+          align: end
+          gap: 8
+          Text { text: allShort; fontSize: 42; fontWeight: 200; letterSpacing: -1.5; color: foreground }
+          Text { text: len(allLog) == 0 ? "nothing stored yet" : "logged across ${len(allLog)} ${len(allLog) == 1 ? "record" : "records"}"; style: small; color: muted; padding: [0, 0, 6, 0] }
+        }
+        Row {
+          gap: 6
+          StatCell { label: "RECORDS"; value: "${len(allLog)}"; tint: len(allLog) > 0 ? foreground : muted; weight: 1 }
+          StatCell { label: "ACTIVE DAYS"; value: "${activeDays}"; tint: activeDays > 0 ? foreground : muted; weight: 1 }
+          StatCell { label: "LAST 7 DAYS"; value: weekSecs > 0 ? weekShort : "—"; tint: weekSecs > 0 ? foreground : muted; weight: 1 }
+        }
+      }
+    }
+  }
+
+  component ScopeChip(key, label) {
+    let on = scope == key
+    Text {
+      text: label
+      style: small
+      bold: on
+      color: on ? background : alpha(foreground, 0.75)
+      background: on ? accent : alpha(foreground, 0.035)
+      border: 1
+      borderColor: on ? accent : alpha(foreground, 0.08)
+      padding: [11, 8]
+      radius: 8 * corners
+      scale: down == "scope:" + key ? 0.96 : 1
+      animate scale: spring(1, 450)
+      ripple: false
+      onPress: down = "scope:" + key
+      onRelease: down = ""
+      onTap: { haptic("light"); scope = key }
+    }
+  }
+
+  component AddPanel() {
+    Box {
+      fill: width
+      background: addOpen ? linear(0, 0, 1, 1, [alpha(foreground, 0.1), alpha(foreground, 0.05), alpha(accent, 0.06)]) : alpha(foreground, 0.035)
+      frost: 24
+      border: 1
+      borderColor: addOpen ? alpha(accent, 0.34) : alpha(foreground, 0.1)
+      radius: 20 * corners
+      padding: addOpen ? [16, 14] : [12, 10]
+      Column {
+        gap: 10
+        Row {
+          align: center
+          gap: 8
+          Text { text: "+"; fontSize: 18; bold: true; color: addOpen ? accent : alpha(foreground, 0.7) }
+          Text { text: addOpen ? "new record" : "add a record"; fontSize: 14; bold: true; color: addOpen ? foreground : alpha(foreground, 0.82); weight: 1 }
+          if !addOpen {
+            Text { text: "for sessions not clocked on home"; style: small; color: muted; maxLines: 1 }
+          }
+          Text {
+            text: addOpen ? "−" : "+"
+            style: small
+            bold: true
+            color: addOpen ? muted : foreground
+            width: 30
+            align: center
+            padding: [10, 8]
+            background: alpha(foreground, 0.05)
+            radius: 8 * corners
+            scale: down == "addToggle" ? 0.94 : 1
+            animate scale: spring(1, 450)
+            ripple: false
+            onPress: down = "addToggle"
+            onRelease: down = ""
+            onTap: {
+              haptic("light")
+              addOpen = !addOpen
+              if addOpen {
+                addName = ""
+                addNote = ""
+                addDate = day
+                addStart = fmtTime(max(now - 1800, parseTime(day)), "HH:mm")
+                addEnd = fmtTime(now, "HH:mm")
+              }
+            }
+          }
+        }
+        if addOpen {
+          Box {
+            fill: width
+            background: alpha(foreground, 0.045)
+            border: 1
+            borderColor: alpha(foreground, 0.1)
+            radius: 12 * corners
+            padding: [12, 6]
+            Column {
+              gap: 4
+              Input { fill: width; text: addName; placeholder: "what did you do?"; fontSize: 17; underline: false; onChange: addName = value }
+              Box { height: 1; fill: width; background: alpha(foreground, 0.07) }
+              Input { fill: width; text: addNote; placeholder: "note (optional)"; fontSize: 14; underline: false; onChange: addNote = value }
+            }
+          }
+          Row {
+            gap: 8
+            Column {
+              weight: 1.2
+              gap: 3
+              Text { text: "date"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+              Box {
+                fill: width
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.1)
+                radius: 8 * corners
+                padding: [7, 5]
+                Input { fill: width; text: addDate; placeholder: "YYYY-MM-DD"; fontSize: 14; underline: false; onChange: addDate = value }
+              }
+            }
+            Column {
+              weight: 1
+              gap: 3
+              Text { text: "start"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+              Box {
+                fill: width
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.1)
+                radius: 8 * corners
+                padding: [7, 5]
+                Input { fill: width; text: addStart; placeholder: "HH:mm"; fontSize: 14; underline: false; onChange: addStart = value }
+              }
+            }
+            Column {
+              weight: 1
+              gap: 3
+              Text { text: "end"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+              Box {
+                fill: width
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.1)
+                radius: 8 * corners
+                padding: [7, 5]
+                Input { fill: width; text: addEnd; placeholder: "HH:mm"; fontSize: 14; underline: false; onChange: addEnd = value }
+              }
+            }
+          }
+          if !addValid {
+            Text { text: "use YYYY-MM-DD and 24h HH:mm, with end after start"; style: small; color: stopTint; maxLines: 1 }
+          }
+          Row {
+            align: center
+            gap: 8
+            Spacer { weight: 1 }
+            Text {
+              text: "cancel"
+              style: small
+              bold: true
+              color: muted
+              padding: [12, 10]
+              radius: 8 * corners
+              onTap: addOpen = false
+            }
+            Text {
+              text: "save record"
+              fontSize: 13
+              bold: true
+              color: background
+              background: addValid ? accent : alpha(accent, 0.35)
+              padding: [12, 14]
+              radius: 10 * corners
+              scale: down == "addSave" ? 0.95 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "addSave"
+              onRelease: down = ""
+              onTap: {
+                if addValid {
+                  haptic()
+                  pending = {name: trim(addName), note: trim(addNote), start: addFrom, end: addTo, mode: "stopwatch", confidence: "", replace: false}
+                  addOpen = false
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component RecordCard(s) {
+    let editing = editKey == s.start
+    let fromRaw = parseTime(editDate + " " + editStart, "yyyy-MM-dd HH:mm")
+    let toRaw = parseTime(editDate + " " + editEnd, "yyyy-MM-dd HH:mm")
+    let nextMid = fromRaw != null ? parseTime(fmtTime(fromRaw + 129600, "yyyy-MM-dd")) : null
+    let from = fromRaw
+    let to = toRaw != null && fromRaw != null && trim(editEnd) == "00:00" && toRaw <= fromRaw && trim(editStart) != "00:00" ? nextMid : toRaw
+    let valid = from != null && to != null && to > from
+    let conf = s.confidence ?? ""
+    let confTint = conf == "Confident" ? green : conf == "Getting There" ? yellow : conf == "Needs Review" ? orange : muted
+    Box {
+      fill: width
+      background: editing ? alpha(accent, 0.07) : alpha(foreground, 0.03)
+      border: 1
+      borderColor: editing ? alpha(accent, 0.38) : alpha(foreground, 0.05)
+      radius: 14 * corners
+      padding: editing ? [12, 10] : [8, 7]
+      Column {
+        gap: 8
+        if editing {
+          Row {
+            align: center
+            gap: 8
+            PanelLabel { t: "EDIT RECORD" }
+            Spacer { weight: 1 }
+            Text { text: "saved to the shared log"; style: small; color: muted }
+          }
+          Box {
+            fill: width
+            background: alpha(foreground, 0.045)
+            border: 1
+            borderColor: alpha(foreground, 0.1)
+            radius: 10 * corners
+            padding: [10, 4]
+            Column {
+              gap: 2
+              Input { fill: width; text: editName; placeholder: "subject"; fontSize: 16; underline: false; onChange: editName = value }
+              Box { height: 1; fill: width; background: alpha(foreground, 0.07) }
+              Input { fill: width; text: editNote; placeholder: "note (optional)"; fontSize: 13; underline: false; onChange: editNote = value }
+            }
+          }
+          Row {
+            gap: 8
+            Column {
+              weight: 1.2
+              gap: 3
+              Text { text: "date"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+              Box {
+                fill: width
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.1)
+                radius: 8 * corners
+                padding: [7, 5]
+                Input { fill: width; text: editDate; placeholder: "YYYY-MM-DD"; fontSize: 13; underline: false; onChange: editDate = value }
+              }
+            }
+            Column {
+              weight: 1
+              gap: 3
+              Text { text: "start"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+              Box {
+                fill: width
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.1)
+                radius: 8 * corners
+                padding: [7, 5]
+                Input { fill: width; text: editStart; placeholder: "HH:mm"; fontSize: 13; underline: false; onChange: editStart = value }
+              }
+            }
+            Column {
+              weight: 1
+              gap: 3
+              Text { text: "end"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5) }
+              Box {
+                fill: width
+                background: alpha(foreground, 0.045)
+                border: 1
+                borderColor: alpha(foreground, 0.1)
+                radius: 8 * corners
+                padding: [7, 5]
+                Input { fill: width; text: editEnd; placeholder: "HH:mm"; fontSize: 13; underline: false; onChange: editEnd = value }
+              }
+            }
+          }
+          if !valid {
+            Text { text: "use YYYY-MM-DD and 24h HH:mm, with end after start"; style: small; color: stopTint; maxLines: 1 }
+          }
+          Row {
+            gap: 6
+            align: center
+            wrap: true
+            Text { text: "confidence"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.5); width: 68 }
+            for c in [{key: "", label: "none", tint: muted}, {key: "Needs Review", label: "Needs Review", tint: orange}, {key: "Getting There", label: "Getting There", tint: yellow}, {key: "Confident", label: "Confident", tint: green}] {
+              Text {
+                text: c.label
+                fontSize: 10
+                bold: editConfidence == c.key
+                color: editConfidence == c.key ? background : c.tint
+                background: editConfidence == c.key ? c.tint : alpha(c.tint, 0.12)
+                border: 1
+                borderColor: editConfidence == c.key ? c.tint : alpha(c.tint, 0.28)
+                padding: [8, 9]
+                radius: 7 * corners
+                onTap: { haptic("light"); editConfidence = c.key }
+              }
+            }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text {
+              text: "delete"
+              style: small
+              bold: true
+              color: stopTint
+              padding: [11, 8]
+              radius: 8 * corners
+              onTap: { haptic("light"); undo = s; log = log.filter(z => z.start != s.start); editKey = 0 }
+            }
+            Spacer { weight: 1 }
+            Text {
+              text: "cancel"
+              style: small
+              bold: true
+              color: muted
+              padding: [11, 8]
+              radius: 8 * corners
+              onTap: editKey = 0
+            }
+            Text {
+              text: "save changes"
+              fontSize: 12
+              bold: true
+              color: background
+              background: valid ? accent : alpha(accent, 0.35)
+              padding: [11, 12]
+              radius: 9 * corners
+              scale: down == "editSave" ? 0.95 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "editSave"
+              onRelease: down = ""
+              onTap: {
+                if valid {
+                  haptic()
+                  let oldStart = s.start
+                  pending = {name: trim(editName), note: trim(editNote), start: from, end: to, mode: s.mode ?? "stopwatch", confidence: editConfidence ?? "", replace: true, replaceStart: oldStart}
+                  editKey = 0
+                }
+              }
+            }
+          }
+        } else {
+          Row {
+            gap: 10
+            align: center
+            Box { width: 2; height: 30; radius: 1; background: alpha(accent, 0.45) }
+            Column {
+              width: 54
+              gap: 0
+              Text { text: fmtTime(s.start, "HH:mm"); style: small; bold: true; color: alpha(foreground, 0.9) }
+              Text { text: fmtTime(s.end, "HH:mm"); style: small; color: muted }
+            }
+            Column {
+              gap: 1
+              weight: 1
+              Text { text: (s.name ?? "") != "" ? s.name : "untitled"; bold: true; maxLines: 1 }
+              if (s.note ?? "") != "" {
+                Text { text: s.note; style: small; color: muted; maxLines: 1 }
+              }
+              if (conf != "" || (s.mode ?? "stopwatch") == "pomodoro") {
+                Row {
+                  gap: 4
+                  align: center
+                  if (s.mode ?? "stopwatch") == "pomodoro" {
+                    Text { text: "pomodoro"; fontSize: 9; bold: true; color: accent; background: alpha(accent, 0.12); padding: [4, 2]; radius: 4 * corners }
+                  }
+                  if conf != "" {
+                    Text { text: lower(conf); fontSize: 9; bold: true; color: confTint; background: alpha(confTint, 0.13); padding: [4, 2]; radius: 4 * corners }
+                  }
+                }
+              }
+            }
+            ShortDur { s: s.end - s.start; tint: foreground; isBold: true; alignEnd: true; width: 52 }
+            Text {
+              text: "edit"
+              style: small
+              bold: true
+              padding: [8, 9]
+              color: alpha(foreground, 0.82)
+              background: alpha(foreground, 0.05)
+              radius: 8 * corners
+              scale: down == "edit${int(s.start)}" ? 0.94 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "edit${int(s.start)}"
+              onRelease: down = ""
+              onTap: {
+                haptic("light")
+                editKey = s.start
+                editName = s.name ?? ""
+                editNote = s.note ?? ""
+                editDate = fmtTime(s.start, "yyyy-MM-dd")
+                editStart = fmtTime(s.start, "HH:mm")
+                editEnd = fmtTime(s.end, "HH:mm")
+                editConfidence = s.confidence ?? ""
+              }
+            }
+            Text {
+              text: "✕"
+              style: small
+              padding: [8, 9]
+              color: muted
+              background: alpha(foreground, 0.05)
+              radius: 8 * corners
+              scale: down == "del${int(s.start)}" ? 0.94 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "del${int(s.start)}"
+              onRelease: down = ""
+              onTap: { haptic("light"); undo = s; log = log.filter(z => z.start != s.start) }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component EmptyLog() {
+    Column {
+      fill: width
+      align: center
+      gap: 8
+      padding: [20, 24]
+      Canvas {
+        width: 58
+        height: 58
+        circle(29, 29, 26, stroke: alpha(foreground, 0.18), width: 1)
+        for i in range(12) {
+          rotate(i * 30, 29, 29) { line(29, 4, 29, 7, stroke: alpha(foreground, i % 3 == 0 ? 0.38 : 0.16), width: i % 3 == 0 ? 2 : 1) }
+        }
+        line(29, 29, 18, 23, stroke: accent, width: 3, cap: round)
+        line(29, 29, 39, 20, stroke: accent, width: 2.2, cap: round)
+        circle(29, 29, 2, fill: accent)
+        line(29, 29, 29, 12, stroke: orange, width: 1, cap: round)
+      }
+      Text { text: "no records yet"; bold: true; fontSize: 14; align: center; fill: width }
+      Text { text: "clock in on the home face, or add a record above"; style: small; color: muted; align: center; fill: width }
+    }
+  }
+
+  component NoMatches() {
+    Column {
+      fill: width
+      align: center
+      gap: 6
+      padding: [18, 18]
+      Text { text: "no records match this view"; bold: true; fontSize: 14; align: center; fill: width }
+      Text { text: "try another search, or show every day"; style: small; color: muted; align: center; fill: width }
+      Text {
+        text: "show all records"
+        style: small
+        bold: true
+        color: background
+        background: accent
+        padding: [11, 13]
+        radius: 9 * corners
+        scale: down == "clearFilter" ? 0.95 : 1
+        animate scale: spring(1, 450)
+        ripple: false
+        onPress: down = "clearFilter"
+        onRelease: down = ""
+        onTap: { haptic("light"); query = ""; scope = "all" }
+      }
+    }
+  }
+
+  component TabChip(key, label) {
+    let on = tab == key
+    Text {
+      text: label
+      fontSize: 12
+      bold: on
+      color: on ? background : alpha(foreground, 0.75)
+      background: on ? accent : alpha(foreground, 0.04)
+      border: 1
+      borderColor: on ? accent : alpha(foreground, 0.08)
+      padding: [12, 10]
+      radius: 9 * corners
+      scale: down == "tab:" + key ? 0.95 : 1
+      animate scale: spring(1, 450)
+      ripple: false
+      onPress: down = "tab:" + key
+      onRelease: down = ""
+      onTap: { haptic("light"); tab = key }
+    }
+  }
+
+  component TabBar() {
+    Row {
+      gap: 6
+      wrap: true
+      TabChip { key: "records"; label: "records ${len(allLog)}" }
+      TabChip { key: "stats"; label: "stats" }
+      TabChip { key: "subjects"; label: "subjects ${len(activeSubjects)}" }
+      TabChip { key: "settings"; label: "settings" }
+    }
+  }
+
+  component StatPill(key, label) {
+    let on = statScope == key
+    Text {
+      text: label
+      style: small
+      bold: on
+      color: on ? background : alpha(foreground, 0.75)
+      background: on ? accent : alpha(foreground, 0.035)
+      border: 1
+      borderColor: on ? accent : alpha(foreground, 0.08)
+      padding: [10, 8]
+      radius: 8 * corners
+      scale: down == "stat:" + key ? 0.95 : 1
+      animate scale: spring(1, 450)
+      ripple: false
+      onPress: down = "stat:" + key
+      onRelease: down = ""
+      onTap: { haptic("light"); statScope = key }
+    }
+  }
+
+  component HeatCell(w, r) {
+    let idx = w * 7 + r - firstDowMon
+    let valid = idx >= 0 && idx < yearDays
+    let secs = valid ? heatSecs[idx] : 0
+    let key = valid ? heatKeys[idx] : ""
+    let sel = valid && heatSel == key
+    let tint = !valid ? transparent : secs <= 0 ? alpha(foreground, 0.07) : secs < 1800 ? alpha(accent, 0.28) : secs < 3600 ? alpha(accent, 0.5) : secs < 7200 ? alpha(accent, 0.75) : accent
+    Box {
+      fill: width
+      height: 11
+      radius: 2.5
+      background: tint
+      border: sel ? 1 : 0
+      borderColor: foreground
+      onTap: if valid {
+        haptic("light")
+        heatSel = heatSel == key ? "" : key
+      }
+    }
+  }
+
+  component Stepper(key, label, value, minV, maxV, stepV, unit) {
+    let shown = stepV == 0.5 ? fixed(value, 1) : "${value}"
+    Box {
+      fill: width
+      background: alpha(foreground, 0.03)
+      border: 1
+      borderColor: alpha(foreground, 0.055)
+      radius: 10 * corners
+      padding: [8, 6]
+      Row {
+      align: center
+      gap: 6
+      Text { text: label; style: small; color: alpha(foreground, 0.78); weight: 1; maxLines: 1 }
+      Text {
+        text: "−"
+        fontSize: 15
+        width: 32
+        align: center
+        padding: [0, 7]
+        color: value <= minV ? muted : foreground
+        background: alpha(foreground, 0.06)
+        radius: 7 * corners
+        scale: down == "dec:" + key ? 0.92 : 1
+        animate scale: spring(1, 450)
+        ripple: false
+        onPress: down = "dec:" + key
+        onRelease: down = ""
+        onTap: {
+          haptic("light")
+          let nv = clamp(value - stepV, minV, maxV)
+          if key == "workMin" { settings = merge(cfg, {workMin: nv, preset: "custom"}) }
+          else if key == "shortMin" { settings = merge(cfg, {shortMin: nv, preset: "custom"}) }
+          else if key == "longMin" { settings = merge(cfg, {longMin: nv, preset: "custom"}) }
+          else if key == "cyclesTarget" { settings = merge(cfg, {cyclesTarget: round(nv)}) }
+          else if key == "goalHours" { settings = merge(cfg, {goalHours: nv}) }
+          else if key == "goalBlocks" { settings = merge(cfg, {goalBlocks: round(nv)}) }
+        }
+      }
+      Text { text: "${shown}${unit}"; fontSize: 12; bold: true; color: foreground; width: 50; align: center }
+      Text {
+        text: "+"
+        fontSize: 15
+        width: 32
+        align: center
+        padding: [0, 7]
+        color: value >= maxV ? muted : foreground
+        background: alpha(foreground, 0.06)
+        radius: 7 * corners
+        scale: down == "inc:" + key ? 0.92 : 1
+        animate scale: spring(1, 450)
+        ripple: false
+        onPress: down = "inc:" + key
+        onRelease: down = ""
+        onTap: {
+          haptic("light")
+          let nv = clamp(value + stepV, minV, maxV)
+          if key == "workMin" { settings = merge(cfg, {workMin: nv, preset: "custom"}) }
+          else if key == "shortMin" { settings = merge(cfg, {shortMin: nv, preset: "custom"}) }
+          else if key == "longMin" { settings = merge(cfg, {longMin: nv, preset: "custom"}) }
+          else if key == "cyclesTarget" { settings = merge(cfg, {cyclesTarget: round(nv)}) }
+          else if key == "goalHours" { settings = merge(cfg, {goalHours: nv}) }
+          else if key == "goalBlocks" { settings = merge(cfg, {goalBlocks: round(nv)}) }
+        }
+      }
+      }
+    }
+  }
+
+  component LegendRow(s, total) {
+    Row {
+      align: center
+      gap: 6
+      Canvas {
+        width: 10
+        height: 10
+        circle(5, 5, 4, fill: s.color)
+      }
+      Text { text: s.name; style: small; color: foreground; weight: 1; maxLines: 1 }
+      Text { text: "${round(100 * s.secs / max(total, 1))}%"; style: small; color: muted; width: 34; align: end }
+      ShortDur { s: s.secs; tint: foreground; isBold: true; alignEnd: true; width: 52 }
+    }
+  }
+
+  component StatsTab() {
+    let todayRatio = todayGoal.rest ? 0 : clamp(goalMode == "blocks" ? todayBlocks / max(goalBlocks, 1) : todaySecs / max(goalHours * 3600, 1), 0, 1)
+    Column {
+      gap: 14
+      Row {
+        gap: 6
+        wrap: true
+        align: center
+        PanelLabel { t: "STATS" }
+        Spacer { weight: 1 }
+        StatPill { key: "today"; label: "today" }
+        StatPill { key: "week"; label: "7 days" }
+        StatPill { key: "month"; label: "30 days" }
+        StatPill { key: "all"; label: "all" }
+      }
+      Box {
+        fill: width
+        background: linear(0, 0, 1, 1, [alpha(foreground, 0.09), alpha(foreground, 0.05), alpha(accent, 0.07)])
+        frost: 24
+        border: 1
+        borderColor: alpha(foreground, 0.1)
+        radius: 20 * corners
+        padding: [16, 14]
+        Column {
+          gap: 10
+          Row {
+            align: end
+            gap: 8
+            Text { text: statShort; fontSize: 34; fontWeight: 200; letterSpacing: -1.2; color: foreground }
+            Text { text: statScope == "today" ? "today" : statScope == "week" ? "in the last 7 days" : statScope == "month" ? "in the last 30 days" : "logged in total"; style: small; color: muted; padding: [0, 0, 5, 0] }
+          }
+          Row {
+            gap: 6
+            StatCell { label: "SESSIONS"; value: "${statCount}"; tint: statCount > 0 ? foreground : muted; weight: 1 }
+            StatCell { label: "ACTIVE DAYS"; value: "${statDays}"; tint: statDays > 0 ? foreground : muted; weight: 1 }
+            StatCell { label: "ALL-TIME STREAK"; value: "${streak}d"; tint: streak > 0 ? accent : muted; weight: 1 }
+          }
+        }
+      }
+      Box {
+        fill: width
+        background: alpha(foreground, 0.035)
+        frost: 24
+        border: 1
+        borderColor: alpha(foreground, 0.09)
+        radius: 20 * corners
+        padding: [16, 14]
+        Column {
+          gap: 10
+          Row {
+            align: center
+            gap: 8
+            PanelLabel { t: "GOAL CONSISTENCY" }
+            Spacer { weight: 1 }
+            Text { text: goalShort; fontSize: 11; bold: true; color: accent; background: alpha(accent, 0.12); padding: [8, 6]; radius: 6 * corners }
+          }
+          Row {
+            gap: 6
+            align: center
+            wrap: true
+            Text { text: "goal"; style: small; color: muted; width: 42 }
+            for m in [{key: "hours", label: "hours"}, {key: "blocks", label: "blocks"}] {
+              Text {
+                text: m.label
+                fontSize: 11
+                bold: goalMode == m.key
+                color: goalMode == m.key ? background : alpha(foreground, 0.75)
+                background: goalMode == m.key ? accent : alpha(foreground, 0.04)
+                border: 1
+                borderColor: goalMode == m.key ? accent : alpha(foreground, 0.08)
+                padding: [9, 9]
+                radius: 7 * corners
+                onTap: { haptic("light"); settings = merge(cfg, {goalMode: m.key}) }
+              }
+            }
+            if goalMode == "blocks" {
+              for bp in [{key: "deepWork", label: "50m block"}, {key: "ultradian", label: "90m block"}] {
+                Text {
+                  text: bp.label
+                  fontSize: 11
+                  bold: (cfg.blockPreset ?? "deepWork") == bp.key
+                  color: (cfg.blockPreset ?? "deepWork") == bp.key ? accent : alpha(foreground, 0.7)
+                  background: (cfg.blockPreset ?? "deepWork") == bp.key ? alpha(accent, 0.12) : alpha(foreground, 0.035)
+                  border: 1
+                  borderColor: (cfg.blockPreset ?? "deepWork") == bp.key ? alpha(accent, 0.4) : alpha(foreground, 0.08)
+                  padding: [9, 9]
+                  radius: 7 * corners
+                  onTap: { haptic("light"); settings = merge(cfg, {blockPreset: bp.key}) }
+                }
+              }
+            }
+            Text {
+              text: weekendsEnabled ? "weekends count" : "weekends rest"
+              fontSize: 11
+              bold: weekendsEnabled
+              color: weekendsEnabled ? accent : alpha(foreground, 0.7)
+              background: weekendsEnabled ? alpha(accent, 0.12) : alpha(foreground, 0.035)
+              border: 1
+              borderColor: weekendsEnabled ? alpha(accent, 0.4) : alpha(foreground, 0.08)
+              padding: [9, 9]
+              radius: 7 * corners
+              onTap: { haptic("light"); settings = merge(cfg, {weekends: !weekendsEnabled}) }
+            }
+          }
+          if goalMode == "blocks" {
+            Stepper { key: "goalBlocks"; label: "blocks a day"; value: goalBlocks; minV: 1; maxV: 8; stepV: 1; unit: "" }
+          } else {
+            Stepper { key: "goalHours"; label: "hours a day"; value: goalHours; minV: 0.5; maxV: 12; stepV: 0.5; unit: "h" }
+          }
+          Canvas {
+            fill: width
+            height: 10
+            rect(0, 2, width, 6, fill: alpha(foreground, 0.1), radius: 3)
+            if todayRatio > 0 {
+              rect(0, 2, max(width * todayRatio, 8), 6, fill: accent, radius: 3)
+            }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text {
+              text: todayGoal.rest ? "rest day · no goal today" : todayGoal.met ? "✓ today's goal met" : goalMode == "blocks" ? "${todayBlocks} of ${goalBlocks} blocks today" : "${floor(todaySecs / 3600)}h ${floor((todaySecs % 3600) / 60)}m of ${goalHours}h today"
+              style: small
+              bold: todayGoal.met
+              color: todayGoal.rest ? muted : todayGoal.met ? foreground : alpha(foreground, 0.78)
+              weight: 1
+              maxLines: 1
+            }
+            Text { text: "${goalStreak} day streak"; style: small; bold: true; color: goalStreak > 0 ? accent : muted }
+          }
+          Row {
+            align: center
+            gap: 6
+            Text { text: "7-day goal"; style: small; color: muted }
+            for d in goalDays.take(7).reverse() {
+              Box {
+                width: 14
+                height: 14
+                radius: 4
+                background: d.rest ? alpha(foreground, 0.07) : d.met ? accent : alpha(foreground, 0.18)
+                border: d.i == 0 ? 1 : 0
+                borderColor: foreground
+              }
+            }
+            Spacer { weight: 1 }
+            Text { text: "30d hit rate ${hitRate30}% · ${reqMet30}/${reqTotal30}"; style: small; bold: hitRate30 >= 80; color: hitRate30 >= 80 ? accent : muted; maxLines: 1 }
+          }
+        }
+      }
+      Box {
+        fill: width
+        background: alpha(foreground, 0.035)
+        frost: 24
+        border: 1
+        borderColor: alpha(foreground, 0.09)
+        radius: 20 * corners
+        padding: [16, 14]
+        Column {
+          gap: 10
+          Row {
+            align: center
+            gap: 8
+            PanelLabel { t: "ACTIVITY HEATMAP" }
+            Spacer { weight: 1 }
+            Text {
+              text: "‹"
+              fontSize: 17
+              bold: true
+              color: alpha(foreground, 0.75)
+              padding: [3, 10]
+              background: alpha(foreground, 0.05)
+              radius: 7 * corners
+              onTap: { haptic("light"); statYear = year - 1; heatSel = "" }
+            }
+            Text { text: "${year}"; style: small; bold: true; color: foreground; width: 42; align: center }
+            Text {
+              text: "›"
+              fontSize: 17
+              bold: true
+              color: alpha(foreground, 0.75)
+              padding: [3, 10]
+              background: alpha(foreground, 0.05)
+              radius: 7 * corners
+              onTap: { haptic("light"); statYear = year + 1; heatSel = "" }
+            }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text { text: "${heatActive} active days in ${year}"; style: small; bold: true; color: heatActive > 0 ? foreground : muted }
+            Text { text: "·"; style: small; color: muted }
+            Text { text: "${streak} day streak"; style: small; color: streak > 0 ? accent : muted }
+          }
+          Row {
+            gap: 4
+            Canvas {
+              width: 12
+              height: 89
+              text("M", 0, 5, size: 9, color: muted)
+              text("W", 0, 31, size: 9, color: muted)
+              text("F", 0, 57, size: 9, color: muted)
+              text("S", 0, 83, size: 9, color: muted)
+            }
+            Row {
+              gap: 2
+              weight: 1
+              for w in range(heatWeeks) {
+                Column {
+                  weight: 1
+                  gap: 2
+                  for r in range(7) {
+                    HeatCell { w: w; r: r }
+                  }
+                }
+              }
+            }
+          }
+          Canvas {
+            fill: width
+            height: 14
+            let span = max(yearEnd - yearStart, 1)
+            for m in range(12) {
+              let ts = parseTime("${year}-${pad(m + 1, 2, "0")}-01")
+              let x = clamp((ts - yearStart) / span * width, 0, width - 22)
+              text(fmtTime(ts, "MMM"), x, 7, size: 9, color: muted)
+            }
+          }
+          Row {
+            align: center
+            gap: 4
+            Text { text: "less"; style: small; color: muted }
+            for c in [0.07, 0.28, 0.5, 0.75, 1] {
+              Box { width: 10; height: 10; radius: 2; background: alpha(accent, c) }
+            }
+            Text { text: "more"; style: small; color: muted }
+            Spacer { weight: 1 }
+            Text { text: "30m · 60m · 120m"; style: small; color: alpha(foreground, 0.56) }
+          }
+          if heatSel != "" {
+            Box {
+              fill: width
+              background: alpha(foreground, 0.05)
+              border: 1
+              borderColor: alpha(foreground, 0.09)
+              radius: 12 * corners
+              padding: [10, 9]
+              Column {
+                gap: 4
+                Row {
+                  align: center
+                  gap: 8
+                  Text { text: fmtTime(parseTime(heatSel), "EEEE d MMMM yyyy"); style: small; bold: true; color: foreground; weight: 1 }
+                  Text { text: heatSelSecs > 0 ? heatSelShort : "no activity"; style: small; bold: true; color: heatSelSecs > 0 ? accent : muted }
+                }
+                if len(heatSelEntries) > 0 {
+                  Text { text: join(heatSelEntries.take(4).map(e => (e.name ?? "") != "" ? e.name : "untitled"), " · ") + (len(heatSelEntries) > 4 ? " · +${len(heatSelEntries) - 4} more" : ""); style: small; color: muted; maxLines: 2 }
+                }
+              }
+            }
+          }
+        }
+      }
+      Box {
+        fill: width
+        background: alpha(foreground, 0.035)
+        frost: 24
+        border: 1
+        borderColor: alpha(foreground, 0.09)
+        radius: 20 * corners
+        padding: [16, 14]
+        Column {
+          gap: 10
+          Row {
+            align: center
+            gap: 8
+            PanelLabel { t: "SUBJECTS" }
+            Spacer { weight: 1 }
+            Text { text: "${statCount} ${statCount == 1 ? "session" : "sessions"} in this period"; style: small; color: muted }
+          }
+          if statSecs <= 0 {
+            Text { text: "no sessions in this period"; style: small; color: muted; padding: 4 }
+          } else {
+            Row {
+              align: center
+              gap: 12
+              Canvas {
+                width: 124
+                height: 124
+                let cx = width / 2
+                let cy = height / 2
+                let r = min(width, height) / 2 - 10
+                for sl in donutSlices {
+                  if sl.sweep > 1.5 {
+                    arc(cx, cy, r, sl.start, sl.sweep - 1.5, stroke: sl.color, width: 17, cap: butt)
+                  } else {
+                    arc(cx, cy, r, sl.start, sl.sweep, stroke: sl.color, width: 17, cap: butt)
+                  }
+                }
+                text(statShort, cx, cy - 4, size: 17, align: center, bold: true, color: foreground)
+                text("total", cx, cy + 13, size: 9, align: center, color: muted)
+              }
+              if wide {
+                Column {
+                  weight: 1
+                  gap: 6
+                  Grid {
+                    columns: 2
+                    gap: 8
+                    for s in statSubjects.take(8) key s.name {
+                      LegendRow { s: s; total: statTotal }
+                    }
+                  }
+                  if len(statSubjects) > 8 {
+                    Text { text: "+${len(statSubjects) - 8} more subjects"; style: small; color: muted }
+                  }
+                }
+              } else {
+                Column {
+                  weight: 1
+                  gap: 6
+                  for s in statSubjects.take(7) key s.name {
+                    LegendRow { s: s; total: statTotal }
+                  }
+                  if len(statSubjects) > 7 {
+                    Text { text: "+${len(statSubjects) - 7} more subjects"; style: small; color: muted }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      Box {
+        fill: width
+        background: alpha(foreground, 0.035)
+        frost: 24
+        border: 1
+        borderColor: alpha(foreground, 0.09)
+        radius: 20 * corners
+        padding: [16, 14]
+        Column {
+          gap: 10
+          Row {
+            align: center
+            gap: 8
+            PanelLabel { t: "SESSION DEPTH" }
+            Spacer { weight: 1 }
+            Text { text: "deep ≥50m · focused 25–50m · shallow <25m · 2m grace"; style: small; color: alpha(foreground, 0.5); maxLines: 1 }
+          }
+          Row {
+            gap: 6
+            for d in [{label: "DEEP", secs: statDeep, color: accent}, {label: "FOCUSED", secs: statFocused, color: mix(accent, foreground, 0.45)}, {label: "SHALLOW", secs: statShallow, color: alpha(foreground, 0.3)}] {
+              Box {
+                weight: 1
+                background: alpha(foreground, 0.03)
+                border: 1
+                borderColor: alpha(foreground, 0.06)
+                radius: 10 * corners
+                padding: [9, 7]
+                Column {
+                  gap: 2
+                  Row {
+                    align: center
+                    gap: 5
+                    Box { width: 7; height: 7; radius: 2; background: d.color }
+                    Text { text: d.label; fontSize: 9; bold: true; letterSpacing: 0.8; color: muted }
+                  }
+                  ShortDur { s: d.secs; tint: foreground; isBold: true }
+                  Text { text: "${round(100 * d.secs / max(statSecs, 1))}% of time"; fontSize: 9; color: muted }
+                }
+              }
+            }
+          }
+          Canvas {
+            fill: width
+            height: 10
+            let wd = width * statDeep / max(statSecs, 1)
+            let wf = width * statFocused / max(statSecs, 1)
+            let ws = width * statShallow / max(statSecs, 1)
+            rect(0, 2, width, 6, fill: alpha(foreground, 0.08), radius: 3)
+            if wd > 0 { rect(0, 2, max(wd, 1), 6, fill: accent) }
+            if wf > 0 { rect(wd, 2, max(wf, 1), 6, fill: mix(accent, foreground, 0.45)) }
+            if ws > 0 { rect(wd + wf, 2, max(ws, 1), 6, fill: alpha(foreground, 0.3), radius: 3) }
+          }
+        }
+      }
+    }
+  }
+
+  component SubjectRow(s) {
+    let archived = s.archived ?? false
+    let active = lower(cfg.activeSubject ?? "") == lower(s.name ?? "")
+    let mine = allLog.filter(x => lower(x.name ?? "") == lower(s.name ?? ""))
+    let secs = sum(mine, x => max(0, x.end - x.start))
+    let short = floor(secs / 3600) > 0 ? (floor((secs % 3600) / 60) > 0 ? "${floor(secs / 3600)}h ${floor((secs % 3600) / 60)}m" : "${floor(secs / 3600)}h") : floor(secs / 60) > 0 ? "${floor(secs / 60)}m" : "${floor(secs)}s"
+    Box {
+      fill: width
+      background: alpha(foreground, archived ? 0.02 : active ? 0.06 : 0.035)
+      border: 1
+      borderColor: active ? alpha(accent, 0.35) : alpha(foreground, 0.07)
+      radius: 13 * corners
+      padding: [10, 8]
+      Row {
+        align: center
+        gap: 10
+        Canvas {
+          width: 12
+          height: 12
+          circle(6, 6, 4.5, fill: archived ? alpha(s.color ?? accent, 0.4) : (s.color ?? accent))
+        }
+        Column {
+          weight: 1
+          gap: 1
+          Row {
+            align: center
+            gap: 6
+            Text { text: s.name ?? "untitled"; bold: true; color: archived ? muted : foreground; maxLines: 1 }
+            if active {
+              Text { text: "active"; fontSize: 9; bold: true; color: accent; background: alpha(accent, 0.12); padding: [4, 2]; radius: 4 * corners }
+            }
+            if archived {
+              Text { text: "archived"; fontSize: 9; bold: true; color: muted; background: alpha(foreground, 0.07); padding: [4, 2]; radius: 4 * corners }
+            }
+          }
+          Text { text: "${short} · ${len(mine)} ${len(mine) == 1 ? "record" : "records"}"; style: small; color: muted; maxLines: 1 }
+        }
+        if !archived {
+          Text {
+            text: active ? "selected" : "use"
+            style: small
+            bold: true
+            color: active ? accent : alpha(foreground, 0.75)
+            padding: [9, 9]
+            background: alpha(foreground, 0.045)
+            radius: 8 * corners
+            onTap: { haptic("light"); settings = merge(cfg, {activeSubject: s.name ?? ""}) }
+          }
+        }
+        Text {
+          text: archived ? "restore" : "archive"
+          style: small
+          bold: true
+          color: archived ? foreground : alpha(foreground, 0.68)
+          padding: [9, 9]
+          background: alpha(foreground, 0.045)
+          radius: 8 * corners
+          onTap: {
+            haptic("light")
+            let nextSubjects = cfgSubjects.map(z => lower(z.name ?? "") == lower(s.name ?? "") ? merge(z, {archived: !archived}) : z)
+            let rest = activeSubjects.filter(z => lower(z.name ?? "") != lower(s.name ?? ""))
+            let firstRest = rest[0] ?? {name: ""}
+            settings = merge(cfg, {subjects: nextSubjects, activeSubject: active && !archived ? (firstRest.name ?? "") : (cfg.activeSubject ?? "")})
+          }
+        }
+      }
+    }
+  }
+
+  component SubjectsTab() {
+    let clean = trim(newSubject)
+    let duplicate = count(cfgSubjects, z => lower(z.name ?? "") == lower(clean)) > 0
+    let canAdd = clean != "" && !duplicate
+    Column {
+      gap: 12
+      Row {
+        align: center
+        gap: 8
+        PanelLabel { t: "SUBJECTS" }
+        Spacer { weight: 1 }
+        Text { text: "${len(activeSubjects)} active · ${len(cfgSubjects)} total"; style: small; color: muted }
+      }
+      Box {
+        fill: width
+        background: linear(0, 0, 1, 1, [alpha(foreground, 0.09), alpha(foreground, 0.05), alpha(accent, 0.06)])
+        frost: 24
+        border: 1
+        borderColor: alpha(foreground, 0.1)
+        radius: 20 * corners
+        padding: [16, 14]
+        Column {
+          gap: 10
+          Row {
+            align: center
+            gap: 8
+            Box {
+              weight: 1
+              background: alpha(foreground, 0.045)
+              border: 1
+              borderColor: alpha(foreground, 0.1)
+              radius: 10 * corners
+              padding: [9, 6]
+              Input { fill: width; text: subjectQuery; placeholder: "search subjects…"; fontSize: 14; underline: false; clear: true; onChange: subjectQuery = value }
+            }
+          }
+          Box {
+            fill: width
+            background: alpha(foreground, 0.045)
+            border: 1
+            borderColor: alpha(foreground, 0.1)
+            radius: 10 * corners
+            padding: [10, 4]
+            Input { fill: width; text: newSubject; placeholder: "new subject name"; fontSize: 15; underline: false; onChange: newSubject = value }
+          }
+          Row {
+            gap: 6
+            wrap: true
+            align: center
+            Text { text: "color"; style: small; color: muted; width: 38 }
+            for c in palette {
+              Box {
+                width: 24
+                height: 24
+                radius: 12
+                background: c
+                border: newColor == c ? 2 : 0
+                borderColor: foreground
+                scale: down == "swatch:" + c ? 0.9 : 1
+                animate scale: spring(1, 450)
+                onTap: { haptic("light"); newColor = c }
+              }
+            }
+          }
+          Row {
+            align: center
+            gap: 8
+            if duplicate {
+              Text { text: "already have a subject with that name"; style: small; color: stopTint; weight: 1; maxLines: 1 }
+            } else {
+              Text { text: "subjects appear on the home face; archived ones stay in history"; style: small; color: muted; weight: 1; maxLines: 1 }
+            }
+            Text {
+              text: "add"
+              fontSize: 12
+              bold: true
+              color: background
+              background: canAdd ? accent : alpha(accent, 0.3)
+              padding: [11, 14]
+              radius: 9 * corners
+              scale: down == "addSubject" ? 0.95 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "addSubject"
+              onRelease: down = ""
+              onTap: {
+                if canAdd {
+                  haptic()
+                  settings = merge(cfg, {subjects: cfgSubjects + [{name: clean, color: newColor, archived: false}], activeSubject: trim(cfg.activeSubject ?? "") == "" ? clean : cfg.activeSubject})
+                  newSubject = ""
+                  newColor = palette[(len(cfgSubjects) + 1) % len(palette)]
+                }
+              }
+            }
+          }
+        }
+      }
+      if len(shownSubjects) == 0 {
+        Text { text: "no subjects match this search"; style: small; color: muted; align: center; fill: width; padding: 12 }
+      } else {
+        for s in shownSubjects key s.name {
+          SubjectRow { s: s }
+        }
+      }
+    }
+  }
+
+  component FocusTimerCard() {
+Box {
+  fill: width
+  background: linear(0, 0, 1, 1, [alpha(foreground, 0.09), alpha(foreground, 0.05), alpha(accent, 0.06)])
+  frost: 24
+  border: 1
+  borderColor: alpha(foreground, 0.1)
+  radius: 20 * corners
+  padding: [16, 14]
+  Column {
+    gap: 10
+    PanelLabel { t: "FOCUS TIMER" }
+    Row {
+      gap: 6
+      wrap: true
+      align: center
+      Text { text: "mode"; style: small; color: muted; width: 88 }
+      for m in [{key: "stopwatch", label: "stopwatch"}, {key: "pomodoro", label: "pomodoro"}] {
+        Text {
+          text: m.label
+          style: small
+          bold: (inPomodoro ? "pomodoro" : "stopwatch") == m.key
+          color: (inPomodoro ? "pomodoro" : "stopwatch") == m.key ? background : alpha(foreground, 0.75)
+          background: (inPomodoro ? "pomodoro" : "stopwatch") == m.key ? accent : alpha(foreground, 0.04)
+          border: 1
+          borderColor: (inPomodoro ? "pomodoro" : "stopwatch") == m.key ? accent : alpha(foreground, 0.08)
+          padding: [9, 9]
+          radius: 7 * corners
+          onTap: { haptic("light"); settings = merge(cfg, {mode: m.key}) }
+        }
+      }
+    }
+    Row {
+      gap: 6
+      wrap: true
+      align: center
+      Text { text: "preset"; style: small; color: muted; width: 88 }
+      for p in [{key: "standard", label: "Standard 25/5/15", w: 25, s: 5, l: 15}, {key: "deepWork", label: "Deep Work 50/10/30", w: 50, s: 10, l: 30}, {key: "ultradian", label: "Ultradian 90/20/0", w: 90, s: 20, l: 0}] {
+        Text {
+          text: p.label
+          fontSize: 11
+          bold: (cfg.preset ?? "standard") == p.key
+          color: (cfg.preset ?? "standard") == p.key ? background : alpha(foreground, 0.75)
+          background: (cfg.preset ?? "standard") == p.key ? accent : alpha(foreground, 0.04)
+          border: 1
+          borderColor: (cfg.preset ?? "standard") == p.key ? accent : alpha(foreground, 0.08)
+          padding: [9, 9]
+          radius: 7 * corners
+          onTap: { haptic("light"); settings = merge(cfg, {preset: p.key, workMin: p.w, shortMin: p.s, longMin: p.l}) }
+        }
+      }
+      if indexOf(["standard", "deepWork", "ultradian"], cfg.preset ?? "standard") < 0 {
+        Text { text: "custom"; fontSize: 11; bold: true; color: accent; padding: [9, 4] }
+      }
+    }
+    Stepper { key: "workMin"; label: "focus length"; value: workMin; minV: 5; maxV: 120; stepV: 5; unit: "m" }
+    Stepper { key: "shortMin"; label: "short break"; value: shortMin; minV: 5; maxV: 60; stepV: 5; unit: "m" }
+    Stepper { key: "longMin"; label: "long break"; value: longMin; minV: 0; maxV: 60; stepV: 5; unit: "m" }
+    Stepper { key: "cyclesTarget"; label: "cycles before long break"; value: cyclesTarget; minV: 1; maxV: 8; stepV: 1; unit: "" }
+  }
+}
+  }
+
+  component DailyGoalCard() {
+
+  }
+
+  component AlertsCard() {
+Box {
+  fill: width
+  background: alpha(foreground, 0.035)
+  frost: 24
+  border: 1
+  borderColor: alpha(foreground, 0.09)
+  radius: 20 * corners
+  padding: [16, 14]
+  Column {
+    gap: 10
+    PanelLabel { t: "DAILY GOAL" }
+    Row {
+      gap: 6
+      wrap: true
+      align: center
+      Text { text: "target by"; style: small; color: muted; width: 88 }
+      for m in [{key: "hours", label: "hours"}, {key: "blocks", label: "study blocks"}] {
+        Text {
+          text: m.label
+          style: small
+          bold: goalMode == m.key
+          color: goalMode == m.key ? background : alpha(foreground, 0.75)
+          background: goalMode == m.key ? accent : alpha(foreground, 0.04)
+          border: 1
+          borderColor: goalMode == m.key ? accent : alpha(foreground, 0.08)
+          padding: [9, 9]
+          radius: 7 * corners
+          onTap: { haptic("light"); settings = merge(cfg, {goalMode: m.key}) }
+        }
+      }
+    }
+    if goalMode == "blocks" {
+      Row {
+        gap: 6
+        wrap: true
+        align: center
+        Text { text: "block size"; style: small; color: muted; width: 88 }
+        for bp in [{key: "deepWork", label: "50m (Deep Work)"}, {key: "ultradian", label: "90m (Ultradian)"}] {
+          Text {
+            text: bp.label
+            style: small
+            bold: (cfg.blockPreset ?? "deepWork") == bp.key
+            color: (cfg.blockPreset ?? "deepWork") == bp.key ? background : alpha(foreground, 0.75)
+            background: (cfg.blockPreset ?? "deepWork") == bp.key ? accent : alpha(foreground, 0.04)
+            border: 1
+            borderColor: (cfg.blockPreset ?? "deepWork") == bp.key ? accent : alpha(foreground, 0.08)
+            padding: [9, 9]
+            radius: 7 * corners
+            onTap: { haptic("light"); settings = merge(cfg, {blockPreset: bp.key}) }
+          }
+        }
+      }
+      Stepper { key: "goalBlocks"; label: "blocks a day"; value: goalBlocks; minV: 1; maxV: 8; stepV: 1; unit: "" }
+      Text { text: "a block counts with 2 minutes grace; shown as ${goalBlocks} × ${blockMin}m"; style: small; color: muted }
+    } else {
+      Stepper { key: "goalHours"; label: "hours a day"; value: goalHours; minV: 0.5; maxV: 12; stepV: 0.5; unit: "h" }
+    }
+    Row {
+      gap: 6
+      align: center
+      wrap: true
+      Text { text: "weekends"; style: small; color: muted; width: 88 }
+      Text {
+        text: weekendsEnabled ? "count toward goal" : "rest days"
+        style: small
+        bold: weekendsEnabled
+        color: weekendsEnabled ? background : alpha(foreground, 0.75)
+        background: weekendsEnabled ? accent : alpha(foreground, 0.04)
+        border: 1
+        borderColor: weekendsEnabled ? accent : alpha(foreground, 0.08)
+        padding: [9, 10]
+        radius: 7 * corners
+        onTap: { haptic("light"); settings = merge(cfg, {weekends: !weekendsEnabled}) }
+      }
+    }
+  }
+}
+Box {
+  fill: width
+  background: alpha(foreground, 0.035)
+  frost: 24
+  border: 1
+  borderColor: alpha(foreground, 0.09)
+  radius: 20 * corners
+  padding: [16, 14]
+  Column {
+    gap: 10
+    PanelLabel { t: "ALERTS & SOUND" }
+    Row {
+      gap: 8
+      align: center
+      Column {
+        weight: 1
+        gap: 1
+        Text { text: "phase-end chime"; bold: true; style: small; color: foreground }
+        Text { text: "plays while the home face is open"; style: small; color: muted; maxLines: 1 }
+      }
+      Text {
+        text: soundOn ? "on" : "off"
+        style: small
+        bold: true
+        color: soundOn ? background : alpha(foreground, 0.72)
+        background: soundOn ? accent : alpha(foreground, 0.06)
+        padding: [10, 14]
+        radius: 8 * corners
+        onTap: { haptic("light"); settings = merge(cfg, {sound: !soundOn}) }
+      }
+    }
+    Box { height: 1; fill: width; background: alpha(foreground, 0.07) }
+    Row {
+      gap: 8
+      align: center
+      Column {
+        weight: 1
+        gap: 1
+        Text { text: "sticky phase alerts"; bold: true; style: small; color: foreground }
+        Text { text: "posts a notification even when away"; style: small; color: muted; maxLines: 1 }
+      }
+      Text {
+        text: stickyOn ? "on" : "off"
+        style: small
+        bold: true
+        color: stickyOn ? background : alpha(foreground, 0.72)
+        background: stickyOn ? accent : alpha(foreground, 0.06)
+        padding: [10, 14]
+        radius: 8 * corners
+        onTap: { haptic("light"); settings = merge(cfg, {stickyAlerts: !stickyOn}) }
+      }
+    }
+  }
+}
+  }
+
+  component SettingsTab() {
+    Column {
+      gap: 12
+      PanelLabel { t: "SETTINGS · SHARED WITH HOME FACE" }
+      if wide {
+        Row {
+          gap: 12
+          align: start
+          Column { weight: 1; gap: 12; FocusTimerCard { } }
+          Column { weight: 1; gap: 12; DailyGoalCard { } AlertsCard { } }
+        }
+      } else {
+        FocusTimerCard { }
+        DailyGoalCard { }
+        AlertsCard { }
+      }
+      Text { text: "settings save to Download/timelog-settings.json · shared by the home face"; style: small; color: alpha(foreground, 0.55); align: center; fill: width; padding: [0, 4] }
+    }
+  }
+
+  Box {
+    fill: true
+    background: linear(0, 0, 1, 1, [mix(accent, background, 0.9), background, background, mix(orange, background, 0.92)])
+    Column {
+      fill: true
+      scroll: true
+      padding: [20, 10, 20, 28 + (screenInset ?? 0)]
+      gap: 14
+      Header { }
+      TabBar { }
+      if tab == "records" {
+        Summary { }
+        AddPanel { }
+        Row {
+          gap: 8
+          align: center
+          Box {
+            weight: 1
+            background: alpha(foreground, 0.045)
+            border: 1
+            borderColor: alpha(foreground, 0.1)
+            radius: 11 * corners
+            padding: [9, 6]
+            Input {
+              fill: width
+              text: query
+              placeholder: "search records…"
+              fontSize: 14
+              underline: false
+              clear: true
+              onChange: query = value
+            }
+          }
+          if undo != null {
+            Text {
+              text: "undo"
+              style: small
+              bold: true
+              color: background
+              background: accent
+              padding: [12, 13]
+              radius: 9 * corners
+              scale: down == "undo" ? 0.94 : 1
+              animate scale: spring(1, 450)
+              ripple: false
+              onPress: down = "undo"
+              onRelease: down = ""
+              onTap: { haptic("light"); log = [undo] + log; undo = null }
+            }
+          }
+        }
+        Row {
+          gap: 6
+          wrap: true
+          ScopeChip { key: "all"; label: "all ${len(allLog)}" }
+          ScopeChip { key: "week"; label: "last 7 days" }
+          ScopeChip { key: "month"; label: "last 30 days" }
+          ScopeChip { key: "today"; label: "today" }
+          Spacer { weight: 1 }
+          Text { text: "${len(filtered)} shown · ${scopeName}"; style: small; color: muted; maxLines: 1; padding: [0, 0, 0, 2] }
+        }
+        if len(allLog) == 0 {
+          EmptyLog { }
+        } else if len(filtered) == 0 {
+          NoMatches { }
+        } else {
+          for g in groups key g.day {
+            Column {
+              gap: 6
+              Row {
+                align: center
+                gap: 8
+                Text { text: g.label; fontSize: 15; bold: true; color: foreground; weight: 1 }
+                ShortDur { s: g.secs; tint: muted }
+                Text { text: "· ${len(g.entries)} ${len(g.entries) == 1 ? "record" : "records"}"; style: small; color: muted }
+              }
+              for s in g.entries key s.start {
+                RecordCard { s: s }
+              }
+            }
+          }
+        }
+      } else if tab == "stats" {
+        StatsTab { }
+      } else if tab == "subjects" {
+        SubjectsTab { }
+      } else {
+        SettingsTab { }
+      }
+      Text { text: "Download/timelog.json · timelog-settings.json · the home face reads the same files"; style: small; color: alpha(foreground, 0.55); align: center; padding: [0, 6] }
+    }
+  }
+}
