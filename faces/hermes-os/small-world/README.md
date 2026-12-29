@@ -53,3 +53,6 @@ heavy face for the graphics chip: while the planet rolls, several thousand trian
 The planet and everything on it were made for this face; Claude helped write it. The towers and large figures are shaped
 after Titan One by Rodrigo Fuenzalida, the writing is Bricolage Grotesque by Mathieu Triay, both under the SIL Open Font
 License and cut down to the letters they need here.
+
+- Copyright (c) 2011 Rodrigo Fuenzalida (hello@rfuenzalida.com), with Reserved Font Name "Titan One"
+- Copyright 2022 The Bricolage Grotesque Project Authors (https://github.com/ateliertriay/bricolage)
