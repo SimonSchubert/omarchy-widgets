@@ -36,8 +36,8 @@ switches, the next alarm, the steps, and your apps with how often you open them.
 it takes 12 or 24 hours, and °C or °F. Notification access and the calendar are asked for by a tap in their rooms;
 without them those rooms say so and the rest works. None of this leaves the phone.
 
-The weather comes from [wttr.in](https://wttr.in), asked every half hour and again after a tap that does something, such
-as opening an app. It guesses the place from your internet address, so a VPN moves it. When it doesn't answer, the last
+The weather comes from [wttr.in](https://wttr.in), asked at most every half hour while your home screen shows, more often
+only when it doesn't answer. It guesses the place from your internet address, so a VPN moves it. When it doesn't answer, the last
 weather stays for up to six hours.
 
 The house is a shader, which needs Android 13. Older phones get the same rooms with flat walls, and the time in plain
