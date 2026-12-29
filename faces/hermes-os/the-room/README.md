@@ -26,7 +26,8 @@ knob of the song's slider. On its side, or unfolded, the rooms are wide: the wri
 right. On its side some things are left out, such as the volume.
 
 The colors are your theme's: every room is painted in one of them, and lit so that its writing can be read. While you
-stand still nothing moves and nothing is drawn, to save the battery.
+stand still nothing is drawn again but what changes, to save the battery: the minute, and the song's bar and
+time while music plays.
 
 ## What it reads
 
