@@ -26,6 +26,8 @@ A full Python IDE app for Omalauncher (`v1.6.0`), built with embedded `micro` sy
 - **Package installs (`pacman -S --noconfirm <pkg>`):** Triggered only when a user taps a `pacman` button in Pip & Packages.
 - **Stale lock repair (`rm -f /var/lib/pacman/db.lck`):** Triggered only when a user explicitly taps `Repair Lock` inside the terminal, guarded by `if ! pgrep -x pacman >/dev/null`.
 - **Offline `venv` bootstrap:** Uses Python's bundled `ensurepip` wheel to initialize `~/.local/state/pyide/venv` without system `python-pip`.
+- **Readable backend & sandboxing:** The Python helper (`ide.py`) is embedded as readable plain text (no base64) and written to `~/.local/state/pyide/ide.py` on launch; file browsing and edits are sandboxed to `~/PyIDE/` (plus pet SVGs in `~/.local/state/pyide/pets/` for editing), and deleting symlinks unlinks only the link.
+- **AI CLI modes:** Read-only `Explain` (and SVG design/edit) runs `agy` with `--mode plan`; edit actions use `--mode accept-edits` with backup, unified diff, and undo. No internal Antigravity HTTP APIs are called.
 - **Local state:** Stored under `~/.local/state/pyide/`; user Python projects live under `~/PyIDE/`.
 
 ## License
