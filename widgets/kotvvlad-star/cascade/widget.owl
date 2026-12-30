@@ -1,0 +1,549 @@
+widget "Cascade" {
+  meta {
+    owl: 21
+    description: "Move and rotate falling blocks to clear rows. Chain clears in a single drop to multiply your score."
+    version: "1.0"
+    license: "MIT"
+    category: "games"
+  }
+  requires { pacman: [] }
+  size: 6x10
+  padding: 0
+  background: linear(0, 0, 0.8, 1, [#221540, #110d2a, #0d0a21])
+
+  strings {
+    en {
+      title: "CASCADE"
+      play: "Play"
+      resume: "Resume"
+      retry: "Play again"
+      nextPiece: "NEXT"
+      score: "SCORE"
+      best: "BEST"
+      level: "LEVEL"
+      rows: "ROWS"
+      combo: n => "COMBO ×${n}"
+      paused: "Paused"
+      gameOver: "Game over"
+      finalScore: points => "Score  ${points}"
+    }
+    ru {
+      title: "КАСКАД"
+      play: "Играть"
+      resume: "Продолжить"
+      retry: "Ещё раз"
+      nextPiece: "ДАЛЬШЕ"
+      score: "СЧЁТ"
+      best: "РЕКОРД"
+      level: "УРОВЕНЬ"
+      rows: "РЯДЫ"
+      combo: n => "КОМБО ×${n}"
+      paused: "Пауза"
+      gameOver: "Игра окончена"
+      finalScore: points => "Счёт  ${points}"
+    }
+  }
+
+  lock: mode == "play"
+  fps: mode == "play" || request != "" ? 30 : 5
+  source wall = clock every 100ms
+
+  // begin states
+  state game = null persist
+  state best = 0 persist
+  state running = false
+  state request = ""
+  state commands = []
+  state gestureSerial = 0
+  state holdSerial = 0
+  state heldKey = -1
+  state originX = 0
+  state originY = 0
+  state anchorX = 0
+  state anchorY = 0
+  state travelX = 0
+  state travelY = 0
+  state dragged = false
+  state elapsed = 0
+  state lastSeen = null
+  state lastWall = null
+  state waitingClock = false
+  // end states
+
+  // begin shapes
+  // Индекс совпадает с цветом на поле. Пустая клетка имеет номер 0.
+  let kinds = [1, 2, 3, 4, 5, 6, 7, 8]
+  let forms = [
+    [],
+    [[0,0], [1,0]],
+    [[0,0], [1,0], [2,0]],
+    [[0,0], [0,1], [1,1]],
+    [[0,0], [1,0], [0,1], [1,1]],
+    [[1,0], [2,0], [0,1], [1,1]],
+    [[0,0], [1,0], [2,0], [0,1], [2,1]],
+    [[0,0], [1,0], [0,1], [1,1], [0,2]],
+    [[1,0], [0,1], [1,1], [2,1], [1,2]]
+  ]
+  let farX = forms.map(s => reduce(s, (m, p) => max(m, p[0]), 0))
+  let farY = forms.map(s => reduce(s, (m, p) => max(m, p[1]), 0))
+  let turns = forms.map((s, k) => [
+    s,
+    s.map(p => [farY[k] - p[1], p[0]]),
+    s.map(p => [farX[k] - p[0], farY[k] - p[1]]),
+    s.map(p => [p[1], farX[k] - p[0]])
+  ])
+  // end shapes
+
+  // begin validation
+  // Не индексируем фигуру или поле, пока не проверены типы, размеры и границы.
+  // Каждая волна убирает хотя бы ряд. Максимум очков дают волны по ряду, до 16 за ход.
+  let valid = game != null && game.v == 1 &&
+    contains(["fall", "settle", "over"], game.phase) &&
+    all([game.v, game.kind, game.rot, game.px, game.py, game.score, game.rows, game.wave, game.serial],
+      n => n != null && n >= 0 && n <= 9007199254740991 && toJson(n) == toJson(floor(n))) &&
+    game.serial > 0 && game.wave >= 1 && game.wave <= 16 &&
+    (game.phase == "settle" || game.wave == 1) &&
+    (game.phase != "settle" || game.wave <= game.rows) &&
+    game.score % 100 == 0 &&
+    game.score >= 100 * game.rows + 50 * game.wave * (game.wave - 1) &&
+    game.score <= 50 * game.rows * (min(game.rows, 16) + 1) &&
+    contains(kinds, game.kind) && game.rot < 4 &&
+    startsWith(toJson(game.queue), "[") && len(game.queue) >= 1 && len(game.queue) <= 8 &&
+    len(unique(game.queue)) == len(game.queue) && all(game.queue, k => contains(kinds, k)) &&
+    startsWith(toJson(game.board), "[") && len(game.board) == 128 &&
+    all(game.board, cell => contains([0,1,2,3,4,5,6,7,8], cell)) &&
+    all(range(16), y => any(range(8), x => game.board[8 * y + x] == 0)) &&
+    all(turns[game.kind][game.rot], p =>
+      game.px + p[0] < 8 && game.py + p[1] < 16 &&
+      (game.phase != "fall" || game.board[(game.py + p[1]) * 8 + game.px + p[0]] == 0))
+  // end validation
+
+  // begin mode
+  let mode = !valid ? "ready" : game.phase == "over" ? "over" : running ? "play" : "paused"
+  // end mode
+  // begin record
+  let validBest = best != null && best >= 0 && best <= 9007199254740991 &&
+    best % 100 == 0 && toJson(best) == toJson(floor(best))
+  let record = max(validBest ? best : 0, valid ? game.score : 0)
+  // end record
+
+  // begin view
+  let falling = valid && game.phase == "fall"
+  let active = falling ? turns[game.kind][game.rot].map(p => [game.px + p[0], game.py + p[1]]) : []
+  // Первый шаг, после которого нельзя двигаться дальше. Контур и сброс используют одни координаты.
+  let distance = falling ? find(range(16), d => any(active, p =>
+    p[1] + d >= 15 || game.board[(p[1] + d + 1) * 8 + p[0]] != 0)) : 0
+  let ghost = active.map(p => [p[0], p[1] + distance])
+  let nextCells = valid ? forms[game.queue[0]] : []
+  let level = valid ? 1 + floor(game.rows / 10) : 1
+  let interval = max(20, 80 - 6 * (level - 1)) / 100
+  // end view
+
+  every frame {
+    // begin frame
+    if (!validBest || best != record) { best = record }
+    if (!valid && game != null) { game = null }
+
+    // clock выдаёт целые секунды. Для коротких перерывов сравниваем
+    // время кадров до ограничения dt. Настенные часы страхуют на случай сна.
+    let now = time
+    let playing = mode == "play"
+    let missedFrame = now != null && lastSeen != null && (now < lastSeen || now - lastSeen >= 0.25)
+    let slept = wall != null && lastWall != null && wall - lastWall >= 2
+    let gap = playing && (missedFrame || slept)
+    let startNew = request == "new" && (mode == "ready" || mode == "over")
+    let continuing = request == "resume" && mode == "paused"
+    let stop = gap || request == "pause"
+    // Если кадр с предельным dt опередил часы, ждём свежего показания.
+    waitingClock = playing && !stop && (now == null ||
+      (now == lastSeen && (waitingClock || dt >= 0.1 || dt <= 0)))
+    let advance = playing && !stop && !waitingClock && lastSeen != null
+    let wasFalling = falling
+    let period = wasFalling ? interval : 0.1
+    let previousSerial = valid ? game.serial : 0
+    let overdue = elapsed + 0.000001 >= period
+    if (advance) { elapsed = elapsed + dt }
+    let due = advance && elapsed + 0.000001 >= period
+    // Даём вводу один кадр перед падением. Серия касаний не останавливает таймер.
+    let pressed = advance && falling && len(commands) > 0 && !overdue
+    let allowed = pressed && commands[0].serial == previousSerial &&
+      contains(["left", "turn", "right", "down", "drop"], commands[0].action)
+    let action = startNew ? "new" : allowed ? commands[0].action : due ? "tick" : ""
+    if (pressed) { commands = drop(commands, 1) }
+    if (action == "tick") { elapsed = max(0, elapsed - period) }
+
+    if (action != "") {
+      // begin step
+      let fresh = action == "new"
+      let settling = game != null && game.phase == "settle" && action == "tick"
+      let descend = falling && (action == "tick" || action == "down")
+      let locking = falling && (action == "drop" || (descend && distance == 0))
+
+      if (fresh || settling || locking) {
+        let startGame = fresh ? {
+          v: 1, board: range(128).map(i => 0), queue: shuffle(kinds),
+          score: 0, rows: 0, serial: 0
+        } : game
+        let boardBefore = startGame.board
+        // Оба соседа читаются из исходного поля. Стопка не проваливается целиком за один шаг.
+        let boardAfter = settling ? boardBefore.map((v, i) =>
+          v == 0 ? (i >= 8 ? boardBefore[i - 8] : 0) :
+          (i < 120 && boardBefore[i + 8] == 0 ? 0 : v)) :
+          (locking ? reduce(ghost, (b, p) => set(b, p[1] * 8 + p[0], startGame.kind), boardBefore) : boardBefore)
+        let full = range(16).filter(y => all(range(8), x => boardAfter[8 * y + x] != 0))
+        if (len(full) > 0) {
+          let multiplier = settling ? startGame.wave + 1 : 1
+          game = merge(startGame, {
+            phase: "settle", wave: multiplier,
+            board: boardAfter.map((v, i) => contains(full, floor(i / 8)) ? 0 : v),
+            rows: startGame.rows + len(full),
+            score: startGame.score + 100 * multiplier * len(full)
+          })
+        } else if (settling && any(range(120), i => boardAfter[i] != 0 && boardAfter[i + 8] == 0)) {
+          game = merge(startGame, {board: boardAfter})
+        } else {
+          let piece = startGame.queue[0]
+          let spawnX = floor((7 - farX[piece]) / 2)
+          let blocked = any(forms[piece], p => boardAfter[p[1] * 8 + spawnX + p[0]] != 0)
+          game = merge(startGame, {
+            board: boardAfter, phase: blocked ? "over" : "fall",
+            kind: piece, rot: 0, px: spawnX, py: 0,
+            queue: len(startGame.queue) == 1 ? shuffle(kinds) : drop(startGame.queue, 1),
+            serial: startGame.serial + 1, wave: 1
+          })
+        }
+      } else if (descend) {
+        game = merge(game, {py: game.py + 1})
+      } else if (falling && (action == "left" || action == "right" || action == "turn")) {
+        let rotating = action == "turn"
+        let rotation = rotating ? (game.rot + 1) % 4 : game.rot
+        let shape = turns[game.kind][rotation]
+        let extent = rotation % 2 == 0 ? farX[game.kind] : farY[game.kind]
+        let previous = game.rot % 2 == 0 ? farX[game.kind] : farY[game.kind]
+        // Держим центр по горизонтали. Сдвиг возможен только из-за стены.
+        let centered = game.px + floor(previous / 2) - floor(extent / 2)
+        let targetX = rotating ? max(0, min(7 - extent, centered)) : game.px + (action == "left" ? -1 : 1)
+        if (all(shape, p =>
+          targetX + p[0] >= 0 && targetX + p[0] < 8 &&
+          game.py + p[1] >= 0 && game.py + p[1] < 16 &&
+          game.board[(game.py + p[1]) * 8 + targetX + p[0]] == 0)) {
+          game = merge(game, {rot: rotation, px: targetX})
+        }
+      }
+      // end step
+      if (game.score > best) { best = game.score }
+    }
+
+    running = startNew || continuing || (playing && !stop && game.phase != "over")
+    if (running && (now != null || startNew || continuing)) { lastSeen = now }
+    if (running && (wall != null || startNew || continuing)) { lastWall = wall }
+    if (request != "") { request = "" }
+    let changedPiece = running && (startNew || continuing || game.serial != previousSerial)
+    let enteredCascade = action != "" && wasFalling && game.phase == "settle"
+    if (!running || changedPiece || enteredCascade) { elapsed = 0 }
+    if (!running || changedPiece || game.phase != "fall") {
+      commands = []
+      gestureSerial = 0
+      holdSerial = 0
+    }
+    // end frame
+  }
+
+  // begin controls
+  let canMove = mode == "play" && falling && request == ""
+  let keys = ["left", "turn", "right", "down", "drop"]
+  let label = mode == "paused" ? str.resume : mode == "over" ? str.retry : str.play
+  // end controls
+
+  // Сетка и зоны касания используют один масштаб. Размеры макета в нём — 360 × 568.
+  // begin artwork
+  let unit = min((tileWidth ?? 360) / 360, (tileHeight ?? 568) / 568)
+  let cell = 25 * unit
+  let keyWidth = 60 * unit
+  let buttonTop = valid ? 241 : 230
+  // Заставка рисуется так же, как партия, и не попадает в снимок.
+  let sample = flatten([range(72).map(i => 0), [
+    0,0,0,0,0,0,0,2,
+    0,3,3,0,0,0,0,2,
+    0,3,0,0,0,4,4,2,
+    1,1,0,0,0,4,4,8,
+    1,8,0,0,0,7,8,8,
+    1,8,8,0,7,7,3,3,
+    2,2,2,0,8,3,3,3
+  ]])
+  let pile = valid ? game.board : sample
+  let pieceKind = valid ? game.kind : 7
+  let flying = valid ? active : forms[7].map(p => [p[0] + 3, p[1] + 3])
+  let blocks = flatten([
+    pile.map((v, i) => [i % 8, floor(i / 8), v]).filter(p => p[2] != 0),
+    flying.map(p => [p[0], p[1], pieceKind])
+  ])
+  let outline = valid ? ghost.filter(p => !any(active, a => a[0] == p[0] && a[1] == p[1])) :
+    forms[7].map(p => [p[0] + 3, p[1] + 12])
+  let previewKind = valid ? game.queue[0] : 6
+  let preview = valid ? nextCells : turns[6][2]
+  let linesDone = valid ? game.rows : 0
+  let progress = linesDone % 10
+  let combo = valid && game.phase == "settle" && game.wave > 1 ? game.wave : 0
+  // end artwork
+
+  let neon = [#141028, #ffc052, #27e5e0, #7185ff, #4af9b4, #ff825c, #3adfff, #ff4499, #be78ff]
+  let paper = #f8f2ff
+  let caption = #c0b0df
+  let ice = #58f1ff
+  let pointsText = fmtNum(valid ? game.score : 0)
+  let highText = fmtNum(record)
+  let blocksToDraw = flatten([
+    blocks.map(p => [20 + 25 * p[0], 70 + 25 * p[1], 25, p[2]]),
+    preview.map(p => [280 + (p[0] - farX[previewKind] / 2) * 21, 120 + (p[1] - farY[previewKind] / 2) * 21, 21, previewKind]),
+    [[17,18,10,8], [17,28,10,8], [27,28,10,3], [27,38,10,3], [37,38,10,6]]
+  ])
+
+  Box {
+    fill: true
+    align: center
+    Box {
+      width: 360 * unit
+      height: 568 * unit
+      align: topStart
+
+      Canvas {
+        fill: true
+        scale(unit, unit, 0, 0) {
+          // Заголовок и кнопка паузы.
+          text(str.title, 57, 34, size: 20, font: sans, fontWeight: 900, italic: true, letterSpacing: 2, color: paper)
+          let tip = mode == "play" ? 282 : 340
+          path([[172,35],[218,35],[225,28],[tip,28]], stroke: #9264cf, width: 1.2)
+          circle(tip, 28, 5, fill: alpha(ice, 0.13))
+          circle(tip, 28, 2.4, fill: ice)
+          if mode == "play" {
+            rect(300, 13, 44, 40, radius: 13, fill: #241939, stroke: #8361b3, width: 1.2)
+            rect(303, 16, 38, 34, radius: 10, stroke: #37254f)
+            rect(316, 26, 4, 14, radius: 1, fill: paper)
+            rect(324, 26, 4, 14, radius: 1, fill: paper)
+          }
+
+          // Поле и подсказка приземления.
+          rect(16, 66, 208, 408, radius: 9, fill: #0a091d, stroke: #a371ef, width: 1.2)
+          for n in range(128) {
+            rect(20.3 + n % 8 * 25, 70.3 + floor(n / 8) * 25, 24.4, 24.4, radius: 3.2, stroke: #251e3e, width: 0.8)
+          }
+          for star in [[56,126,4],[178,107,3],[37,202,3],[162,258,5],[74,272,2]] {
+            let r = star[2]
+            line(star[0] - r, star[1], star[0] + r, star[1], stroke: #946cd2, width: 1.2, cap: round)
+            line(star[0], star[1] - r, star[0], star[1] + r, stroke: #946cd2, width: 1.2, cap: round)
+          }
+          if !valid {
+            for ray in [[99,94,29],[114,110,11],[136,100,23]] {
+              line(ray[0], ray[1], ray[0], ray[1] + ray[2], stroke: #843071, width: 1.2, cap: round)
+            }
+          }
+          for p in outline {
+            let ink = neon[pieceKind]
+            translate(20 + 25 * p[0], 70 + 25 * p[1]) {
+              rect(2, 2, 21, 21, radius: 3.5, fill: alpha(ink, 0.1))
+              for side in range(4) {
+                rotate(90 * side, 12.5, 12.5) {
+                  path([[2,5],[2,4],[4,2],[5,2]], stroke: ink, width: 1.4, cap: round)
+                  line(8, 2, 10.5, 2, stroke: ink, width: 1.4, cap: round)
+                  line(14, 2, 16.5, 2, stroke: ink, width: 1.4, cap: round)
+                }
+              }
+            }
+          }
+
+          // Предпросмотр, очки и прогресс до следующего уровня.
+          rect(237, 66, 107, 115, radius: 13, fill: #1b1534, stroke: #5b4588)
+          for tag in [[str.nextPiece,290.5,85], [str.score,242,209], [str.best,242,275], [str.level,242,352], [str.rows,242,432]] {
+            text(tag[0], tag[1], tag[2], size: 11, font: sans, fontWeight: 800, letterSpacing: 1.6, align: tag[2] == 85 ? "center" : "start", color: caption)
+          }
+          text(pointsText, 240, 235, size: min(31, 148 / len(pointsText)), font: sans, fontWeight: 900, color: ice)
+          text(highText, 241, 299, size: min(25, 148 / len(highText)), font: sans, fontWeight: 800, color: paper)
+          line(240, 327, 342, 327, stroke: #574277)
+          text(pad(level, 2, "0"), 241, 376, size: 25, font: sans, fontWeight: 800, color: paper)
+          for bar in range(10) {
+            rect(242 + bar * 10.1, 395, 7.3, 7, radius: 2, fill: bar < progress ? ice : #433858)
+          }
+          text(str(linesDone), 241, 456, size: 25, font: sans, fontWeight: 800, color: paper)
+
+          // Один способ отрисовки блоков на поле, на заставке, в логотипе и в предпросмотре.
+          for tile in blocksToDraw {
+            let tone = neon[tile[3]]
+            let k = tile[2] / 25
+            translate(tile[0], tile[1]) {
+              scale(k, k, 0, 0) {
+                rect(-2, -2, 29, 29, radius: 7, fill: alpha(tone, 0.08))
+                rect(0, 0, 25, 25, radius: 5, fill: alpha(tone, 0.22))
+                rect(1.7, 1.7, 21.6, 21.6, radius: 4, fill: mix(#160e2b, tone, 0.33), stroke: tone, width: 2)
+                rect(4.3, 4.3, 16.4, 16.4, radius: 2.6, fill: mix(#160e2b, tone, 0.76))
+                line(7, 4.6, 18, 4.6, stroke: alpha(paper, 0.42), width: 0.9, cap: round)
+              }
+            }
+          }
+
+          if mode == "play" && combo > 1 {
+            rect(54, 247, 132, 46, radius: 14, fill: #241339, stroke: #e695ff)
+            text(str.combo(combo), 120, 270, size: 16, align: center, font: sans, fontWeight: 900, color: ice)
+          }
+          if mode != "play" {
+            if valid {
+              rect(17, 67, 206, 406, radius: 8, fill: alpha(#09051e, 0.72))
+              text(mode == "paused" ? str.paused : str.gameOver, 120, 194, size: 21, align: center, font: sans, fontWeight: 900, color: paper)
+              text(str.finalScore(pointsText), 120, 220, size: 15, align: center, font: sans, fontWeight: 700, color: ice)
+            }
+            translate(32, buttonTop) {
+              rect(-4, -4, 184, 66, radius: 21, fill: alpha(ice, 0.09))
+              rect(0, 0, 176, 58, radius: 17, fill: #11102a, stroke: #5ee4ff, width: 1.4)
+              rect(3, 3, 170, 52, radius: 14, fill: linear(3, 3, 173, 55, [#80fff6, #56e6ff, #a397ff]))
+              if mode != "paused" {
+                path([[19,21],[19,37],[31,29]], closed: true, fill: #110d2a)
+              }
+              text(label, mode == "paused" ? 88 : 98, 29, size: mode == "paused" ? 18 : 20, align: center, font: sans, fontWeight: 900, color: #110d2a)
+            }
+          }
+
+          // Пять кнопок. Поворот выделен цветом, нажатие подсвечивает любую клавишу.
+          for keyIndex in range(len(keys)) {
+            let selected = keyIndex == 1
+            let pressedNow = holdSerial > 0 && heldKey == keyIndex
+            let keyFace = pressedNow ? ice : selected ? #a284ff : #241939
+            let glyph = selected || pressedNow ? #100d25 : paper
+            translate(16 + keyIndex * 67, 490) {
+              rect(0, 0, 60, 61, radius: 13, fill: keyFace, stroke: selected ? #e4ceff : #805ab1, width: 1.3)
+              rect(3, 3, 54, 55, radius: 10, stroke: selected ? #b694ff : #412c5b, width: 0.8)
+              if selected {
+                arc(30, 30, 10, 65, 318, stroke: glyph, width: 3, cap: round)
+                path([[39,16],[39,25],[30,25]], stroke: glyph, width: 3, cap: round)
+              } else {
+                let hard = keyIndex == 4
+                rotate(keyIndex == 0 ? 90 : keyIndex == 2 ? -90 : 0, 30, 30) {
+                  line(30, 18, 30, hard ? 33 : 41, stroke: glyph, width: 3, cap: round)
+                  let point = hard ? 34 : 41
+                  path([[20,point - 10],[30,point],[40,point - 10]], stroke: glyph, width: 3, cap: round)
+                  if hard { line(19, 41, 41, 41, stroke: glyph, width: 3, cap: round) }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if mode == "play" {
+        Box {
+          width: 52 * unit
+          height: 52 * unit
+          offset: [296 * unit, 7 * unit]
+          onTap: {
+            // begin pauseTap
+            if (mode == "play") { request = "pause" }
+            // end pauseTap
+          }
+        }
+      } else {
+        Box {
+          width: 176 * unit
+          height: 58 * unit
+          offset: [32 * unit, buttonTop * unit]
+          onTap: {
+            // begin primaryTap
+            if (mode != "play") { request = mode == "paused" ? "resume" : "new" }
+            // end primaryTap
+          }
+        }
+      }
+
+      // Узлы с игровыми обработчиками отсутствуют, когда можно листать страницы.
+      if canMove {
+        Box {
+          width: 208 * unit
+          height: 408 * unit
+          offset: [16 * unit, 66 * unit]
+          onPress: {
+            // begin fieldPress
+            if (canMove) {
+              gestureSerial = game.serial
+              originX = x
+              originY = y
+              anchorX = x
+              anchorY = y
+              travelX = 0
+              travelY = 0
+              dragged = false
+            }
+            // end fieldPress
+          }
+          onTap: {
+            // begin fieldTap
+            if (canMove && !dragged && gestureSerial == game.serial) {
+              commands = flatten([commands, [{action: "turn", serial: gestureSerial}]])
+              gestureSerial = 0
+            }
+            // end fieldTap
+          }
+          onDrag: {
+            // begin fieldDrag
+            if (canMove && gestureSerial == game.serial) {
+              dragged = true
+              travelX = x - originX
+              travelY = y - originY
+              let deltaX = x - anchorX
+              let deltaY = y - anchorY
+              let sideways = abs(deltaX) > abs(deltaY)
+              let amount = floor(abs(sideways ? deltaX : deltaY) / cell)
+              if (amount > 0) {
+                // Сохраняем долю клетки по ведущей оси, отбрасываем дрожание поперёк.
+                anchorX = sideways ? anchorX + sign(deltaX) * amount * cell : x
+                anchorY = sideways ? y : anchorY + sign(deltaY) * amount * cell
+                if (sideways || deltaY > 0) {
+                  let direction = sideways ? (deltaX < 0 ? "left" : "right") : "down"
+                  let countSteps = max(0, min(amount, 16 - len(commands)))
+                  commands = flatten([commands, range(countSteps).map(j => ({action: direction, serial: gestureSerial}))])
+                }
+              }
+            }
+            // end fieldDrag
+          }
+          // onRelease бывает и в начале перетаскивания. Скорость доступна при отрыве пальца.
+          onDragEnd: {
+            // begin fieldEnd
+            if (canMove && gestureSerial == game.serial) {
+              if (vy >= 900 && travelY >= 2 * cell && travelY > abs(travelX)) {
+                let pending = commands.filter(entry => entry.action != "down")
+                commands = flatten([pending, [{action: "drop", serial: gestureSerial}]])
+              }
+              gestureSerial = 0
+            }
+            // end fieldEnd
+          }
+        }
+        for i in range(len(keys)) {
+          Box {
+            width: keyWidth
+            height: 61 * unit
+            offset: [(16 + i * 67) * unit, 490 * unit]
+            repeats: keys[i] == "down"
+            onPress: {
+              // begin keyPress
+              if (canMove) {
+                if (repeat == 0) {
+                  holdSerial = game.serial
+                  heldKey = i
+                }
+                if (holdSerial == game.serial && heldKey == i && (repeat == 0 || keys[i] == "down")) {
+                  commands = flatten([commands, [{action: keys[i], serial: holdSerial}]])
+                }
+              }
+              // end keyPress
+            }
+            onRelease: {
+              // begin keyRelease
+              holdSerial = 0
+              heldKey = -1
+              // end keyRelease
+            }
+          }
+        }
+      }
+    }
+  }
+}
