@@ -12,14 +12,15 @@ face "timelog" {
   // because a theme may be one colour, every "goal met" carries a word or a
   // check as well as a tint.
 
-  meta { owl: 23; description: "A whole-screen timesheet with Pomodoro, stopwatch, timed sessions and backfill, daily and weekly goals, subjects, notes and a seven-day chart. Shares timelog.json in Download with the Time Log app."; version: "10.2"; license: "MIT"; category: "productivity" }
+  meta { owl: 23; description: "A whole-screen timesheet with Pomodoro, stopwatch, timed sessions and backfill, daily and weekly goals, subjects, notes and a seven-day chart. Shares monthly files in Download with the Time Log app."; version: "10.3"; license: "MIT"; category: "productivity" }
+  requires { pacman: ["jq", "util-linux"] }
 
   state subject = "work" persist
   state note = "" persist
   state since = 0 persist
   state endsAt = 0 persist
   state length = 25 * 60 persist
-  state log = [] persist
+  state log = {} persist
   state goal = 2 * 3600 persist
   state celebrated = "" persist
   state undo = null persist
@@ -61,11 +62,17 @@ face "timelog" {
   state rowDrag = 0
   state rowRaw = 0
   state rowKey = 0
-  state lastWritten = ""
+  state synced = {}
+  state storeSeen = false
+  state queuedPatch = null
+  state migrated = false
   state lastWriteAt = 0
 
   source now = clock every 1s
-  source backed = file("/sdcard/Download/timelog.json") json
+  // Each month is its own list file, so neither the file nor the list ever
+  // hits the launcher's 1000-item limit. The read-only command returns a map
+  // month -> records, ignoring missing or damaged files.
+  source store = cmd("d=/sdcard/Download; printf '{'; s=; for f in \"$d\"/timelog-????-??.json; do [ -f \"$f\" ] || continue; v=$(jq -c 'select(type == \"array\")' \"$f\" 2>/dev/null) || continue; [ -n \"$v\" ] || continue; m=$(basename \"$f\" .json); m=$(printf %s \"$m\" | sed 's/^timelog-//'); printf '%s\"%s\":%s' \"$s\" \"$m\" \"$v\"; s=,; done; printf '}'") every 10s json
   source cfgFile = file("/sdcard/Download/timelog-settings.json") json
 
   let palette = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16", "#6366f1", "#14b8a6", "#d946ef", "#eab308", "#f97316", "#64748b"]
@@ -105,9 +112,22 @@ face "timelog" {
   let day = fmtTime(now, "yyyy-MM-dd")
   let dayStart = parseTime(day)
   let dayNoon = dayStart + 43200
+  // Each month is its own list file in Download. The map month -> records
+  // keeps every month under the launcher's list cap; writes are small deltas
+  // that the shell merges into the current file under a lock.
+  let recOf = e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})
+  let normList = v => startsWith(toJson(v ?? []), "[") ? v.map(recOf).sortBy(x => -x.start) : []
+  let normMap = m => startsWith(toJson(m ?? []), "{") ? keys(m).filter(k => startsWith(toJson(get(m, k, null) ?? []), "[")).sort().reduce((acc, k) => set(acc, k, [get(m, k, [])].map(normList)[0]), {}) : {}
+  let legacyMap = x => startsWith(toJson(x ?? []), "[") ? [groupBy(x.map(recOf), r => fmtTime(r.start, "yyyy-MM"))].map(normMap)[0] : {}
+  let savedLog = startsWith(toJson(log ?? []), "{") ? [log].map(normMap)[0] : [log].map(legacyMap)[0]
+  let storeLog = [store].map(normMap)[0]
+  let putRecs = a => a.recs.map(recOf).reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), ([r] + (get(acc, fmtTime(r.start, "yyyy-MM"), []) ?? []).filter(z => z.start != r.start)).sortBy(x => -x.start)), a.m)
+  let delRecs = a => a.recs.reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), (get(acc, fmtTime(r.start, "yyyy-MM"), []) ?? []).filter(z => z.start != r.start)), a.m)
+  let putPatch = recs => recs.map(recOf).reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), {put: [r] + (get(get(acc, fmtTime(r.start, "yyyy-MM"), {}), "put", []) ?? []).filter(z => z.start != r.start)}), {})
+  let delPatch = recs => recs.reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), {del: [r.start] + (get(get(acc, fmtTime(r.start, "yyyy-MM"), {}), "del", []) ?? [])}), {})
   // The log grouped by day once: a tick of the clock then costs no scan of it,
   // and a year of entries still opens fast.
-  let byDay = groupBy(log ?? [], x => fmtTime(x.start, "yyyy-MM-dd"))
+  let byDay = entries(savedLog).reduce((acc, e) => merge(acc, groupBy(e.value, x => fmtTime(x.start, "yyyy-MM-dd"))), {})
   let today = get(byDay, day, [])
   let done = sum(today, x => max(0, x.end - x.start))
   let live = inPomodoro ? (phase == "work" ? phaseElapsed : 0) : (since > 0 ? max(0, now - since) : 0)
@@ -212,12 +232,6 @@ face "timelog" {
   let viewDoneShort = floor(viewDone / 3600) > 0 ? (floor((viewDone % 3600) / 60) > 0 ? "${floor(viewDone / 3600)}h ${floor((viewDone % 3600) / 60)}m" : "${floor(viewDone / 3600)}h") : floor(viewDone / 60) > 0 ? "${floor(viewDone / 60)}m" : "${floor(viewDone)}s"
   let viewLongestShort = viewLongestSecs <= 0 ? "—" : floor(viewLongestSecs / 3600) > 0 ? (floor((viewLongestSecs % 3600) / 60) > 0 ? "${floor(viewLongestSecs / 3600)}h ${floor((viewLongestSecs % 3600) / 60)}m" : "${floor(viewLongestSecs / 3600)}h") : floor(viewLongestSecs / 60) > 0 ? "${floor(viewLongestSecs / 60)}m" : "${floor(viewLongestSecs)}s"
 
-  // The record file: timelog.json in Download is where the log actually
-  // lives. logJson is its canonical form; backedJson is the same form for
-  // whatever the file currently holds, so the face can tell its own writes
-  // from edits made outside it.
-  let logJson = toJson((log ?? []).map(e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})))
-  let backedJson = toJson((backed ?? []).map(e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})))
 
   // Each finished session is split at local midnight into one record per day
   // (newest segment first), so goals, streaks and the ledger stay accurate.
@@ -241,7 +255,11 @@ face "timelog" {
         mode: baseMode,
         confidence: baseConf
       })).filter(x => x.end > x.start).reverse()
-      log = pieces + log
+      let next = [{m: savedLog, recs: pieces}].map(putRecs)[0]
+      log = next
+      synced = next
+      queuedPatch = [pieces].map(putPatch)[0]
+      lastWriteAt = now
     }
     pending = null
   }
@@ -311,6 +329,9 @@ face "timelog" {
   // file as empty and overwriting it.
   when now > 0 && bootAt == 0 {
     bootAt = now
+    if !startsWith(toJson(log ?? []), "{") {
+      log = [log].map(legacyMap)[0]
+    }
   }
   // Shared settings file: same atomic write / external-adopt scheme as the log.
   when !settingsSeen && now > 0 && cfgFile != null {
@@ -374,34 +395,110 @@ face "timelog" {
     phase = "work"
   }
 
-  // Keep the record file in step, atomically (write a temp file, rename):
-  // a non-empty file wins at startup; afterwards the face's own writes are
-  // recognised by content and ignored, while edits made outside the face
-  // (more than 5 s after its last write) are adopted into the log.
-  on backed first {
-    if backed != null {
-      log = backed
-      lastWritten = backedJson
-      lastWriteAt = now
+  // Move a valid legacy timelog.json into monthly files once. A missing or
+  // damaged file is left alone; only a JSON array is taken over.
+  when !migrated && bootAt > 0 && now - bootAt > 0.5 {
+    migrated = true
+    run("""d=/sdcard/Download
+f="$d/timelog.json"
+[ -f "$f" ] || exit 0
+exec 9>"$d/.timelog.lock" || exit 1
+flock 9
+jq -e 'type == "array" and length > 0' "$f" >/dev/null 2>&1 || exit 0
+tmp=$(mktemp)
+jq -c '.[]' "$f" | while IFS= read -r rec; do
+  st=$(printf '%s' "$rec" | jq -r '.start // empty' 2>/dev/null)
+  [ -n "$st" ] || continue
+  sec=$(printf '%.0f' "$st" 2>/dev/null) || continue
+  m=$(date -d "@$sec" +%Y-%m)
+  case "$m" in ????-??) ;; *) continue ;; esac
+  printf '%s\t%s\n' "$m" "$rec" >> "$tmp"
+done
+if [ -s "$tmp" ]; then
+  cut -f1 "$tmp" | sort -u | while IFS= read -r m; do
+    case "$m" in ????-??) ;; *) continue ;; esac
+    f2="$d/timelog-$m.json"
+    newf="$f2.new.$$"
+    awk -F '\t' -v m="$m" '$1 == m { print $2 }' "$tmp" | jq -s '.' > "$newf"
+    if [ ! -s "$newf" ]; then rm -f "$newf"; continue; fi
+    old='[]'
+    if [ -f "$f2" ]; then
+      if jq -e 'type == "array"' "$f2" >/dev/null 2>&1; then
+        old=$(cat "$f2")
+      else
+        cp -f "$f2" "$f2.broken-$(date +%s)" 2>/dev/null || true
+      fi
+    fi
+    tmp2="$f2.tmp.$$"
+    printf '%s' "$old" | jq --slurpfile new "$newf" -c '
+      . as $old | ($new[0] // []) as $add
+      | ($add | map(.start // 0)) as $starts
+      | (($old | map(select((.start // 0) as $s | ($starts | index($s)) | not))) + $add)
+      | unique_by(.start // 0) | sort_by(-(.start // 0))
+    ' > "$tmp2" && mv -f "$tmp2" "$f2" || rm -f "$tmp2"
+    rm -f "$newf"
+  done
+fi
+rm -f "$tmp"
+mv -f "$f" "$f.migrated-$(date +%s)"
+""")
+  }
+
+  // The file is the source of truth only for months that hold a valid list.
+  // A missing or damaged month never wipes the log kept by the face.
+  on store first {
+    if !storeSeen {
+      storeSeen = true
+      let next = keys(storeLog).reduce((acc, k) => set(acc, k, get(storeLog, k, [])), savedLog)
+      log = next
+      synced = next
     }
   }
 
-  when backed != null && backedJson != lastWritten && now - lastWriteAt > 5 {
-    log = backed
+  // Edits made outside the face (more than 5 s after its last write) are
+  // adopted, month by month, never dropping a month the files don't hold.
+  when storeSeen && queuedPatch == null && now - lastWriteAt > 5 && toJson(storeLog) != toJson(synced) {
+    let next = keys(storeLog).reduce((acc, k) => set(acc, k, get(storeLog, k, [])), savedLog)
+    if toJson(next) != toJson(savedLog) {
+      log = next
+    }
+    synced = storeLog
   }
 
-  on log {
-    lastWritten = logJson
-    lastWriteAt = now
-    run("printf %s ${sh(logJson)} > /sdcard/Download/.timelog.tmp && mv /sdcard/Download/.timelog.tmp /sdcard/Download/timelog.json")
-  }
-
-  // If the file goes missing (deleted, or not yet there at startup), rewrite
-  // it from the log after the boot grace, once the file source has settled.
-  when bootAt > 0 && now - bootAt > 3 && backed == null && (backedJson != logJson || (lastWritten == "" && len(log) == 0)) {
-    lastWritten = logJson
-    lastWriteAt = now
-    run("printf %s ${sh(logJson)} > /sdcard/Download/.timelog.tmp && mv /sdcard/Download/.timelog.tmp /sdcard/Download/timelog.json")
+  // Each mutation queues only its added and removed records. The shell reads
+  // the current file under a lock, removes, merges and writes atomically, so
+  // the face and the app never undo each other's changes.
+  when queuedPatch != null {
+    let patch = queuedPatch
+    queuedPatch = null
+    run("""d=/sdcard/Download
+p=""" + sh(toJson(patch)) + """
+exec 9>"$d/.timelog.lock" || exit 1
+flock 9
+printf '%s' "$p" | jq -r 'keys[]' | while IFS= read -r m; do
+  case "$m" in ????-??) ;; *) continue ;; esac
+  f="$d/timelog-$m.json"
+  patch=$(printf '%s' "$p" | jq -c --arg m "$m" '.[$m]')
+  cur='[]'
+  if [ -f "$f" ]; then
+    if jq -e 'type == "array"' "$f" >/dev/null 2>&1; then
+      cur=$(cat "$f")
+    else
+      cp -f "$f" "$f.broken-$(date +%s)" 2>/dev/null || true
+    fi
+  fi
+  tmp="$f.tmp.$$"
+  { printf '%s' "$cur"; printf '\n'; printf '%s' "$patch"; } | jq -s '
+    .[1] as $p
+    | (($p.del // []) | map(tonumber)) as $dels
+    | (($p.put // []) | map(.start // 0)) as $puts
+    | (.[0]
+      | map(select((((.start // 0) | tonumber)) as $s | (($dels | index($s)) | not) and (($puts | index($s)) | not)))
+      | reduce ($p.put // [])[] as $r (. ; . + [$r]))
+    | unique_by(.start // 0) | sort_by(-(.start // 0))
+  ' > "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"
+done
+""")
   }
 
   background: linear(0, 0, 1, 1, [mix(accent, background, 0.9), background, background, mix(orange, background, 0.92)])
@@ -1925,7 +2022,12 @@ face "timelog" {
             onRelease: down = ""
             onTap: {
               haptic("light")
-              log = log.map(z => z.start == editStart ? merge(z, {name: trim(editName), note: trim(editNote)}) : z)
+              let updated = [merge(s, {name: trim(editName), note: trim(editNote)})].map(recOf)[0]
+              let next = [{m: savedLog, recs: [updated]}].map(putRecs)[0]
+              log = next
+              synced = next
+              queuedPatch = [[updated]].map(putPatch)[0]
+              lastWriteAt = now
               editStart = 0
             }
           }
@@ -1958,7 +2060,12 @@ face "timelog" {
             onChange: editNote = value
             onSubmit: {
               haptic("light")
-              log = log.map(z => z.start == editStart ? merge(z, {name: trim(editName), note: trim(editNote)}) : z)
+              let updated = [merge(s, {name: trim(editName), note: trim(editNote)})].map(recOf)[0]
+              let next = [{m: savedLog, recs: [updated]}].map(putRecs)[0]
+              log = next
+              synced = next
+              queuedPatch = [[updated]].map(putPatch)[0]
+              lastWriteAt = now
               editStart = 0
             }
           }
@@ -1993,7 +2100,11 @@ face "timelog" {
           if proj < -110 {
             undo = s
             undoAt = now
-            log = log.filter(z => z.start != s.start)
+            let next = [{m: savedLog, recs: [s]}].map(delRecs)[0]
+            log = next
+            synced = next
+            queuedPatch = [[s]].map(delPatch)[0]
+            lastWriteAt = now
             haptic("medium")
           }
           rowRaw = 0
@@ -2073,7 +2184,16 @@ face "timelog" {
           ripple: false
           onPress: down = "del${int(s.start)}"
           onRelease: down = ""
-          onTap: { haptic("light"); undo = s; undoAt = now; log = log.filter(z => z.start != s.start) }
+          onTap: {
+            haptic("light")
+            undo = s
+            undoAt = now
+            let next = [{m: savedLog, recs: [s]}].map(delRecs)[0]
+            log = next
+            synced = next
+            queuedPatch = [[s]].map(delPatch)[0]
+            lastWriteAt = now
+          }
         }
       }
     }
@@ -2116,12 +2236,22 @@ face "timelog" {
             ripple: false
             onPress: down = "undo"
             onRelease: down = ""
-            onTap: { haptic("light"); log = [undo] + log; undo = null; undoAt = 0 }
+            onTap: {
+              haptic("light")
+              let back = [undo].map(recOf)
+              let next = [{m: savedLog, recs: back}].map(putRecs)[0]
+              log = next
+              synced = next
+              queuedPatch = [back].map(putPatch)[0]
+              lastWriteAt = now
+              undo = null
+              undoAt = 0
+            }
           }
         }
-        if len(log) > 0 || running {
+        if len(viewEntries) > 0 || (running && viewingToday) {
           Text {
-            text: now < armed ? "tap again" : "clear all"
+            text: now < armed ? "tap again" : viewingToday ? "clear today" : "clear day"
             fontSize: 10.5
             bold: now < armed
             padding: [9, 8]
@@ -2135,22 +2265,30 @@ face "timelog" {
             onPress: down = "clearAll"
             onRelease: down = ""
             onTap: { haptic("light"); if now < armed {
-              log = []
-              since = 0
-              endsAt = 0
-              pomoRunSince = 0
-              pomoAccum = 0
-              alertAt = 0
-              alertPhase = ""
-              phase = "work"
-              cyclesDone = 0
+              if len(viewEntries) > 0 {
+                let next = [{m: savedLog, recs: viewEntries}].map(delRecs)[0]
+                log = next
+                synced = next
+                queuedPatch = [viewEntries].map(delPatch)[0]
+                lastWriteAt = now
+              }
+              if viewingToday {
+                since = 0
+                endsAt = 0
+                pomoRunSince = 0
+                pomoAccum = 0
+                alertAt = 0
+                alertPhase = ""
+                phase = "work"
+                cyclesDone = 0
+                pending = null
+                editStart = 0
+                note = ""
+                celebrated = ""
+              }
               armed = 0
               undo = null
               undoAt = 0
-              pending = null
-              editStart = 0
-              note = ""
-              celebrated = ""
             } else {
               armed = now + 5
             } }
@@ -2237,7 +2375,7 @@ face "timelog" {
       }
       Row {
         align: center
-        Text { text: wide ? "saved to Download/timelog.json" : "Download/timelog.json"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
+        Text { text: wide ? "saved to Download/timelog-YYYY-MM.json" : "Download/timelog-YYYY-MM.json"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
         Spacer { weight: 1 }
         if len(viewRows) > 0 {
           Text { text: wide ? (len(viewRows) > 3 ? "scroll · tap edit · swipe remove" : "tap edit · swipe left to remove") : "edit · swipe remove"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
