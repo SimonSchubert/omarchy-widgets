@@ -28,10 +28,11 @@ now-playing card), calendar events, and today's step count.
 
 ### Thiruvalluvar portrait
 
-The picture beside the kural is a crop of the painted mural at **Valluvar Kottam, Chennai**:
-["Valluvar Kottam Thiruvalluvar Painting" by Shivashanky](https://commons.wikimedia.org/wiki/File:Valluvar_Kottam_Thiruvalluvar_Painting.jpg),
-**CC BY-SA 4.0**, via Wikimedia Commons. It is embedded in the file; that photo stays under
-CC BY-SA 4.0, the code of the face under MIT.
+The picture beside the kural is a crop of
+["Thiruvalluvar 1003" by AranVivek](https://commons.wikimedia.org/wiki/File:Thiruvalluvar_1003.jpg),
+a seated painting of the poet with his stylus and palm leaf, **CC0** (public domain
+dedication), via Wikimedia Commons. It is embedded in the file; CC0 places it in the public
+domain, the code of the face under MIT.
 
 ### Landmark photos
 
