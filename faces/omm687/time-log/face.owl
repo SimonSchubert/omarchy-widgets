@@ -12,7 +12,7 @@ face "timelog" {
   // because a theme may be one colour, every "goal met" carries a word or a
   // check as well as a tint.
 
-  meta { owl: 23; description: "A whole-screen timesheet with Pomodoro, stopwatch, timed sessions and backfill, daily and weekly goals, subjects, notes and a seven-day chart. Shares monthly files in Download with the Time Log app."; version: "10.5"; license: "MIT"; category: "productivity" }
+  meta { owl: 23; description: "A whole-screen timesheet with Pomodoro, stopwatch, timed sessions and backfill, daily and weekly goals, subjects, notes and a seven-day chart. Shares monthly files and settings in Download with the Time Log app."; version: "1.0"; license: "MIT"; category: "productivity" }
   requires { pacman: ["jq", "util-linux"] }
 
   state subject = "work" persist
@@ -23,7 +23,7 @@ face "timelog" {
   state log = {} persist
   state goal = 2 * 3600 persist
   state celebrated = "" persist
-  state undo = null persist
+  state undo = null
   state undoAt = 0
   state editStart = 0
   state editName = ""
@@ -33,19 +33,21 @@ face "timelog" {
   state customDate = ""
   state customStart = ""
   state customEnd = ""
-  state armed = 0 persist
+  state armed = 0
   state topics = ["work", "study", "reading", "meeting", "code"] persist
   // Pomodoro state: phase and accumulated running seconds survive restarts.
   state phase = "work" persist
   state pomoAccum = 0 persist
   state pomoRunSince = 0 persist
+  state pomoPauseAt = 0 persist
   state cyclesDone = 0 persist
   state alertAt = 0 persist
   state alertPhase = "" persist
   // Shared settings live in Download/timelog-settings.json; state carries the
   // loaded copy. lastActive keeps the face's subject in step with the app.
-  state settings = null
+  state settings = null persist
   state settingsSeen = false
+  state cfgWarned = false
   state settingsLast = ""
   state settingsAt = 0
   state lastActive = ""
@@ -63,6 +65,7 @@ face "timelog" {
   state rowRaw = 0
   state rowKey = 0
   state synced = {}
+  state syncedAll = []
   state storeSeen = false
   state queuedPatch = null
   state migrated = false
@@ -73,6 +76,7 @@ face "timelog" {
   // hits the launcher's 1000-item limit. The read-only command returns a map
   // month -> records, ignoring missing or damaged files.
   source store = cmd("d=/sdcard/Download; printf '{'; s=; for f in \"$d\"/timelog-????-??.json; do [ -f \"$f\" ] || continue; v=$(jq -c 'select(type == \"array\")' \"$f\" 2>/dev/null) || continue; [ -n \"$v\" ] || continue; m=$(basename \"$f\" .json); m=$(printf %s \"$m\" | sed 's/^timelog-//'); printf '%s\"%s\":%s' \"$s\" \"$m\" \"$v\"; s=,; done; printf '}'") every 10s json
+  source storeAll = cmd("d=/sdcard/Download; printf '['; s=; for f in \"$d\"/timelog-????-??.json; do [ -f \"$f\" ] || continue; m=$(basename \"$f\" .json); m=$(printf %s \"$m\" | sed 's/^timelog-//'); printf '%s\"%s\"' \"$s\" \"$m\"; s=,; done; printf ']'") every 10s json
   source cfgFile = file("/sdcard/Download/timelog-settings.json") json
 
   let palette = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16", "#6366f1", "#14b8a6", "#d946ef", "#eab308", "#f97316", "#64748b"]
@@ -102,6 +106,7 @@ face "timelog" {
 
   let pomoRunning = pomoRunSince > 0
   let phaseElapsed = pomoAccum + (pomoRunning ? max(0, now - pomoRunSince) : 0)
+  let pomoEndAt = pomoRunning ? now : (pomoPauseAt > 0 ? pomoPauseAt : now)
   let phaseTotal = phase == "shortBreak" ? shortSec : phase == "longBreak" ? longSec : workSec
   let phaseLeft = max(phaseTotal - phaseElapsed, 0)
   let alertVisible = alertAt > 0
@@ -115,12 +120,15 @@ face "timelog" {
   // Each month is its own list file in Download. The map month -> records
   // keeps every month under the launcher's list cap; writes are small deltas
   // that the shell merges into the current file under a lock.
-  let recOf = e => ({name: e.name ?? "", note: e.note ?? "", start: floor(e.start ?? 0), end: floor(e.end ?? 0), mode: e.mode ?? "stopwatch", confidence: e.confidence ?? ""})
-  let normList = v => startsWith(toJson(v ?? []), "[") ? v.map(recOf).sortBy(x => -x.start) : []
+  let recOf = e => ({name: (e ?? {}).name ?? "", note: (e ?? {}).note ?? "", start: floor(num((e ?? {}).start ?? 0, 0)), end: floor(num((e ?? {}).end ?? 0, 0)), mode: (e ?? {}).mode ?? "stopwatch", confidence: (e ?? {}).confidence ?? ""})
+  let recValid = r => r.start > 0 && r.end > r.start
+  let normList = v => startsWith(toJson(v ?? []), "[") ? v.filter(x => x != null).map(recOf).filter(recValid).sortBy(x => -x.start) : []
   let normMap = m => startsWith(toJson(m ?? []), "{") ? keys(m).filter(k => startsWith(toJson(get(m, k, null) ?? []), "[")).sort().reduce((acc, k) => set(acc, k, [get(m, k, [])].map(normList)[0]), {}) : {}
-  let legacyMap = x => startsWith(toJson(x ?? []), "[") ? [groupBy(x.map(recOf), r => fmtTime(r.start, "yyyy-MM"))].map(normMap)[0] : {}
+  let legacyMap = x => startsWith(toJson(x ?? []), "[") ? [groupBy(x.filter(y => y != null).map(recOf).filter(recValid), r => fmtTime(r.start, "yyyy-MM"))].map(normMap)[0] : {}
   let savedLog = startsWith(toJson(log ?? []), "{") ? [log].map(normMap)[0] : [log].map(legacyMap)[0]
   let storeLog = [store].map(normMap)[0]
+  let storeAllReady = startsWith(toJson(storeAll ?? null), "[")
+  let storeKeys = storeAllReady ? storeAll : []
   let putRecs = a => a.recs.map(recOf).reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), ([r] + (get(acc, fmtTime(r.start, "yyyy-MM"), []) ?? []).filter(z => z.start != r.start)).sortBy(x => -x.start)), a.m)
   let delRecs = a => a.recs.reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), (get(acc, fmtTime(r.start, "yyyy-MM"), []) ?? []).filter(z => z.start != r.start)), a.m)
   let putPatch = recs => recs.map(recOf).reduce((acc, r) => set(acc, fmtTime(r.start, "yyyy-MM"), {put: [r] + (get(get(acc, fmtTime(r.start, "yyyy-MM"), {}), "put", []) ?? []).filter(z => z.start != r.start)}), {})
@@ -152,6 +160,7 @@ face "timelog" {
   let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
   let pulse = floor(now) % 2 == 0
   let subjectName = trim(subject) != "" ? trim(subject) : (trim(cfg.activeSubject ?? "") != "" ? trim(cfg.activeSubject ?? "") : "work")
+  let dateShort = upper(fmtTime(now, "EEE d MMM", null, "en"))
   let stopTint = mix(orange, foreground, 0.55)
   // Live is the one warm signal on the sheet: a clocked-in session, the
   // present moment on the rail, and the running row. Goal and action stay
@@ -255,11 +264,14 @@ face "timelog" {
         mode: baseMode,
         confidence: baseConf
       })).filter(x => x.end > x.start).reverse()
-      let next = [{m: savedLog, recs: pieces}].map(putRecs)[0]
-      log = next
-      synced = next
-      queuedPatch = [pieces].map(putPatch)[0]
-      lastWriteAt = now
+      let fresh = pieces.filter(pc => count(entries(savedLog), e => count(e.value, x => x.start == pc.start)) == 0)
+      if len(fresh) > 0 {
+        let next = [{m: savedLog, recs: fresh}].map(putRecs)[0]
+        log = next
+        synced = next
+        queuedPatch = [fresh].map(putPatch)[0]
+        lastWriteAt = now
+      }
     }
     pending = null
   }
@@ -270,7 +282,7 @@ face "timelog" {
       since = 0
       endsAt = 0
       note = ""
-      notify("time log", "${floor(length / 60)} minute session recorded")
+            notify("time log", "${floor(length / 60)} minute session recorded")
     } else if endsAt > 0 && (inPomodoro || since <= 0 || endsAt < since) {
       endsAt = 0
     }
@@ -284,13 +296,14 @@ face "timelog" {
     let endedAt = pomoRunSince + max(phaseTotal - pomoAccum, 0)
     pomoRunSince = 0
     pomoAccum = 0
+    pomoPauseAt = 0
     alertAt = endedAt
     alertPhase = finished
     if finished == "work" {
       if duration >= 60 {
         pending = {name: subjectName, note: trim(note), start: endedAt - duration, end: endedAt, mode: "pomodoro", confidence: ""}
         note = ""
-      }
+              }
       let nextCycles = cyclesDone + 1
       cyclesDone = nextCycles
       let nextLong = longSec > 0 && nextCycles % cyclesTarget == 0
@@ -310,6 +323,7 @@ face "timelog" {
     phase = "work"
     pomoRunSince = 0
     pomoAccum = 0
+    pomoPauseAt = 0
     alertAt = 0
     alertPhase = ""
   }
@@ -333,33 +347,97 @@ face "timelog" {
       log = [log].map(legacyMap)[0]
     }
   }
-  // Shared settings file: same atomic write / external-adopt scheme as the log.
-  when !settingsSeen && now > 0 && cfgFile != null && cfgFile != "" {
+  // Shared settings file: lock + delta merge keeps the face and app from
+  // overwriting each other's concurrent edits. A corrupt file is backed up.
+  let cfgIsObj = startsWith(toJson(cfgFile ?? null), "{")
+  when !settingsSeen && now > 0 && cfgIsObj {
     let incoming = merge(defaultCfg, cfgFile)
     settingsLast = toJson(incoming)
     settings = incoming
     settingsSeen = true
   }
-  when !settingsSeen && now > 0 && (cfgFile == null || cfgFile == "") && bootAt > 0 && now - bootAt > 3 {
-    let fresh = defaultCfg
-    settingsLast = toJson(fresh)
+  when !settingsSeen && now > 0 && !cfgIsObj && bootAt > 0 && now - bootAt > 3 {
+    let corrupt = cfgFile != null && cfgFile != ""
+    let fresh = corrupt && settings != null && startsWith(toJson(settings), "{") ? merge(defaultCfg, settings) : defaultCfg
+    let js = toJson(fresh)
+    settingsLast = js
     settings = fresh
     settingsSeen = true
     settingsAt = now
-    run("[ ! -e /sdcard/Download/timelog-settings.json ] || exit 0; printf %s ${sh(toJson(fresh))} > /sdcard/Download/.timelog-settings.tmp && mv /sdcard/Download/.timelog-settings.tmp /sdcard/Download/timelog-settings.json")
+    if corrupt && !cfgWarned { cfgWarned = true; notify("time log", "settings file was corrupt · backup saved") }
+    run("""d=/sdcard/Download
+f="$d/timelog-settings.json"
+exec 9>"$d/.timelog.lock" || exit 1
+flock 9
+if [ -f "$f" ]; then
+  if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then exit 0; fi
+  cp -f "$f" "$f.broken-$(date +%s)" 2>/dev/null || true
+fi
+tmp="$f.tmp.$$"
+printf '%s' """ + sh(js) + """ > "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"
+""")
   }
-  when settingsSeen && cfgFile != null && cfgFile != "" && toJson(merge(defaultCfg, cfgFile)) != settingsLast && now - settingsAt > 5 {
+  let cfgMissing = cfgFile == null || cfgFile == ""
+  when settingsSeen && cfgIsObj && cfgWarned {
+    cfgWarned = false
+  }
+  when settingsSeen && cfgIsObj && toJson(merge(defaultCfg, cfgFile)) != settingsLast && now - settingsAt > 5 {
     let incoming = merge(defaultCfg, cfgFile)
     settingsLast = toJson(incoming)
     settings = incoming
   }
+  when settingsSeen && !cfgIsObj && !cfgMissing && !cfgWarned && now - settingsAt > 5 {
+    let fresh = merge(defaultCfg, settings ?? {})
+    let js = toJson(fresh)
+    settingsLast = js
+    settings = fresh
+    settingsAt = now
+    cfgWarned = true
+    notify("time log", "settings file was corrupt · backup saved")
+    run("""d=/sdcard/Download
+f="$d/timelog-settings.json"
+exec 9>"$d/.timelog.lock" || exit 1
+flock 9
+if [ -f "$f" ]; then
+  if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then exit 0; fi
+  cp -f "$f" "$f.broken-$(date +%s)" 2>/dev/null || true
+fi
+tmp="$f.tmp.$$"
+printf '%s' """ + sh(js) + """ > "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"
+""")
+  }
   on settings {
     if settingsSeen {
-      let js = toJson(merge(defaultCfg, settings ?? {}))
+      let curCfg = merge(defaultCfg, settings ?? {})
+      let js = toJson(curCfg)
       if js != settingsLast {
+        let oldCfg = parseJson(settingsLast ?? "{}") ?? {}
+        let patch = keys(curCfg).reduce((acc, k) => toJson(get(curCfg, k, null)) != toJson(get(oldCfg, k, null)) ? set(acc, k, get(curCfg, k, null)) : acc, {})
         settingsLast = js
         settingsAt = now
-        run("printf %s ${sh(js)} > /sdcard/Download/.timelog-settings.tmp && mv /sdcard/Download/.timelog-settings.tmp /sdcard/Download/timelog-settings.json")
+        run("""d=/sdcard/Download
+data=""" + sh(toJson({p: patch, full: curCfg})) + """
+f="$d/timelog-settings.json"
+exec 9>"$d/.timelog.lock" || exit 1
+flock 9
+ok=0
+cur='{}'
+if [ -f "$f" ]; then
+  if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
+    cur=$(cat "$f")
+    ok=1
+  else
+    cp -f "$f" "$f.broken-$(date +%s)" 2>/dev/null || true
+  fi
+fi
+tmp="$f.tmp.$$"
+if [ "$ok" = 1 ]; then
+  { printf '%s' "$cur"; printf '\n'; printf '%s' "$data" | jq -c '.p'; } | jq -s '.[0] + .[1]' > "$tmp"
+else
+  printf '%s' "$data" | jq -c '.full' > "$tmp"
+fi
+[ -s "$tmp" ] && mv -f "$tmp" "$f" || rm -f "$tmp"
+""")
       }
     }
   }
@@ -375,7 +453,7 @@ face "timelog" {
       let stopEnd = endsAt >= since && endsAt <= now ? endsAt : now
       pending = {name: subjectName, note: trim(note), start: since, end: stopEnd, mode: "stopwatch", confidence: ""}
       note = ""
-    }
+          }
     since = 0
     endsAt = 0
   }
@@ -384,12 +462,14 @@ face "timelog" {
       let worked = pomoAccum + (pomoRunSince > 0 ? max(0, now - pomoRunSince) : 0)
       if worked >= 60 {
         let dur = min(worked, workSec)
-        pending = {name: subjectName, note: trim(note), start: now - dur, end: now, mode: "pomodoro", confidence: ""}
+        let logEnd = pomoEndAt
+        pending = {name: subjectName, note: trim(note), start: logEnd - dur, end: logEnd, mode: "pomodoro", confidence: ""}
         note = ""
-      }
+              }
     }
     pomoRunSince = 0
     pomoAccum = 0
+    pomoPauseAt = 0
     alertAt = 0
     alertPhase = ""
     phase = "work"
@@ -432,9 +512,10 @@ if [ -s "$tmp" ]; then
     tmp2="$f2.tmp.$$"
     printf '%s' "$old" | jq --slurpfile new "$newf" -c '
       . as $old | ($new[0] // []) as $add
-      | ($add | map(.start // 0)) as $starts
-      | (($old | map(select((.start // 0) as $s | ($starts | index($s)) | not))) + $add)
-      | unique_by(.start // 0) | sort_by(-(.start // 0))
+      | (($add | map(select(type == "object" and (.start | type) == "number" and (.end | type) == "number" and .start > 0 and .end > .start)))) as $addv
+      | ($addv | map(.start)) as $starts
+      | ((($old | map(select(type == "object" and (.start | type) == "number" and (.end | type) == "number" and .start > 0 and .end > .start)))) | map(select((.start) as $s | ($starts | index($s)) | not))) + $addv)
+      | sort_by(-(.start // 0))
     ' > "$tmp2" && mv -f "$tmp2" "$f2" || rm -f "$tmp2"
     rm -f "$newf"
   done
@@ -452,17 +533,21 @@ mv -f "$f" "$f.migrated-$(date +%s)"
       let next = keys(storeLog).reduce((acc, k) => set(acc, k, get(storeLog, k, [])), savedLog)
       log = next
       synced = next
+      syncedAll = storeAllReady ? storeKeys : []
     }
   }
 
   // Edits made outside the face (more than 5 s after its last write) are
   // adopted, month by month, never dropping a month the files don't hold.
-  when storeSeen && queuedPatch == null && now - lastWriteAt > 5 && toJson(storeLog) != toJson(synced) {
-    let next = keys(storeLog).reduce((acc, k) => set(acc, k, get(storeLog, k, [])), savedLog)
+  when storeSeen && queuedPatch == null && now - lastWriteAt > 5 && (toJson(storeLog) != toJson(synced) || (storeAllReady && toJson(storeKeys) != toJson(syncedAll)) || (storeAllReady && now - lastWriteAt > 15 && count(keys(savedLog), k => indexOf(storeKeys, k) < 0) > 0)) {
+    let validKeys = keys(storeLog)
+    let keep = keys(savedLog).filter(k => indexOf(validKeys, k) >= 0 || !storeAllReady || indexOf(storeKeys, k) >= 0 || now - lastWriteAt <= 15)
+    let next = keep.reduce((acc, k) => set(acc, k, indexOf(validKeys, k) >= 0 ? get(storeLog, k, []) : get(savedLog, k, [])), {})
     if toJson(next) != toJson(savedLog) {
       log = next
     }
     synced = storeLog
+    syncedAll = storeAllReady ? storeKeys : []
   }
 
   // Each mutation queues only its added and removed records. The shell reads
@@ -480,29 +565,39 @@ printf '%s' "$data" | jq -r '.p | keys[]' | while IFS= read -r m; do
   case "$m" in ????-??) ;; *) continue ;; esac
   f="$d/timelog-$m.json"
   patch=$(printf '%s' "$data" | jq -c --arg m "$m" '.p[$m]')
-  cur=$(printf '%s' "$data" | jq -c --arg m "$m" '.b[$m] // []')
+  base=$(printf '%s' "$data" | jq -c --arg m "$m" '.b[$m] // []')
   if [ -f "$f" ]; then
     if jq -e 'type == "array"' "$f" >/dev/null 2>&1; then
       cur=$(cat "$f")
     else
       cp -f "$f" "$f.broken-$(date +%s)" 2>/dev/null || true
+      cur=$(printf '%s' "$data" | jq -c --arg m "$m" '.b[$m] // []')
     fi
+  else
+    cur=$(printf '%s' "$data" | jq -c --arg m "$m" '.b[$m] // []')
   fi
   tmp="$f.tmp.$$"
-  { printf '%s' "$cur"; printf '\n'; printf '%s' "$patch"; } | jq -s '
-    .[1] as $p
+  { printf '%s' "$cur"; printf '\n'; printf '%s' "$base"; printf '\n'; printf '%s' "$patch"; } | jq -s '
+    .[0] as $old0 | .[1] as $base0 | .[2] as $p
+    | (($old0 | map(select(type == "object" and (.start | type) == "number" and (.end | type) == "number" and .start > 0 and .end > .start)))) as $old
+    | (($base0 | map(select(type == "object" and (.start | type) == "number" and (.end | type) == "number" and .start > 0 and .end > .start)))) as $base
     | (($p.del // []) | map(tonumber)) as $dels
-    | (($p.put // []) | map(.start // 0)) as $puts
-    | (.[0]
-      | map(select((((.start // 0) | tonumber)) as $s | (($dels | index($s)) | not) and (($puts | index($s)) | not)))
-      | reduce ($p.put // [])[] as $r (. ; . + [$r]))
-    | unique_by(.start // 0) | sort_by(-(.start // 0))
+    | (($p.put // []) | map(select(type == "object" and (.start | type) == "number" and (.end | type) == "number" and .start > 0 and .end > .start))) as $puts
+    | (reduce $puts[] as $r
+        (($old | map(select((.start) as $s | ($dels | index($s)) | not)));
+          ($r.start) as $s
+          | if any(.[]; .start == $s) then
+              (if any($base[]; .start == $s) then
+                (map(select(.start != $s)) + [$r])
+               else . end)
+            else ( . + [$r]) end))
+    | sort_by(-(.start // 0))
   ' > "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"
 done
 """)
   }
 
-  background: linear(0, 0, 1, 1, [mix(accent, background, 0.9), background, background, mix(orange, background, 0.92)])
+  background: linear(0, 0, 1, 1, [mix(accent, background, 0.88), background, mix(background, foreground, 0.04), mix(orange, background, 0.92)])
 
   // ---- Redesigned interface -------------------------------------------------
   // Bento dashboard: one clear hero, a calm composer, then the day as a
@@ -515,6 +610,8 @@ done
   }))
   let prevWeekTotal = sum(range(7), i => sum(get(byDay, fmtTime(dayNoon - (i + 7) * 86400, "yyyy-MM-dd"), []), x => max(0, x.end - x.start)))
   let weekDelta = prevWeekTotal > 0 ? round((weekTotal - prevWeekTotal) / prevWeekTotal * 100) : null
+  let weekDeltaText = weekDelta == null ? "—" : "${weekDelta >= 0 ? "+" : ""}${weekDelta}%"
+  let weekDeltaAbs = weekDelta == null ? 0 : weekDelta >= 0 ? weekDelta : -weekDelta
   let canUndo = undo != null && undoAt > 0 && now - undoAt < 15
   let viewLive = running && viewingToday
   let viewCount = len(viewRows) + (viewLive ? 1 : 0)
@@ -540,7 +637,12 @@ done
   let mutedInk = alpha(foreground, 0.64)
 
   component PanelLabel(t) {
-    Text { text: t; fontSize: 11; bold: true; letterSpacing: 1.3; color: alpha(foreground, 0.68) }
+    Row {
+      align: center
+      gap: 7
+      Box { width: 3; height: 11; radius: 1.5; background: accent }
+      Text { text: t; fontSize: 11; bold: true; letterSpacing: 1.4; color: alpha(foreground, 0.74) }
+    }
   }
 
   component ShortDur(s, tint = muted, isBold = false, alignEnd = false) {
@@ -569,22 +671,22 @@ done
         height: 7
         circle(3.5, 3.5, 2.6, fill: alpha(tint, pulse ? 1 : 0.38))
       }
-      Text { text: label; fontSize: 10; bold: true; letterSpacing: 1; color: tint }
+      Text { text: label; fontSize: 10; bold: true; letterSpacing: 1.1; color: tint }
     }
   }
 
   component StatCell(label, value, tint = foreground) {
     Box {
-      background: alpha(foreground, 0.032)
+      background: linear(0, 0, 1, 1, [alpha(foreground, 0.045), alpha(foreground, 0.022)])
       border: 1
-      borderColor: alpha(foreground, 0.055)
+      borderColor: alpha(foreground, 0.07)
       radius: 11 * corners
-      padding: [8, 7]
+      padding: [8, 8]
       weight: 1
       Column {
-        gap: 0
-        Text { text: label; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.56); maxLines: 1 }
-        Text { text: value; fontSize: wide ? 15 : 14; bold: true; color: tint; maxLines: 1 }
+        gap: 1
+        Text { text: label; fontSize: 8.5; bold: true; letterSpacing: 1.2; color: alpha(foreground, 0.55); maxLines: 1 }
+        Text { text: value; fontSize: wide ? 16 : 14; bold: true; color: tint; maxLines: 1 }
       }
     }
   }
@@ -596,37 +698,54 @@ done
       fill: width
       // A ruled day: a quiet track, coloured session blocks, and the now
       // marker in warm orange.
-      let base = 62
-      rect(0, 20, width, 34, fill: alpha(foreground, 0.032), radius: 7 * corners)
-      for h in [6, 12, 18] {
-        let gx = h / 24 * width
-        rect(gx, 20, 1, 34, fill: alpha(foreground, 0.05))
-      }
-      if viewingToday {
-        let hereBand = clamp((now - startDay) / 86400, 0, 1) * width
-        rect(hereBand - 14, 20, 28, 34, fill: alpha(orange, 0.055))
-      }
-      for x in viewRows {
-        let a = clamp((x.start - startDay) / 86400, 0, 1) * width
-        let b = clamp((x.end - startDay) / 86400, 0, 1) * width
-        if b > a {
-          rect(a, 27, max(b - a, 3), 20, fill: alpha(x.tint, 0.86), radius: 5)
-          rect(a, 27, min(max(b - a, 3), 3), 20, fill: alpha(foreground, 0.28), radius: 2)
-          if b - a > 34 {
-            text("${max(1, round((x.end - x.start) / 60))}m", a + 6, 37, size: 8, bold: true, color: background)
+      let y0 = 21
+      let th = 34
+      let base = 64
+      let mid = y0 + th / 2
+      rect(0, y0, width, th, fill: alpha(foreground, 0.032), radius: 8 * corners)
+      clip(0, y0, width, th) {
+        rect(0, y0, width * 0.25, th, fill: alpha(background, 0.3))
+        rect(width * 0.75, y0, width * 0.25, th, fill: alpha(background, 0.3))
+        for h in range(1, 24) {
+          let gx = h / 24 * width
+          let major = h % 6 == 0
+          rect(gx, y0, 1, th, fill: alpha(foreground, major ? 0.11 : 0.04))
+        }
+        if viewingToday {
+          let nowX = clamp((now - startDay) / 86400, 0, 1) * width
+          rect(0, y0, nowX, th, fill: alpha(accent, 0.05))
+          rect(nowX - 18, y0, 36, th, fill: alpha(orange, 0.07))
+        }
+        for x in viewRows {
+          let a = clamp((x.start - startDay) / 86400, 0, 1) * width
+          let b = clamp((x.end - startDay) / 86400, 0, 1) * width
+          if b > a {
+            let bw = max(b - a, 3)
+            rect(a, y0 + 4, bw, th - 8, fill: alpha(x.tint, 0.92), radius: 5 * corners)
+            if bw > 7 {
+              rect(a + 1.5, y0 + 5.5, bw - 3, 2, fill: alpha(foreground, 0.28), radius: 1)
+            }
+            if bw > 25 {
+              text("${max(1, round((x.end - x.start) / 60))}m", a + 5, mid, size: 8, bold: true, color: background)
+            }
+          }
+        }
+        if running && viewingToday {
+          let a = clamp((now - live - startDay) / 86400, 0, 1) * width
+          let b = clamp((now - startDay) / 86400, 0, 1) * width
+          if b > a {
+            let bw = max(b - a, 3)
+            rect(a, y0 + 3, bw, th - 6, fill: alpha(orange, 0.82), radius: 5 * corners)
+            if bw > 30 {
+              text("live", a + 5, mid, size: 8, bold: true, color: background)
+            }
+            if bw > 8 {
+              circle(b - 5, mid, 2, fill: alpha(background, pulse ? 0.9 : 0.4))
+            }
           }
         }
       }
-      if running && viewingToday {
-        let a = clamp((now - live - startDay) / 86400, 0, 1) * width
-        let b = clamp((now - startDay) / 86400, 0, 1) * width
-        if b > a {
-          rect(a, 26, max(b - a, 3), 22, fill: alpha(orange, 0.76), radius: 5)
-          if b - a > 38 {
-            text("live", a + 6, 37, size: 8, bold: true, color: background)
-          }
-        }
-      }
+      rect(0, y0, width, th, stroke: alpha(foreground, 0.06), width: 1, radius: 8 * corners)
       for h in range(25) {
         let x = h / 24 * width
         let major = h % 6 == 0
@@ -635,84 +754,15 @@ done
       if viewingToday {
         let here = clamp((now - startDay) / 86400, 0, 1) * width
         let tx = clamp(here, 25, width - 25)
-        rect(tx - 23, 0, 46, 15, fill: alpha(background, 0.88), radius: 5 * corners)
-        rect(tx - 23, 0, 46, 15, stroke: alpha(orange, 0.25), width: 1, radius: 5 * corners)
+        rect(tx - 24, 0, 48, 16, fill: alpha(background, 0.92), radius: 5 * corners)
+        rect(tx - 24, 0, 48, 16, stroke: alpha(orange, 0.32), width: 1, radius: 5 * corners)
         text(fmtTime(now, "HH:mm"), tx, 8, size: 8, bold: true, color: liveTint, align: "center")
-        rect(here - 1, 16, 2, 50, fill: alpha(liveTint, 0.9))
-        circle(here, 16, 3, fill: liveTint)
+        rect(here - 1, 16, 2, base - 15, fill: alpha(liveTint, 0.88))
+        circle(here, y0, 3, fill: liveTint)
       }
       for h in [0, 6, 12, 18, 24] {
         let x = h / 24 * width
-        text(h < 10 ? "0${h}" : "${h}", x, 74, size: 9, color: alpha(foreground, 0.52), align: h == 0 ? "start" : h == 24 ? "end" : "center")
-      }
-    }
-  }
-
-  component Header() {
-    Row {
-      align: center
-      gap: 12
-      Canvas {
-        width: 40
-        height: 40
-        rect(0, 0, 40, 40, fill: alpha(accent, 0.15), radius: 12 * corners)
-        rect(0.5, 0.5, 39, 39, stroke: alpha(accent, 0.28), width: 1, radius: 12 * corners)
-        circle(20, 20, 11, stroke: accent, width: 1.8)
-        line(20, 20, 20, 12.5, stroke: accent, width: 1.8, cap: round)
-        line(20, 20, 26, 23, stroke: accent, width: 1.8, cap: round)
-        circle(20, 20, 2, fill: accent)
-        if running {
-          circle(33, 8, 3.2, fill: alpha(orange, pulse ? 1 : 0.35))
-        }
-      }
-      Column {
-        weight: 1
-        gap: 0
-        Text { text: "time log"; fontSize: wide ? 28 : 25; fontWeight: 300; letterSpacing: -0.4; maxLines: 1 }
-        Text {
-          text: fmtTime(now, "EEEE d MMMM") + (todayRest ? " · weekend rest" : running ? " · in session" : " · ready")
-          fontSize: 11
-          color: mutedInk
-          maxLines: 1
-        }
-      }
-      if wide && weekTotal > 0 {
-        Row {
-          align: center
-          gap: 6
-          padding: [9, 11]
-          background: alpha(foreground, 0.045)
-          border: 1
-          borderColor: alpha(foreground, 0.07)
-          radius: 8 * corners
-          Text { text: "THIS WEEK"; fontSize: 9; bold: true; letterSpacing: 1; color: alpha(foreground, 0.55) }
-          Text { text: weekShort; fontSize: 11; bold: true; color: foreground }
-          if weekDelta != null {
-            Text {
-              text: weekDelta >= 0 ? "↑ ${weekDelta}%" : "↓ ${abs(weekDelta)}%"
-              fontSize: 9.5
-              bold: true
-              color: weekDelta >= 0 ? accent : muted
-            }
-          }
-        }
-      }
-      if streak > 0 {
-        Row {
-          align: center
-          gap: 6
-          padding: [9, 11]
-          background: alpha(accent, 0.12)
-          border: 1
-          borderColor: alpha(accent, 0.26)
-          radius: 8 * corners
-          Canvas {
-            width: 7
-            height: 7
-            circle(3.5, 3.5, 2.8, fill: accent)
-          }
-          Text { text: "${streak} ${streak == 1 ? "day" : "days"} streak"; fontSize: 11; bold: true; color: foreground; maxLines: 1 }
-        }
+        text(h < 10 ? "0${h}" : "${h}", x, 75, size: 9, color: alpha(foreground, 0.52), align: h == 0 ? "start" : h == 24 ? "end" : "center")
       }
     }
   }
@@ -728,11 +778,11 @@ done
       fill: width
       align: center
       gap: 11
-      padding: [11, 14]
+      padding: [12, 15]
       background: buttonBg
-      border: busy ? 1 : 0
-      borderColor: alpha(orange, 0.6)
-      radius: 18 * corners
+      border: 1
+      borderColor: busy ? alpha(orange, 0.6) : alpha(foreground, 0.14)
+      radius: 20 * corners
       scale: down == "clock" ? 0.975 : 1
       animate scale: spring(1, 450)
       ripple: false
@@ -746,11 +796,14 @@ done
             alertAt = 0
             alertPhase = ""
             pomoAccum = 0
+            pomoPauseAt = 0
             pomoRunSince = now
           } else if pomoRunning {
             pomoAccum = phaseElapsed
+            pomoPauseAt = now
             pomoRunSince = 0
           } else {
+            pomoPauseAt = 0
             pomoRunSince = now
           }
         } else if since > 0 {
@@ -758,7 +811,7 @@ done
           since = 0
           endsAt = 0
           note = ""
-        } else {
+                  } else {
           subject = subjectName
           since = now
           endsAt = 0
@@ -803,9 +856,9 @@ done
       border: 1
       borderColor: heroEdge
       radius: 26 * corners
-      padding: [14, 15]
+      padding: [12, 14]
       Column {
-        gap: 9
+        gap: 7
         Row {
           align: center
           gap: 8
@@ -839,16 +892,17 @@ done
             }
           } else {
             PanelLabel { t: "DAY TOTAL" }
+            Text { text: dateShort; fontSize: 9.5; bold: true; letterSpacing: 0.8; color: alpha(foreground, 0.46); maxLines: 1 }
             Spacer { weight: 1 }
             Text {
               text: todayRest ? "rest day" : met ? "✓ ${round(barPct)}%" : "goal ${goalShort}"
               fontSize: 10
               bold: true
               color: met ? foreground : accent
-              padding: [9, 5]
-              background: alpha(accent, met ? 0.18 : 0.09)
+              padding: [9, 6]
+              background: alpha(accent, met ? 0.2 : 0.1)
               border: 1
-              borderColor: alpha(accent, met ? 0.35 : 0.16)
+              borderColor: alpha(accent, met ? 0.38 : 0.24)
               radius: 6 * corners
             }
           }
@@ -860,10 +914,10 @@ done
             weight: 1
             gap: 1
             Text {
-              spans: [heroMain, {text: heroSec, color: mutedInk, fontSize: wide ? 24 : 20, fontWeight: 200, letterSpacing: -1}]
-              fontSize: wide ? 54 : 46
+              spans: [heroMain, {text: heroSec, color: mutedInk, fontSize: wide ? 26 : 21, fontWeight: 200, letterSpacing: -1}]
+              fontSize: wide ? 60 : 48
               fontWeight: 200
-              letterSpacing: -2
+              letterSpacing: -2.5
               color: foreground
               maxLines: 1
             }
@@ -883,7 +937,7 @@ done
               }
             } else {
               Text {
-                text: sessions > 0 ? "${sessions} ${sessionWord} today" : "not clocked in yet"
+                spans: [sessions > 0 ? "${sessions} ${sessionWord} today" : "not clocked in yet", {text: streak > 1 ? "  ·  ${streak}-day streak" : "", color: accent, bold: true}]
                 fontSize: 12
                 color: mutedInk
                 maxLines: 1
@@ -891,24 +945,28 @@ done
             }
           }
           Box {
-            width: 86
-            height: 86
+            width: 96
+            height: 96
             align: center
             Canvas {
-              width: 86
-              height: 86
-              circle(43, 43, 35, stroke: alpha(foreground, 0.1), width: 7)
+              width: 96
+              height: 96
+              for i in range(24) {
+                let major = i % 6 == 0
+                rotate(i * 15, 48, 48) { line(48, 3, 48, major ? 8 : 5.5, stroke: alpha(foreground, major ? 0.3 : 0.12), width: 1) }
+              }
+              circle(48, 48, 37, stroke: alpha(foreground, 0.1), width: 6)
               if progress > 0 {
-                arc(43, 43, 35, 0, max(progress * 359.9, 2), stroke: met ? foreground : todayRest ? alpha(accent, 0.6) : accent, width: 7, cap: round)
+                arc(48, 48, 37, 0, max(progress * 359.9, 2), stroke: met ? foreground : todayRest ? alpha(accent, 0.6) : accent, width: 6, cap: round)
               }
             }
             Column {
-              width: 86
+              width: 96
               align: center
               justify: center
               gap: 0
-              Text { text: todayRest ? "rest" : "${round(barPct)}%"; fontSize: todayRest ? 13 : 17; bold: true; align: center; fill: width }
-              Text { text: todayRest ? "weekend" : goalMode == "blocks" ? "${todayBlocks}/${goalBlocks}" : "of goal"; fontSize: 8; color: mutedInk; align: center; fill: width }
+              Text { text: todayRest ? "rest" : "${round(barPct)}%"; fontSize: todayRest ? 14 : 19; bold: true; align: center; fill: width }
+              Text { text: todayRest ? "weekend" : goalMode == "blocks" ? "${todayBlocks}/${goalBlocks}" : "of goal"; fontSize: 8.5; color: mutedInk; align: center; fill: width }
             }
           }
         }
@@ -990,11 +1048,12 @@ done
               onTap: {
                 haptic("light")
                 if phase == "work" && live >= 60 {
-                  pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                  pending = {name: subjectName, note: trim(note), start: pomoEndAt - live, end: pomoEndAt, mode: "pomodoro", confidence: ""}
                   note = ""
-                }
+                                  }
                 pomoRunSince = 0
                 pomoAccum = 0
+                pomoPauseAt = 0
                 alertAt = 0
                 alertPhase = ""
                 phase = "work"
@@ -1019,9 +1078,9 @@ done
                 haptic("light")
                 if phase == "work" {
                   if live >= 60 {
-                    pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                    pending = {name: subjectName, note: trim(note), start: pomoEndAt - live, end: pomoEndAt, mode: "pomodoro", confidence: ""}
                     note = ""
-                  }
+                                      }
                   let nextCycles = cyclesDone + 1
                   cyclesDone = nextCycles
                   let nextLong = longSec > 0 && nextCycles % cyclesTarget == 0
@@ -1031,6 +1090,7 @@ done
                 }
                 pomoRunSince = 0
                 pomoAccum = 0
+                pomoPauseAt = 0
                 alertAt = 0
                 alertPhase = ""
               }
@@ -1072,11 +1132,12 @@ done
             if m.key != (inPomodoro ? "pomodoro" : "stopwatch") {
               if inPomodoro {
                 if phase == "work" && live >= 60 {
-                  pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                  pending = {name: subjectName, note: trim(note), start: pomoEndAt - live, end: pomoEndAt, mode: "pomodoro", confidence: ""}
                   note = ""
-                }
+                                  }
                 pomoRunSince = 0
                 pomoAccum = 0
+                pomoPauseAt = 0
                 alertAt = 0
                 alertPhase = ""
                 phase = "work"
@@ -1084,7 +1145,7 @@ done
                 if since > 0 && live >= 60 {
                   pending = {name: subjectName, note: trim(note), start: since, end: now, mode: "stopwatch", confidence: ""}
                   note = ""
-                }
+                                  }
                 since = 0
                 endsAt = 0
               }
@@ -1098,6 +1159,7 @@ done
 
   component SubjectChip(s) {
     let on = lower(trim(subject)) == lower(s.name ?? "")
+    let lastActive = len(activeSubjects) <= 1
     let chipColor = s.color ?? accent
     Row {
       align: center
@@ -1118,7 +1180,7 @@ done
         subject = s.name ?? ""
         settings = merge(cfg, {activeSubject: s.name ?? ""})
       }
-      onLongPress: {
+      onLongPress: if !lastActive {
         haptic("medium")
         let rest = activeSubjects.filter(z => lower(z.name ?? "") != lower(s.name ?? ""))
         let firstRest = rest[0] ?? {name: ""}
@@ -1214,7 +1276,7 @@ done
             gap: 6
             align: center
             wrap: true
-            Text { text: "timer"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.52); width: 58 }
+            Text { text: "TIMER"; fontSize: 9; bold: true; letterSpacing: 1.2; color: alpha(foreground, 0.56); width: 60 }
             for m in [25, 45, 60] {
               Text {
                 text: "${m}m"
@@ -1257,7 +1319,7 @@ done
           gap: 6
           align: center
           wrap: true
-          Text { text: "backfill"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.52); width: 58 }
+          Text { text: "BACKFILL"; fontSize: 9; bold: true; letterSpacing: 1.2; color: alpha(foreground, 0.56); width: 60 }
           for m in [15, 30, 60] {
             Text {
               text: "+${m}m"
@@ -1318,7 +1380,7 @@ done
           gap: 6
           align: center
           wrap: true
-          Text { text: "preset"; fontSize: 9.5; bold: true; letterSpacing: 1; color: alpha(foreground, 0.52); width: 58 }
+          Text { text: "PRESET"; fontSize: 9; bold: true; letterSpacing: 1.2; color: alpha(foreground, 0.56); width: 60 }
           for p in [{key: "standard", label: "Standard", w: 25, s: 5, l: 15}, {key: "deepWork", label: "Deep Work", w: 50, s: 10, l: 30}, {key: "ultradian", label: "Ultradian", w: 90, s: 20, l: 0}] {
             let pOn = (cfg.preset ?? "standard") == p.key
             Text {
@@ -1341,11 +1403,12 @@ done
                 if p.key != (cfg.preset ?? "standard") {
                   if inPomodoro {
                     if phase == "work" && live >= 60 {
-                      pending = {name: subjectName, note: trim(note), start: now - live, end: now, mode: "pomodoro", confidence: ""}
+                      pending = {name: subjectName, note: trim(note), start: pomoEndAt - live, end: pomoEndAt, mode: "pomodoro", confidence: ""}
                       note = ""
-                    }
+                                          }
                     pomoRunSince = 0
                     pomoAccum = 0
+                    pomoPauseAt = 0
                     alertAt = 0
                     alertPhase = ""
                     phase = "work"
@@ -1368,8 +1431,11 @@ done
     let mins = round(num(customMin, 0))
     let timerValid = mins >= 1 && mins <= 600
     let fromAt = parseTime(trim(customDate) + " " + trim(customStart), "yyyy-MM-dd HH:mm")
-    let toAt = parseTime(trim(customDate) + " " + trim(customEnd), "yyyy-MM-dd HH:mm")
-    let entryValid = fromAt != null && toAt != null && toAt > fromAt
+    let toRaw = parseTime(trim(customDate) + " " + trim(customEnd), "yyyy-MM-dd HH:mm")
+    let nextMid = fromAt != null ? parseTime(fmtTime(parseTime(fmtTime(fromAt, "yyyy-MM-dd")) + 129600, "yyyy-MM-dd")) : null
+    let toAt = toRaw != null && fromAt != null && trim(customEnd) == "00:00" && toRaw <= fromAt && trim(customStart) != "00:00" ? nextMid : toRaw
+    let entryDup = fromAt != null && count(entries(savedLog), e => count(e.value, x => x.start == floor(fromAt))) > 0
+    let entryValid = fromAt != null && toAt != null && toAt > fromAt && !entryDup
     let entryDur = entryValid ? toAt - fromAt : 0
     let eh = floor(entryDur / 3600)
     let em = floor((entryDur % 3600) / 60)
@@ -1537,7 +1603,7 @@ done
                     haptic("light")
                     pending = {name: subjectName, note: trim(note), start: floor(fromAt), end: floor(toAt), mode: "stopwatch", confidence: ""}
                     note = ""
-                    customOpen = ""
+                                        customOpen = ""
                   }
                 }
               }
@@ -1577,7 +1643,7 @@ done
           }
         }
         if !entryValid {
-          Text { text: "use YYYY-MM-DD and HH:mm, with end after start"; fontSize: 9.5; color: stopTint; maxLines: 1 }
+          Text { text: entryDup ? "a record already starts at that time" : "use YYYY-MM-DD and HH:mm, with end after start"; fontSize: 9.5; color: stopTint; maxLines: 1 }
         }
         Row {
           align: center
@@ -1607,7 +1673,7 @@ done
                 haptic("light")
                 pending = {name: subjectName, note: trim(note), start: floor(fromAt), end: floor(toAt), mode: "stopwatch", confidence: ""}
                 note = ""
-                customOpen = ""
+                                customOpen = ""
               }
             }
           }
@@ -1624,9 +1690,9 @@ done
       border: 1
       borderColor: hair
       radius: 26 * corners
-      padding: [14, 15]
+      padding: [12, 14]
       Column {
-        gap: 9
+        gap: 7
         Row {
           align: center
           PanelLabel { t: "SESSION" }
@@ -1738,7 +1804,7 @@ done
           Column {
             weight: 1
             gap: 0
-            PanelLabel { t: viewingToday ? "TODAY" : upper(fmtTime(viewStart, "EEE d MMM")) }
+            PanelLabel { t: viewingToday ? "TODAY · ${dateShort}" : upper(fmtTime(viewStart, "EEE d MMM", null, "en")) }
             Text {
               text: viewingToday ? "live day · swipe sideways" : "past day · swipe to browse"
               fontSize: 10.5
@@ -1807,10 +1873,23 @@ done
           PanelLabel { t: wide ? "LAST 7 DAYS" : "7 DAYS" }
           Text { text: "goal ${goalShort}${wide && !weekendsEnabled ? " · weekends rest" : ""}"; fontSize: 10.5; color: mutedInk; maxLines: 1 }
           Spacer { weight: 1 }
+          if wide && weekTotal > 0 && weekDelta != null {
+            Text {
+              text: "${weekDelta >= 0 ? "↑" : "↓"} ${weekDeltaAbs}%"
+              fontSize: 9.5
+              bold: true
+              color: weekDelta >= 0 ? accent : orange
+              padding: [5, 7]
+              background: alpha(weekDelta >= 0 ? accent : orange, 0.1)
+              border: 1
+              borderColor: alpha(weekDelta >= 0 ? accent : orange, 0.26)
+              radius: 6 * corners
+            }
+          }
           if weekTotal > 0 {
             Text { text: wide ? "${weekShort} · best ${bestShort} ${lower(weekBest.label)}" : weekShort; fontSize: 10.5; color: mutedInk; maxLines: 1 }
           } else {
-            Text { text: "tap a day to open it"; fontSize: 10.5; color: mutedInk; maxLines: 1 }
+            Text { text: wide ? "tap a day to open it" : "tap a day"; fontSize: 10.5; color: mutedInk; maxLines: 1 }
           }
         }
         Canvas {
@@ -1819,25 +1898,39 @@ done
           let base = 62
           let plot = 50
           let goalY = base - plot * target / weekScale
+          for g in [0.25, 0.5, 0.75] {
+            rect(0, base - plot * g, width, 1, fill: alpha(foreground, 0.04))
+          }
+          for d, i in weekBars {
+            let bw = width / 7
+            let cx = i * bw + bw / 2
+            let sel = dayOffset == 6 - i
+            let barW = min(bw * 0.5, 36)
+            if sel {
+              rect(i * bw + 2, 2, bw - 4, base - 2, fill: alpha(accent, 0.055), radius: 8 * corners)
+            }
+            rect(cx - barW / 2, 12, barW, base - 12, fill: alpha(foreground, 0.03), radius: 5 * corners)
+          }
           rect(0, base, width, 1, fill: alpha(foreground, 0.18))
           for d, i in weekBars {
             let bw = width / 7
             let sel = dayOffset == 6 - i
             let cx = i * bw + bw / 2
-            let barW = min(bw * 0.48, 36)
+            let barW = min(bw * 0.5, 36)
             if d.secs > 0 {
               for seg, j in d.segs {
                 let before = sum(take(d.segs, j), p => p.secs)
                 let yTop = base - plot * (before + seg.secs) / weekScale
                 let yBot = base - plot * before / weekScale
-                rect(cx - barW / 2, max(yTop, 0), barW, max(yBot - max(yTop, 0), 1.5), fill: alpha(seg.color ?? accent, sel ? 1 : 0.72), radius: j == len(d.segs) - 1 ? 5 : 1)
+                rect(cx - barW / 2, max(yTop, 0), barW, max(yBot - max(yTop, 0), 1.5), fill: alpha(seg.color ?? accent, sel ? 1 : 0.78), radius: j == len(d.segs) - 1 ? 5 : 1)
               }
             }
           }
           if weekTotal == 0 {
             text("no sessions in the last 7 days", width / 2, 32, size: 10, color: alpha(foreground, 0.42), align: "center")
           }
-          rect(0, goalY, width, 1, fill: alpha(accent, 0.6))
+          rect(0, goalY, width, 1, fill: alpha(accent, 0.65))
+          rect(0, goalY - 2.5, 5, 5, fill: alpha(accent, 0.75), radius: 1)
         }
         Row {
           fill: width
@@ -1870,6 +1963,55 @@ done
     }
   }
 
+  component MomentumStrip() {
+    Box {
+      fill: width
+      background: cardBg
+      frost: 24
+      border: 1
+      borderColor: hair
+      radius: 20 * corners
+      padding: [8, 12]
+      Row {
+        align: center
+        gap: 14
+        Canvas {
+          width: 146
+          height: 40
+          for d, i in weekBars {
+            let cx = 11 + i * 21
+            let on = d.secs > 0
+            let lvl = clamp(d.secs / max(target, 1), 0, 1)
+            let isToday = d.day == day
+            circle(cx, 13, 7, fill: on ? alpha(accent, 0.3 + 0.7 * lvl) : alpha(foreground, 0.07))
+            if isToday {
+              circle(cx, 13, 9.3, stroke: alpha(orange, 0.85), width: 1.4)
+            }
+            text(d.label, cx, 34, size: 8, color: isToday ? liveTint : alpha(foreground, 0.5), align: "center", bold: isToday)
+          }
+        }
+        Column {
+          weight: 1
+          gap: 1
+          Text { text: "RHYTHM"; fontSize: 9.5; bold: true; letterSpacing: 1.3; color: alpha(foreground, 0.56); maxLines: 1 }
+          Text {
+            spans: streak > 0 ? ["${streak}", {text: "-day streak", fontSize: 12, color: mutedInk, bold: false}] : ["no streak yet"]
+            fontSize: 16
+            bold: true
+            color: streak > 0 ? foreground : mutedInk
+            maxLines: 1
+          }
+          Text {
+            text: weekDelta == null ? "${weekShort} this week" : "${weekShort} · ${weekDeltaText} vs last week"
+            fontSize: 9.5
+            color: mutedInk
+            maxLines: 1
+          }
+        }
+      }
+    }
+  }
+
   component SplitPanel() {
     Box {
       fill: width
@@ -1892,33 +2034,34 @@ done
             align: center
             gap: 12
             Box {
-              width: 82
-              height: 82
+              width: 88
+              height: 88
               align: center
               Canvas {
-                width: 82
-                height: 82
-                circle(41, 41, 32, stroke: alpha(foreground, 0.09), width: 10)
+                width: 88
+                height: 88
+                circle(44, 44, 33, stroke: alpha(foreground, 0.09), width: 11)
+                circle(44, 44, 22, stroke: alpha(foreground, 0.05), width: 1)
                 for s, i in subjects {
                   let a0 = sum(take(subjects, i), p => p.secs) / max(total, 1) * 360
                   let sw = s.secs / max(total, 1) * 360
                   if sw > 0 {
-                    arc(41, 41, 32, a0, max(sw - 1.2, 0.8), stroke: s.color ?? accent, width: 10)
+                    arc(44, 44, 33, a0, max(sw - 1.2, 0.8), stroke: s.color ?? accent, width: 11)
                   }
                 }
               }
               Column {
-                width: 82
+                width: 88
                 align: center
                 justify: center
                 gap: 0
-                Text { text: totalShort; fontSize: 12; bold: true; align: center; fill: width }
-                Text { text: "logged"; fontSize: 8; color: mutedInk; align: center; fill: width }
+                Text { text: totalShort; fontSize: 13; bold: true; align: center; fill: width }
+                Text { text: "logged"; fontSize: 8.5; color: mutedInk; align: center; fill: width }
               }
             }
             Column {
               weight: 1
-              gap: 4
+              gap: 5
               for s in subjects {
                 Row {
                   align: center
@@ -1929,6 +2072,7 @@ done
                     circle(3.5, 3.5, 3, fill: s.color ?? accent)
                   }
                   Text { text: s.name; fontSize: 10.5; color: alpha(foreground, 0.82); weight: 1; maxLines: 1 }
+                  Text { text: "${round(s.secs / max(total, 1) * 100)}%"; fontSize: 9.5; color: muted; maxLines: 1 }
                   ShortDur { s: s.secs; tint: foreground; isBold: true }
                 }
               }
@@ -1961,17 +2105,16 @@ done
             gap: 7
             padding: [6, 0]
             Canvas {
-              width: 72
-              height: 72
-              circle(36, 36, 27, stroke: alpha(foreground, 0.12), width: 8)
-              for i in range(5) {
-                let a = i * 72
-                rotate(a, 36, 36) { line(36, 8, 36, 12, stroke: alpha(foreground, 0.22), width: 2, cap: round) }
+              width: 76
+              height: 76
+              circle(38, 38, 27, stroke: alpha(foreground, 0.06), width: 9)
+              for i in range(6) {
+                arc(38, 38, 27, i * 60 + 6, 46, stroke: alpha(palette[i], 0.26), width: 9)
               }
-              circle(36, 36, 3, fill: alpha(foreground, 0.25))
+              circle(38, 38, 16, stroke: alpha(foreground, 0.06), width: 1)
             }
-            Text { text: "no time logged yet"; fontSize: 11.5; bold: true; align: center; fill: width }
-            Text { text: "start a session to see the day split"; fontSize: 10; color: mutedInk; align: center; fill: width }
+            Text { text: "your split appears here"; fontSize: 11.5; bold: true; align: center; fill: width }
+            Text { text: "clock in to fill the ring"; fontSize: 10; color: mutedInk; align: center; fill: width }
           }
         }
       }
@@ -2030,7 +2173,7 @@ done
               queuedPatch = [[updated]].map(putPatch)[0]
               lastWriteAt = now
               editStart = 0
-            }
+                          }
           }
         }
         Row {
@@ -2068,7 +2211,7 @@ done
               queuedPatch = [[updated]].map(putPatch)[0]
               lastWriteAt = now
               editStart = 0
-            }
+                          }
           }
         }
       }
@@ -2155,12 +2298,13 @@ done
             let relogName = s.name != "" ? s.name : "work"
             subject = relogName
             note = s.note ?? ""
-            dayOffset = 0
+                        dayOffset = 0
             editStart = 0
-            if inPomodoro {
+                        if inPomodoro {
               if phase != "work" || !pomoRunning {
                 phase = "work"
                 pomoAccum = 0
+                pomoPauseAt = 0
                 pomoRunSince = now
                 alertAt = 0
                 alertPhase = ""
@@ -2215,7 +2359,7 @@ done
         gap: 7
         PanelLabel { t: "LEDGER" }
         Text {
-          text: viewingToday ? "today · ${viewCount} ${viewCount == 1 ? "entry" : "entries"}" : "${fmtTime(viewStart, "EEE d MMM")} · ${viewCount}"
+          text: viewingToday ? "today · ${viewCount} ${viewCount == 1 ? "entry" : "entries"}${viewDone > 0 ? " · " + viewDoneShort : ""}" : "${fmtTime(viewStart, "EEE d MMM")} · ${viewCount}${viewDone > 0 ? " · " + viewDoneShort : ""}"
           fontSize: 10.5
           color: mutedInk
           maxLines: 1
@@ -2282,6 +2426,7 @@ done
                 endsAt = 0
                 pomoRunSince = 0
                 pomoAccum = 0
+                pomoPauseAt = 0
                 alertAt = 0
                 alertPhase = ""
                 phase = "work"
@@ -2289,7 +2434,7 @@ done
                 pending = null
                 editStart = 0
                 note = ""
-                celebrated = ""
+                                                celebrated = ""
               }
               armed = 0
               undo = null
@@ -2380,60 +2525,74 @@ done
       }
       Row {
         align: center
-        Text { text: wide ? "saved to Download/timelog-YYYY-MM.json" : "Download/timelog-YYYY-MM.json"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
+        Text { text: wide ? "Download/timelog-YYYY-MM.json" : "Download/timelog-YYYY-MM.json"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
         Spacer { weight: 1 }
         if len(viewRows) > 0 {
-          Text { text: wide ? (len(viewRows) > 3 ? "scroll · tap edit · swipe remove" : "tap edit · swipe left to remove") : "edit · swipe remove"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
+          Text { text: wide ? "tap edit · swipe left to delete" : "edit · swipe delete"; fontSize: 9.5; color: alpha(foreground, 0.5); maxLines: 1 }
         }
       }
     }
   }
 
-  if wide {
-    Column {
+  Box {
+    fill: true
+    align: topStart
+    Canvas {
       fill: true
-      gap: 10
-      padding: [12, 16, 14, 16 + screenInset]
-      Header { }
-      Row {
-        weight: 1
-        gap: 14
-        Column {
-          width: 382
-          gap: 10
-          scroll: true
-          Hero { }
-          SessionControls { }
-        }
-        Column {
-          weight: 1
-          gap: 10
-          TodayPanel { }
-          Row {
-            weight: 1
-            gap: 10
-            LedgerPanel { weight: 1.42 }
-            SplitPanel { width: 286 }
-          }
-          WeekPanel { }
-        }
+      for i in range(40) {
+        let gy = i * 24
+        rect(0, gy, width, 1, fill: alpha(foreground, i % 4 == 0 ? 0.038 : 0.018))
+      }
+      for i in range(64) {
+        let gx = i * 24
+        rect(gx, 0, 1, height, fill: alpha(foreground, i % 4 == 0 ? 0.026 : 0.012))
       }
     }
-  } else {
-    Column {
-      fill: true
-      gap: 10
-      scroll: true
-      padding: [12, 14, 14, 12 + screenInset]
-      Header { }
-      Hero { }
-      SessionControls { }
-      TodayPanel { }
-      WeekPanel { }
-      if len(subjects) > 0 {
-        SplitPanel { }
+    if wide {
+      Column {
+        fill: true
+        gap: 10
+        padding: [12, 16, 14, 16 + screenInset]
+        Row {
+          weight: 1
+          gap: 14
+          Column {
+            width: 382
+            gap: 10
+            scroll: true
+            Hero { }
+            SessionControls { }
+            MomentumStrip { }
+          }
+          Column {
+            weight: 1
+            gap: 10
+            TodayPanel { }
+            Row {
+              weight: 1
+              gap: 10
+              LedgerPanel { weight: 1.42 }
+              SplitPanel { width: 286 }
+            }
+            WeekPanel { }
+          }
+        }
       }
-      LedgerPanel { height: 290 }
+    } else {
+      Column {
+        fill: true
+        gap: 10
+        scroll: true
+        padding: [12, 14, 14, 12 + screenInset]
+        Hero { }
+        SessionControls { }
+        TodayPanel { }
+        WeekPanel { }
+        if len(subjects) > 0 {
+          SplitPanel { }
+        }
+        LedgerPanel { height: 290 }
+      }
     }
   }
 }
