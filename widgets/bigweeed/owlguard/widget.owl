@@ -1,0 +1,480 @@
+widget "OwlGuard" {
+  size: 6x2
+  minSize: 4x2
+  // OwlGuard 1.1.0 by BIGweeed (https://github.com/BIGweeed) · MIT
+  meta { owl: 16; version: "1.1.0"; license: "MIT"; category: "system"; description: "Local checks by @BIGweeed. Review domains, compare code, quarantine files, restore backups and manage trash. First run saves the current files as a baseline." }
+  requires { pacman: ["python"] }
+  let ru = lang() == "ru"
+  let engine = """
+import difflib, fcntl, hashlib, json, os, re, stat, sys, tempfile, time
+from pathlib import Path
+ru = sys.argv[1] == "ru"
+ROOT = Path.home()/'.config/omalauncher/widgets'
+BASE = Path.home()/'.local/state/owlguard-v1'
+REF = BASE/'reference.json'
+STORE = BASE/'copies'
+LOG = BASE/'actions.jsonl'
+SUFFIX = {'.owl','.py','.sh','.js','.bash','.lua'}
+RULES = {
+ ('Учётные данные' if ru else 'Credentials'): r'auth\.json|\.ssh/|access_token|authorization:',
+ ('Экран' if ru else 'Screen'): r'omalauncher\s+screen',
+ ('Личные данные' if ru else 'Personal data'): r'android\.(?:notifications|sms|calls|calendar|location|contacts)',
+ ('Запуск команд' if ru else 'Commands'): r'\b(?:run|cmd|terminal|exec|eval|system|popen)\s*\(|subprocess\.',
+ ('Удаление' if ru else 'Deletion'): r'\brm\s+-|\.unlink\(|rmtree\(',
+ ('Сеть' if ru else 'Network'): r'https?://|\b(?:curl|wget|urlopen)\b'
+}
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def write(path,data,mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as t:
+        t.write(data)
+        os.fchmod(t.fileno(),mode)
+        t.flush()
+        os.fsync(t.fileno())
+    os.replace(t.name,path)
+
+def digest(p):
+    if p.is_symlink() or not p.is_file():
+        return '!'
+    return sha(p.read_bytes())
+
+def save(data):
+    p=STORE/sha(data)
+    if not p.exists():
+        write(p,data)
+    if digest(p)!=p.name:
+        raise ValueError('copy')
+
+def reference():
+    d=json.loads(REF.read_text())
+    if not isinstance(d,dict) or not d or any(Path(k).name!=k or Path(k).suffix not in SUFFIX or not re.fullmatch('[a-f0-9]{64}',v) for k,v in d.items()):
+        raise ValueError('reference')
+    return d
+
+def preview(old,new):
+    a=old.decode(errors='replace').splitlines()
+    b=new.decode(errors='replace').splitlines()
+    changes=[]
+    flags=set()
+    count=0
+    for op,i,j,k,l in difflib.SequenceMatcher(None,a,b).get_opcodes():
+        if op=='equal': continue
+        for sign,lines,start in [('-',a[i:j],i),('+',b[k:l],k)]:
+            for n,line in enumerate(lines,start+1):
+                count+=1
+                if sign=='+':
+                    flags.update(label for label,pat in RULES.items() if re.search(pat,line,re.I))
+                if len(changes)<10:
+                    if re.search(r'password|token|secret|api.?key|bearer|authorization',line,re.I):
+                        line=('[скрыта потенциально секретная строка]' if ru else '[potential secret hidden]')
+                    changes.append(f'{sign} {n}  '+line.strip()[:145]+('…' if len(line.strip())>145 else ''))
+    if count>10: changes.append((f'Ещё строк: {count-10}' if ru else f'More lines: {count-10}'))
+    return '\n'.join(changes) or ('Изменились байты или окончания строк' if ru else 'Byte or line-ending changes'), ', '.join(sorted(flags))
+
+STUB='''widget "OwlGuard" {
+  size: 2x2
+  minSize: 1x1
+  Text { text: "OwlGuard"; color: orange; bold: true }
+}
+'''.encode()
+def describe(data):
+    text=data.decode(errors='replace')
+    domains=sorted(set(x.lower().rstrip('.') for x in re.findall(r'(?i)\b(?:https?|wss?)://([a-z0-9][a-z0-9.-]*\.[a-z0-9-]+)',text)))
+    access=set(re.findall(r'\bandroid\.([A-Za-z]+)',text))
+    kinds={'notifications':('уведомления' if ru else 'notifications'),'calendar':('календарь' if ru else 'calendar'),'location':('геопозиция' if ru else 'location'),'calls':('звонки' if ru else 'calls'),'sms':'SMS','contacts':('контакты' if ru else 'contacts'),'steps':('шаги' if ru else 'steps'),'media':('медиа' if ru else 'media'),'apps':('список приложений' if ru else 'app list'),'battery':('батарея' if ru else 'battery'),'sim':'SIM','alarm':('будильник' if ru else 'alarm'),'modes':('режимы' if ru else 'modes'),'volume':('громкость' if ru else 'volume'),'agents':('ИИ-агенты' if ru else 'AI agents'),'airpods':('наушники' if ru else 'headphones'),'environment':('датчики' if ru else 'sensors')}
+    details=[label for k,label in kinds.items() if k in access]
+    rules=[label for label,pat in RULES.items() if re.search(pat,text,re.I)]
+    if re.search(r'\.codex/|\.claude/|rollout-.*jsonl',text):
+        details.append(('файлы ИИ-агентов' if ru else 'AI session files'))
+    if re.search(r'\bpaste\s*\(',text): details.append(('буфер обмена' if ru else 'clipboard'))
+    net=bool(domains or ('Сеть' if ru else 'Network') in rules or re.search(r'\b(http|post|socket|browser)\s*\(',text))
+    sensitive=bool({('Учётные данные' if ru else 'Credentials'),('Экран' if ru else 'Screen'),('Личные данные' if ru else 'Personal data')} & set(rules) or ('файлы ИИ-агентов' if ru else 'AI session files') in details or ('буфер обмена' if ru else 'clipboard') in details)
+    level=2 if (('Учётные данные' if ru else 'Credentials') in rules or ('Экран' if ru else 'Screen') in rules or (sensitive and net) or (('Удаление' if ru else 'Deletion') in rules and ('Запуск команд' if ru else 'Commands') in rules)) else int(bool(rules or net or details))
+    return dict(level=level,risk=[('Низкий' if ru else 'Low'),('Средний' if ru else 'Medium'),('Повышенный' if ru else 'Elevated')][level],data=', '.join(details) or ('Нет явных обращений' if ru else 'No direct references'),
+                ops=', '.join(rules) or ('Нет совпадений' if ru else 'No matches'),hosts=', '.join(domains[:80])+(' …' if len(domains)>80 else '') or ('Не найдены' if ru else 'None found'),num=len(domains))
+
+def record(label,name,before,after):
+    with LOG.open('a') as f:
+        print(json.dumps(dict(ts=int(time.time()),name=name,label=label,before=before,after=after)),file=f)
+    return label+' · '+name
+
+def quarantine(root,ref,live,action,ticket):
+    vault=BASE/'quarantine'
+    vault.mkdir(mode=0o700,exist_ok=True)
+    held=[]; catalog=[]; skip=set(); reserved=set()
+    for folder in sorted(vault.iterdir()):
+        if not re.fullmatch('[a-f0-9]{64}',folder.name): continue
+        meta=json.loads((folder/'info.json').read_text())
+        name=meta['name']
+        if Path(name).name!=name or sha(name.encode())!=folder.name or Path(name).suffix not in SUFFIX: raise ValueError()
+        reserved.add(name)
+        p=root/name
+        f=folder/'original'
+        h=digest(f)
+        intact=h==meta['hash'] and h!='!'
+        occupant=live.get(name)
+        free=occupant is None or (meta['stub'] and occupant==sha(STUB))
+        if free: skip.add(name)
+        token=sha(json.dumps(['return',name,h,occupant,meta]).encode())
+        msg=('Копия повреждена' if ru else 'Damaged copy') if not intact else ('Имя занято · возврат заблокирован' if ru else 'Name occupied · return blocked') if not free else ('Можно вернуть' if ru else 'Ready to return')
+        if action=='release' and ticket==token:
+            if not (free and intact): raise ValueError()
+            data=f.read_bytes()
+            if sha(data)!=h: raise ValueError()
+            if occupant is None:
+                # Create without replacing a file that appeared after inspection.
+                with p.open('xb') as out:
+                    out.write(data)
+                    os.fchmod(out.fileno(),meta['mode'] & 0o777)
+                    out.flush();os.fsync(out.fileno())
+            else:
+                if digest(p)!=sha(STUB): raise ValueError()
+                write(p,data,meta['mode'] & 0o777)
+            if digest(p)!=h: raise ValueError()
+            f.unlink(); (folder/'info.json').unlink(); folder.rmdir()
+            return record(('Возвращён' if ru else 'Returned'),name,occupant,h)
+        held.append(dict(name=name,id=token,msg=msg,ready=intact and free,ts=meta['ts']))
+    for name,h in sorted(live.items()):
+        if name in skip or h=='!' or name.startswith('.stock-') or name in ('owl-guard.py','owl-guard.owl'): continue
+        p=root/name
+        data=p.read_bytes()
+        if sha(data)!=h: raise ValueError()
+        if data.startswith(b'widget "OwlGuard" {') and b'owlguard-v1' in data: continue
+        token=sha(json.dumps(['isolate',name,h]).encode())
+        can=name not in reserved and name not in ('drawer.owl','strip.owl','keybar.owl')
+        if action=='isolate' and ticket==token and can:
+            stub=p.suffix=='.owl' and bool(re.match(rb'\s*widget\s+"',data))
+            meta=dict(name=name,hash=h,stub=stub,mode=p.stat().st_mode & 0o777,ts=int(time.time()))
+            folder=vault/sha(name.encode())
+            with tempfile.TemporaryDirectory(dir=vault) as tmp:
+                stage=Path(tmp)/'new';stage.mkdir()
+                write(stage/'original',data)
+                write(stage/'info.json',json.dumps(meta).encode())
+                if digest(stage/'original')!=h or digest(p)!=h: raise ValueError()
+                stage.rename(folder)
+            if digest(p)!=h: raise ValueError()
+            if stub: write(p,STUB)
+            else: p.unlink()
+            return record(('Карантин' if ru else 'Quarantine'),name,h,None)
+        catalog.append(dict(name=name,id=token,can=can,**describe(data)))
+    catalog.sort(key=lambda i:(i['name'] in ref and ref[i['name']]==live[i['name']],-i['level'],i['name']))
+    return held,catalog,skip
+
+def trash(root,ref,live,held,action,ticket):
+    folder=root/'.removed'
+    if folder.is_symlink(): raise ValueError('unsafe trash')
+    if not folder.exists(): return []
+    entries=[]
+    reserved={x['name'] for x in held}
+    for path in folder.glob('*.owl'):
+        name=path.name
+        st=path.lstat()
+        if not stat.S_ISREG(st.st_mode) or name.startswith('.'): continue
+        h=digest(path)
+        if h=='!': continue
+        target=root/name
+        conflict=name in live or name in reserved
+        token=sha(json.dumps(['trash',name,h,st.st_ino,st.st_ctime_ns,ref.get(name),conflict]).encode())
+        if ticket==token and action in ('undelete','purge'):
+            if path.lstat().st_ctime_ns!=st.st_ctime_ns or digest(path)!=h: raise ValueError()
+            if action=='undelete':
+                if conflict: raise ValueError()
+                # Link a complete file exclusively, never overwrite a replacement.
+                os.link(path,target,follow_symlinks=False)
+                if digest(target)!=h or not path.samefile(target): raise ValueError()
+                label=('Возвращён из корзины' if ru else 'Restored from trash')
+            else:
+                label=('Удалён из корзины' if ru else 'Deleted from trash')
+            if path.lstat().st_ino!=st.st_ino or digest(path)!=h: raise ValueError()
+            path.unlink()
+            return record(label,name,h,h if action=='undelete' else None)
+        status=('Нет эталона' if ru else 'No baseline') if name not in ref else ('Совпадает с эталоном' if ru else 'Matches baseline') if ref[name]==h else ('Отличается от эталона' if ru else 'Different from baseline')
+        entries.append(dict(id=token,name=name,size=st.st_size,status=status,
+                            match=ref.get(name)==h,free=not conflict))
+    return sorted(entries,key=lambda x:x['name'].lower())
+
+def scan(action='',ticket=''):
+    ref=reference()
+    live={p.name:digest(p) for p in ROOT.iterdir() if p.suffix in SUFFIX}
+    bad=[k for k,h in ref.items() if digest(STORE/h)!=h]
+    state=quarantine(ROOT,ref,live,action,ticket)
+    if isinstance(state,str): return state
+    held,catalog,skip=state
+    removed=trash(ROOT,ref,live,held,action,ticket)
+    if isinstance(removed,str): return removed
+    changes=[]
+    for name in sorted(set(ref)|set(live)):
+        if name in skip and name not in bad: continue
+        before,after=ref.get(name),live.get(name)
+        if before==after and name not in bad: continue
+        token=sha(json.dumps([name,before,after]).encode())
+        blocked=name in bad or after=='!'
+        kind=('Копия повреждена' if ru else 'Damaged copy') if name in bad else ('Необычный файл' if ru else 'Unusual file') if blocked else ('Удалён' if ru else 'Deleted') if not after else ('Добавлен' if ru else 'Added') if not before else ('Изменён' if ru else 'Modified')
+        p=ROOT/name
+        old=(STORE/before).read_bytes() if before and not blocked else b''
+        new=p.read_bytes() if after and not blocked else b''
+        if not blocked and ((before and sha(old)!=before) or (after and sha(new)!=after)):
+            raise ValueError('stale')
+        if action and ticket==token and not blocked:
+            if after: save(new)
+            if (digest(p) if p.exists() or p.is_symlink() else None)!=after or reference()!=ref:
+                raise ValueError('changed')
+            if action=='accept':
+                if after: ref[name]=after
+                elif len(ref)>1: del ref[name]
+                else: raise ValueError('empty')
+                write(REF,json.dumps(ref,sort_keys=True,indent=2).encode())
+                label=('Принято' if ru else 'Accepted')
+            elif action=='restore' and before:
+                mode=stat.S_IMODE(p.stat().st_mode)&0o777 if after else 0o600
+                write(p,old,mode)
+                label=('Восстановлено' if ru else 'Restored')
+            else: raise ValueError('action')
+            with LOG.open('a') as f:
+                print(json.dumps(dict(ts=int(time.time()),name=name,label=label,before=before,after=after)),file=f)
+            return label+' · '+name
+        detail,flags=(('Действия заблокированы. Проверь файл и копию вручную.' if ru else 'Actions blocked. Check the original and backup manually.'),'') if blocked else preview(old,new)
+        changes.append(dict(name=name,kind=kind,id=token,detail=detail,flags=flags,allow=not blocked,restore=bool(before) and not blocked))
+    if action: raise ValueError('stale')
+    history=[json.loads(line) for line in LOG.read_text().splitlines()[-5:][::-1]] if LOG.exists() else []
+    sig=sha(json.dumps([ref,live,bad,held],sort_keys=True).encode())
+    return dict(ok=True,trash=removed,count=len(live.keys()-skip),held=held,catalog=catalog,copies=len(ref)-len(bad),total=len(ref),changes=changes,history=history,sig=sig,ts=int(time.time()))
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:
+        BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
+        STORE.mkdir(mode=0o700,exist_ok=True)
+        with (BASE/'guard.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            if not REF.exists() and not (BASE/'initialized').exists() and not REF.is_symlink():
+                files={}
+                for path in ROOT.iterdir():
+                    if path.suffix not in SUFFIX or path.is_symlink() or not path.is_file(): continue
+                    data=path.read_bytes()
+                    save(data)
+                    files[path.name]=sha(data)
+                if not files: raise ValueError()
+                write(REF,json.dumps(files,sort_keys=True,indent=2).encode())
+                write(BASE/'initialized',b'1')
+            result=scan(*sys.argv[2:])
+            print(result if isinstance(result,str) else json.dumps(result,ensure_ascii=False))
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        print(('Проверь файлы заново. Данные изменились или недоступны.' if ru else 'Check again. Files have changed or are unavailable.') if len(sys.argv)>2 else json.dumps(dict(ok=False,changes=[],sig='error',ts=int(time.time()))))
+  """
+  let tool = "python -I -c " + sh(engine) + " " + sh(lang()) + " "
+  source audit = cmd(tool) every 5m json timeout 25s
+  source now = clock every 1m
+  state seen = "" persist
+  let valid = audit.ok == true && now != null && now - audit.ts < 660
+  let n = len(audit.changes ?? [])
+  let tint = !valid ? yellow : n > 0 || len(audit.held ?? []) > 0 ? orange : green
+  let status = !valid ? (ru ? "Нужна проверка" : "Check needed") : n > 0 ? (ru ? "Изменений · ${n}" : "Changes · ${n}") : len(audit.held ?? []) > 0 ? (ru ? "Карантин · ${len(audit.held)}" : "Isolated · ${len(audit.held)}") : (ru ? "Без изменений" : "No changes")
+  when audit.sig != null && audit.sig != seen {
+    seen = audit.sig
+    if audit.ok != true || n > 0 {
+      notify("OwlGuard", audit.ok == true ? (ru ? "Изменений: ${n}. Открой виджет." : "${n} changes. Open OwlGuard.") : (ru ? "Не удалось проверить файлы" : "File check failed"))
+    }
+  }
+  onTap: screen()
+  Column {
+    fill: true
+    justify: spaceBetween
+    Row {
+      align: center
+      Text { text: "OwlGuard"; style: title; weight: 1 }
+      Text { text: "● ${status}"; color: tint; bold: true }
+    }
+    Text { text: !valid ? (ru ? "Обнови проверку" : "Tap to refresh") : n > 0 ? audit.changes[0].name : (ru ? "Файлов: ${audit.count}  ·  SHA-256" : "Files · ${audit.count}  ·  SHA-256"); maxLines: 1 }
+    Row {
+      align: center
+      Text { text: audit.ts == null ? "…" : fmtTime(audit.ts,"dd.MM · HH:mm"); weight: 1; color: muted }
+      Button { text: (ru ? "Проверить" : "Check"); onTap: refresh() }
+    }
+  }
+  state binOpen = false
+  state listing = false
+  state expanded = ""
+  state decision = ""
+  state selected = ""
+  state pending = ""
+  state result = ""
+  let focus = (audit.changes ?? []).find(c => c.id == selected)
+  on audit {
+    if focus == null { selected = ""; pending = "" }
+  }
+  screen {
+    title: "OwlGuard"
+    Column {
+      padding: 16
+      gap: 14
+      scroll: true
+      Text { text: "v1.1.0  ·  GitHub @BIGweeed ↗"; style: small; color: accent; onTap: url("https://github.com/BIGweeed") }
+      Text { text: status; style: title; color: tint }
+      if valid {
+        Row {
+          Text { text: (ru ? "Активная папка" : "Files monitored"); weight: 1 }
+          Text { text: "${audit.count}"; bold: true }
+        }
+        Row {
+          Text { text: (ru ? "Целых эталонных копий" : "Verified backups"); weight: 1 }
+          Text { text: "${audit.copies} / ${audit.total}"; color: audit.copies == audit.total ? green : red }
+        }
+        Text { text: (ru ? "SHA-256 · ${fmtTime(audit.ts, 'dd.MM HH:mm')} · каждые 5 мин" : "SHA-256 · ${fmtTime(audit.ts, 'dd.MM HH:mm')} · every 5 min"); style: small }
+      }
+      Text { text: ru ? "При первом запуске текущие файлы сохраняются для сравнения. Проверь их перед использованием." : "First launch saves the current files for comparison. Review them before trusting them."; style: small }
+      Button { text: (ru ? "Проверить сейчас" : "Check now"); onTap: { pending = ""; decision = ""; refresh() } }
+      if result != "" { Text { text: result; color: accent } }
+      if valid {
+        Row {
+          Text { text: (ru ? "В карантине" : "Quarantined"); weight: 1 }
+          Text { text: "${len(audit.held)}"; color: len(audit.held) > 0 ? orange : muted }
+        }
+        for q in (audit.held ?? []) key q.id {
+          Column {
+            background: surface
+            padding: 12
+            gap: 8
+            radius: 12
+            Text { text: q.name; bold: true }
+            Text { text: "${fmtTime(q.ts,'dd.MM HH:mm')} · ${q.msg}"; color: q.ready ? muted : red }
+            if q.ready {
+              if decision == q.id {
+                Text { text: (ru ? "Вернуть файл? Его код снова сможет выполняться." : "Restore this file? Its code can run again.") }
+                Button { text: (ru ? "Отмена" : "Cancel"); onTap: decision = "" }
+                Button { text: (ru ? "Подтвердить возврат" : "Confirm return"); color: orange; onTap: {
+                  result = run(tool + "release " + sh(q.id))
+                  decision = ""
+                } }
+              } else {
+                Button { text: (ru ? "Вернуть из карантина" : "Return from quarantine"); onTap: { decision = q.id; pending = ""; selected = "" } }
+              }
+            }
+          }
+        }
+        Button { text: binOpen ? (ru ? "Скрыть корзину" : "Hide trash") : (ru ? "Корзина · ${len(audit.trash ?? [])}" : "Trash · ${len(audit.trash ?? [])}"); onTap: {
+          binOpen = !binOpen
+          decision = ""
+          selected = ""
+          pending = ""
+          listing = false
+          result = ""
+          refresh()
+        } }
+        if binOpen {
+          Text { text: (ru ? "Убранные виджеты" : "Removed widgets"); bold: true }
+          if len(audit.trash ?? []) == 0 {
+            Text { text: (ru ? "Корзина пуста" : "Trash is empty"); style: small }
+          } else {
+            Text { text: (ru ? "Вернётся код виджета. Его настройки и прежнее место могут не сохраниться." : "Restores the code. Settings and tile position may be lost."); style: small }
+          }
+          for binItem in (audit.trash ?? []) key binItem.id {
+            Column {
+              background: surface
+              padding: 12
+              gap: 8
+              radius: 12
+              Text { text: binItem.name; bold: true; maxLines: 5 }
+              Text { text: "${fmtBytes(binItem.size)} · ${binItem.status}"; color: binItem.match ? green : yellow; style: small }
+              if !binItem.free { Text { text: (ru ? "Имя занято или файл в карантине. Возврат заблокирован." : "Name in use or quarantined. Restore blocked."); color: orange; style: small } }
+              if decision == "restore-" + binItem.id || decision == "purge-" + binItem.id {
+                let erasing = decision == "purge-" + binItem.id
+                Text { text: erasing ? (ru ? "Удалить эту копию навсегда? Эталоны и архивы останутся." : "Delete this copy forever? Backups and baselines remain.") : (ru ? "Вернуть в активную папку? Код сможет запуститься сразу." : "Restore this file? Its code may run immediately."); bold: true }
+                Button { text: (ru ? "Отмена" : "Cancel"); onTap: decision = "" }
+                Button { text: erasing ? (ru ? "Подтвердить удаление" : "Confirm deletion") : (ru ? "Подтвердить возврат" : "Confirm return"); color: erasing ? red : accent; onTap: {
+                  result = run(tool + (erasing ? "purge " : "undelete ") + sh(binItem.id))
+                  decision = ""
+                } }
+              } else {
+                if binItem.free {
+                  Button { text: (ru ? "Вернуть виджет" : "Restore widget"); onTap: { decision = "restore-" + binItem.id; pending = ""; result = "" } }
+                }
+                Button { text: (ru ? "Удалить навсегда" : "Delete forever"); color: red; onTap: { decision = "purge-" + binItem.id; pending = ""; result = "" } }
+              }
+            }
+          }
+        }
+        Button { text: listing ? (ru ? "Скрыть отчёты" : "Hide reports") : (ru ? "Анализ файлов · ${len(audit.catalog)}" : "File reports · ${len(audit.catalog)}"); onTap: { binOpen = false; listing = !listing; decision = ""; expanded = ""; pending = ""; selected = "" } }
+        if listing {
+          Text { text: (ru ? "Выбери файл для проверки или карантина. Новые и изменённые выше остальных." : "Select a file to inspect or isolate. New and modified files appear first."); style: small }
+          Text { text: (ru ? "Риск по коду · ссылки не доказывают передачу данных. Динамические адреса могут быть пропущены." : "Estimated risk. Links do not prove data transfer. Dynamic addresses may be missed."); style: small }
+          for a in (audit.catalog ?? []) key a.id {
+            Column {
+              padding: 10
+              background: surface
+              gap: 6
+              radius: 10
+              Text { text: a.name; bold: true; maxLines: 3; onTap: { expanded = expanded == a.id ? "" : a.id; decision = "" } }
+              Row {
+                align: center
+                Text { text: a.risk; color: a.level == 2 ? orange : a.level == 1 ? yellow : green; weight: 1 }
+                Button { text: expanded == a.id ? (ru ? "Скрыть" : "Hide") : (ru ? "Отчёт" : "Report"); onTap: { expanded = expanded == a.id ? "" : a.id; decision = "" } }
+              }
+              if expanded == a.id {
+                Text { text: (ru ? "Данные" : "Data"); style: small; color: accent }
+                Text { text: a.data; maxLines: 10 }
+                Text { text: (ru ? "Операции" : "Operations"); style: small; color: accent }
+                Text { text: a.ops; maxLines: 10 }
+                Text { text: (ru ? "Домены · ${a.num}" : "Domains · ${a.num}"); style: small; color: accent }
+                Text { text: a.hosts; maxLines: 90; fontSize: 12 }
+                if a.can {
+                  if decision == a.id {
+                    Text { text: (ru ? "Убрать файл из активных? Связанные функции могут перестать работать. Уже запущенные процессы продолжат работу." : "Disable this file? Related features may stop working. Running processes will continue.") }
+                    Button { text: (ru ? "Отмена" : "Cancel"); onTap: decision = "" }
+                    Button { text: (ru ? "Подтвердить карантин" : "Confirm quarantine"); color: orange; onTap: {
+                      result = run(tool + "isolate " + sh(a.id))
+                      decision = ""
+                      expanded = ""
+                      listing = false
+                    } }
+                  } else {
+                    Button { text: (ru ? "В карантин" : "Quarantine"); color: orange; onTap: { decision = a.id; pending = ""; selected = "" } }
+                  }
+                } else {
+                  Text { text: (ru ? "Системный компонент или имя уже в карантине" : "System component or name already in quarantine"); style: small }
+                }
+              }
+            }
+          }
+        }
+        for item in (audit.changes ?? []) key item.id {
+          Column {
+            background: surface
+            padding: 12
+            gap: 8
+            radius: 12
+            Text { text: item.kind; bold: true; color: orange }
+            Text { text: item.name }
+            if item.flags != "" { Text { text: (ru ? "В новых строках · ${item.flags}" : "New lines · ${item.flags}"); color: yellow } }
+            Button { text: selected == item.id ? (ru ? "Свернуть" : "Collapse") : (ru ? "Сравнить" : "Compare"); onTap: { decision = ""; selected = selected == item.id ? "" : item.id; pending = ""; result = "" } }
+            if selected == item.id {
+              Text { text: item.detail; font: mono; fontSize: 11; maxLines: 60 }
+              if item.allow {
+                Text { text: (ru ? "Предпросмотр сокращён. Проверь весь файл перед принятием." : "Partial preview. Read the full file before trusting it."); style: small }
+                if pending == "" {
+                  Button { text: (ru ? "Принять изменения" : "Accept changes"); onTap: pending = "accept" }
+                  if item.restore { Button { text: (ru ? "Восстановить" : "Restore"); onTap: pending = "restore" } }
+                } else {
+                  Text { text: pending == "restore" ? (ru ? "Вернуть проверенную копию? Текущая версия останется в архиве." : "Restore the verified copy? The current file will be archived.") : item.kind == (ru ? "Удалён" : "Deleted") ? (ru ? "Снять удалённый файл с контроля?" : "Stop monitoring this deleted file?") : (ru ? "Считать эту версию доверенной?" : "Trust this version?"); bold: true }
+                  Button { text: (ru ? "Отмена" : "Cancel"); onTap: pending = "" }
+                  Button { text: (ru ? "Подтвердить" : "Confirm"); color: orange; onTap: {
+                    result = run(tool + sh(pending) + " " + sh(item.id))
+                    pending = ""
+                    selected = ""
+                  } }
+                }
+              }
+            }
+          }
+        }
+        Text { text: (ru ? "Последние решения" : "Recent decisions"); bold: true }
+        if len(audit.history) == 0 { Text { text: (ru ? "Пока нет принятых изменений или восстановлений." : "No decisions yet."); style: small } }
+        for entry in audit.history {
+          Text { text: "${fmtTime(entry.ts, 'dd.MM HH:mm')} · ${entry.label}\n${entry.name}"; style: small }
+        }
+      }
+      Text { text: (ru ? "Контроль локальных файлов не блокирует запуск. Сетевые запросы и разрешения Android здесь не проверяются." : "Local checks cannot prevent execution or monitor traffic and Android permissions."); style: small }
+    }
+  }
+}
