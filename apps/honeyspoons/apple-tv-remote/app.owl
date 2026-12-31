@@ -1,0 +1,2776 @@
+app "apple tv remote" {
+  meta {
+    description: "Apple TV remote with 60fps touchpad, D-pad, power wake, volume, live TV keyboard, now playing, app launcher, and in-app pairing."
+    version: "1.0.0"
+    license: "MIT"
+    category: "media"
+    owl: 29
+  }
+
+  requires { pacman: ["uv"] }
+
+  title: ""
+  edge: true
+  fps: padDown || thumbAlpha > 0.01 || rippleT > 0.01 || swipeT > 0.01 ? 60 : 5
+  back: tab != "remote" || pairingActive
+  onBack: {
+    if pairingActive {
+      send(link, {op: "pair_cancel"})
+    } else {
+      tab = "remote"
+    }
+  }
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <defs>
+      <clipPath id="rclip"><rect x="86" y="46" width="84" height="176" rx="26"/></clipPath>
+    </defs>
+    <rect width="256" height="256" rx="56" fill="#181C26"/>
+    <rect x="30" y="32" width="196" height="128" rx="22" fill="#252D3F"/>
+    <rect x="42" y="44" width="172" height="104" rx="12" fill="#10141D"/>
+    <path d="M54 54h148v28c-48 10-100 10-148 0z" fill="#2B3750" opacity="0.6"/>
+    <rect x="96" y="160" width="64" height="12" rx="6" fill="#2D374D"/>
+    <rect x="92" y="52" width="84" height="176" rx="26" fill="#090C12" opacity="0.55"/>
+    <g clip-path="url(#rclip)">
+      <rect x="86" y="46" width="84" height="176" fill="#D5DCE8"/>
+      <rect x="86" y="46" width="20" height="176" fill="#EEF3FA" opacity="0.5"/>
+    </g>
+    <circle cx="152" cy="64" r="6" fill="#F7768E"/>
+    <circle cx="128" cy="104" r="30" fill="#1E2432"/>
+    <circle cx="128" cy="104" r="14" fill="currentColor"/>
+    <circle cx="128" cy="82" r="3" fill="#8C9AB3"/>
+    <circle cx="128" cy="126" r="3" fill="#8C9AB3"/>
+    <circle cx="106" cy="104" r="3" fill="#8C9AB3"/>
+    <circle cx="150" cy="104" r="3" fill="#8C9AB3"/>
+    <circle cx="111" cy="154" r="11" fill="#323B4F"/>
+    <circle cx="145" cy="154" r="11" fill="#323B4F"/>
+    <circle cx="111" cy="184" r="11" fill="#323B4F"/>
+    <rect x="135" y="172" width="20" height="36" rx="10" fill="#323B4F"/>
+    <circle cx="111" cy="204" r="6" fill="#546078"/>
+  </svg>"""
+
+  source srv = stream("""
+    set -e
+    DIR="$HOME/.local/share/omalauncher-apple-tv-remote"
+    mkdir -p "$DIR"
+    cat <<'ATV_BRIDGE_EOF' > "$DIR/bridge.py"
+    #!/usr/bin/env python3
+    # Persistent WebSocket bridge between Omalauncher OWL app and Apple TV via pyatv.# 
+
+    import asyncio
+    import json
+    import os
+    import signal
+    import sys
+    import time
+    from pathlib import Path
+    from typing import Any, Dict, List, Optional
+
+    from aiohttp import web
+    import pyatv
+    from pyatv import const, interface
+    from pyatv.storage.file_storage import FileStorage
+
+    HOST = "127.0.0.1"
+    PORT = 47392
+    CACHE_DIR = Path.home() / ".cache" / "omalauncher-apple-tv-remote"
+    PID_FILE = CACHE_DIR / "bridge.pid"
+    PYATV_CONF = Path.home() / ".pyatv.conf"
+
+    ACTION_MAP = {
+        "single": const.InputAction.SingleTap,
+        "double": const.InputAction.DoubleTap,
+        "hold": const.InputAction.Hold,
+    }
+
+    REPEAT_CYCLE = [
+        const.RepeatState.Off,
+        const.RepeatState.All,
+        const.RepeatState.Track,
+    ]
+
+    SHUFFLE_CYCLE = [
+        const.ShuffleState.Off,
+        const.ShuffleState.Songs,
+        const.ShuffleState.Albums,
+    ]
+
+
+    def _enum_name(val: Any, default: str = "") -> str:
+        if val is None:
+            return default
+        return getattr(val, "name", str(val))
+
+
+    def _is_atv_config(cfg: interface.BaseConfig) -> bool:
+        model_str = str(cfg.device_info.model_str or "")
+        os_name = _enum_name(cfg.device_info.operating_system)
+        if "Apple TV" in model_str or "AppleTV" in model_str or os_name == "TvOS":
+            return True
+        if cfg.get_service(const.Protocol.Companion) is not None:
+            return True
+        if cfg.get_service(const.Protocol.MRP) is not None:
+            return True
+        return False
+
+
+    class Bridge:
+        def __init__(self, loop: asyncio.AbstractEventLoop):
+            self.loop = loop
+            self.storage: Optional[FileStorage] = None
+            self.clients: set[web.WebSocketResponse] = set()
+
+            self.configs: Dict[str, interface.BaseConfig] = {}
+            self.atv: Optional[interface.AppleTV] = None
+            self.active_id: str = ""
+            self.preferred_id: str = ""
+
+            self.scanning: bool = False
+            self.connecting: bool = False
+            self.power_state: str = "Unknown"
+            self.volume: Optional[float] = None
+            self.muted: bool = False
+            self.pre_mute_volume: float = 50.0
+
+            self.kb_focused: bool = False
+            self.kb_text: str = ""
+
+            self.playing: Dict[str, Any] = self._empty_playing()
+            self.artwork_hash: str = ""
+            self.artwork_path: str = ""
+
+            self.apps: List[Dict[str, str]] = []
+            self.accounts: List[Dict[str, str]] = []
+            self.outputs: List[Dict[str, Any]] = []
+            self.features: Dict[str, bool] = {}
+
+            self.pairing_handler: Optional[interface.PairingHandler] = None
+            self.pairing_info: Dict[str, Any] = self._empty_pairing()
+
+            self.notice: str = ""
+            self.error: str = ""
+            self._connect_lock = asyncio.Lock()
+            self._scan_lock = asyncio.Lock()
+            self._art_task: Optional[asyncio.Task] = None
+
+        @staticmethod
+        def _empty_playing() -> Dict[str, Any]:
+            return {
+                "state": "Idle",
+                "title": "",
+                "artist": "",
+                "album": "",
+                "series": "",
+                "season": None,
+                "episode": None,
+                "app_name": "",
+                "app_id": "",
+                "position": 0,
+                "total_time": 0,
+                "repeat": "Off",
+                "shuffle": "Off",
+                "artwork": "",
+                "can_seek": False,
+                "can_repeat": False,
+                "can_shuffle": False,
+            }
+
+        @staticmethod
+        def _empty_pairing() -> Dict[str, Any]:
+            return {
+                "active": False,
+                "device_id": "",
+                "device_name": "",
+                "protocol": "",
+                "device_provides_pin": True,
+                "pin_shown": "",
+                "next_protocol": "",
+            }
+
+        def _set_notice(self, msg: str) -> None:
+            self.notice = msg
+            self.error = ""
+
+        def _set_error(self, msg: str) -> None:
+            self.error = msg
+            self.notice = ""
+
+        def _device_dict(self, cfg: interface.BaseConfig) -> Dict[str, Any]:
+            comp = cfg.get_service(const.Protocol.Companion)
+            airp = cfg.get_service(const.Protocol.AirPlay)
+            mrp = cfg.get_service(const.Protocol.MRP)
+            paired_comp = bool(comp and comp.credentials)
+            paired_airp = bool(airp and airp.credentials)
+            paired_mrp = bool(mrp and mrp.credentials)
+            has_comp = comp is not None
+            has_airp = airp is not None
+            has_mrp = mrp is not None
+            paired_any = paired_comp or paired_airp or paired_mrp
+            needs_pair = (has_comp and not paired_comp) or (has_airp and not paired_airp)
+            os_name = _enum_name(cfg.device_info.operating_system)
+            os_ver = cfg.device_info.version or ""
+            os_label = f"{os_name} {os_ver}".strip() if os_name != "Unknown" else os_ver
+            return {
+                "id": cfg.identifier or str(cfg.address),
+                "name": cfg.name,
+                "ip": str(cfg.address),
+                "model": str(cfg.device_info.model_str or "Apple TV"),
+                "os": os_label,
+                "is_atv": _is_atv_config(cfg),
+                "has_companion": has_comp,
+                "paired_companion": paired_comp,
+                "has_airplay": has_airp,
+                "paired_airplay": paired_airp,
+                "has_mrp": has_mrp,
+                "paired_mrp": paired_mrp,
+                "paired_any": paired_any,
+                "needs_pair": needs_pair,
+            }
+
+        def snapshot(self) -> Dict[str, Any]:
+            active_cfg = self.configs.get(self.active_id)
+            devices = sorted(
+                [self._device_dict(c) for c in self.configs.values()],
+                key=lambda d: (not d["is_atv"], not d["paired_any"], d["name"].lower()),
+            )
+            model_label = ""
+            if active_cfg:
+                d = self._device_dict(active_cfg)
+                model_label = f"{d['model']} · {d['os']}" if d["os"] else d["model"]
+
+            return {
+                "type": "state",
+                "scanning": self.scanning,
+                "connecting": self.connecting,
+                "connected": self.atv is not None,
+                "device_id": self.active_id,
+                "device_name": active_cfg.name if active_cfg else "",
+                "device_model": model_label,
+                "device_ip": str(active_cfg.address) if active_cfg else "",
+                "power": self.power_state,
+                "volume": round(self.volume, 1) if self.volume is not None else None,
+                "volume_supported": bool(self.features.get("set_volume", False)),
+                "volume_buttons": bool(self.features.get("volume_buttons", True)),
+                "muted": self.muted,
+                "kb_focused": self.kb_focused,
+                "kb_supported": bool(self.features.get("keyboard", False)),
+                "kb_text": self.kb_text,
+                "playing": self.playing,
+                "features": self.features,
+                "apps": self.apps,
+                "accounts": self.accounts,
+                "outputs": self.outputs,
+                "devices": devices,
+                "pairing": self.pairing_info,
+                "notice": self.notice,
+                "error": self.error,
+                "ts": int(time.time()),
+            }
+
+        async def broadcast(self) -> None:
+            if not self.clients:
+                return
+            payload = json.dumps(self.snapshot())
+            dead = []
+            for ws in list(self.clients):
+                try:
+                    await ws.send_str(payload)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                self.clients.discard(ws)
+
+        def _schedule_broadcast(self) -> None:
+            self.loop.create_task(self.broadcast())
+
+        async def init_storage(self) -> None:
+            self.storage = FileStorage.default_storage(self.loop)
+            await self.storage.load()
+            if PYATV_CONF.exists():
+                try:
+                    os.chmod(PYATV_CONF, 0o600)
+                except OSError:
+                    pass
+
+        async def save_storage(self) -> None:
+            if self.storage:
+                await self.storage.save()
+                if PYATV_CONF.exists():
+                    try:
+                        os.chmod(PYATV_CONF, 0o600)
+                    except OSError:
+                        pass
+
+        async def scan(self, hosts: Optional[List[str]] = None, auto_connect: bool = False) -> None:
+            async with self._scan_lock:
+                self.scanning = True
+                self.error = ""
+                await self.broadcast()
+                try:
+                    found = await pyatv.scan(
+                        self.loop,
+                        timeout=2,
+                        hosts=hosts,
+                        storage=self.storage,
+                    )
+                    if hosts is None:
+                        # Keep manually added hosts if still present, refresh discovered
+                        new_map: Dict[str, interface.BaseConfig] = {}
+                        for cfg in found:
+                            cid = cfg.identifier or str(cfg.address)
+                            new_map[cid] = cfg
+                        if self.active_id and self.active_id in self.configs and self.active_id not in new_map:
+                            new_map[self.active_id] = self.configs[self.active_id]
+                        self.configs = new_map
+                    else:
+                        for cfg in found:
+                            cid = cfg.identifier or str(cfg.address)
+                            self.configs[cid] = cfg
+                        if not found:
+                            self._set_error(f"No Apple TV responded at {hosts[0]}")
+                        else:
+                            self._set_notice(f"Found {found[0].name} at {found[0].address}")
+                except Exception as exc:
+                    self._set_error(f"Scan failed: {exc}")
+                finally:
+                    self.scanning = False
+                    await self.broadcast()
+
+            if auto_connect and self.atv is None:
+                target = None
+                if self.preferred_id and self.preferred_id in self.configs:
+                    d = self._device_dict(self.configs[self.preferred_id])
+                    if d["paired_any"]:
+                        target = self.preferred_id
+                if not target:
+                    for cid, cfg in self.configs.items():
+                        d = self._device_dict(cfg)
+                        if d["is_atv"] and d["paired_any"]:
+                            target = cid
+                            break
+                if target:
+                    await self.connect(target)
+
+        async def disconnect(self, clear_active: bool = False) -> None:
+            if self._art_task and not self._art_task.done():
+                self._art_task.cancel()
+            if self.atv is not None:
+                try:
+                    self.atv.push_updater.stop()
+                except Exception:
+                    pass
+                try:
+                    self.atv.close()
+                except Exception:
+                    pass
+                self.atv = None
+            if clear_active:
+                self.active_id = ""
+            self.power_state = "Unknown"
+            self.volume = None
+            self.kb_focused = False
+            self.kb_text = ""
+            self.playing = self._empty_playing()
+            self.apps = []
+            self.accounts = []
+            self.outputs = []
+            self.features = {}
+            await self.broadcast()
+
+        def _refresh_features(self) -> None:
+            if not self.atv:
+                self.features = {}
+                return
+            f = self.atv.features
+            avail = const.FeatureState.Available
+            ok = lambda *names: f.in_state(avail, *names)
+            self.features = {
+                "touch_swipe": ok(const.FeatureName.Swipe),
+                "apps": ok(const.FeatureName.AppList),
+                "launch_app": ok(const.FeatureName.LaunchApp),
+                "accounts": ok(const.FeatureName.AccountList),
+                "power": ok(const.FeatureName.TurnOn) or ok(const.FeatureName.TurnOff),
+                "power_state": ok(const.FeatureName.PowerState),
+                "control_center": ok(const.FeatureName.ControlCenter),
+                "screensaver": ok(const.FeatureName.Screensaver),
+                "guide": ok(const.FeatureName.Guide),
+                "channel": ok(const.FeatureName.ChannelUp),
+                "keyboard": ok(const.FeatureName.TextSet) or ok(const.FeatureName.TextAppend),
+                "kb_focus": ok(const.FeatureName.TextFocusState),
+                "set_volume": ok(const.FeatureName.SetVolume),
+                "volume_level": ok(const.FeatureName.Volume),
+                "volume_buttons": ok(const.FeatureName.VolumeUp) or ok(const.FeatureName.VolumeDown),
+                "output_devices": ok(const.FeatureName.OutputDevices),
+                "set_position": ok(const.FeatureName.SetPosition),
+                "set_repeat": ok(const.FeatureName.SetRepeat),
+                "set_shuffle": ok(const.FeatureName.SetShuffle),
+                "artwork": ok(const.FeatureName.Artwork),
+            }
+
+        def _update_playing_from(self, p: Optional[interface.Playing]) -> None:
+            if p is None:
+                return
+            app_obj = None
+            if self.atv:
+                try:
+                    app_obj = self.atv.metadata.app
+                except Exception:
+                    app_obj = None
+            self.playing = {
+                "state": _enum_name(p.device_state, "Idle"),
+                "title": p.title or "",
+                "artist": p.artist or "",
+                "album": p.album or "",
+                "series": p.series_name or "",
+                "season": p.season_number,
+                "episode": p.episode_number,
+                "app_name": app_obj.name if app_obj else "",
+                "app_id": app_obj.identifier if app_obj else "",
+                "position": int(p.position) if p.position is not None else 0,
+                "total_time": int(p.total_time) if p.total_time is not None else 0,
+                "repeat": _enum_name(p.repeat, "Off"),
+                "shuffle": _enum_name(p.shuffle, "Off"),
+                "artwork": self.artwork_path if p.hash and p.hash == self.artwork_hash else "",
+                "can_seek": bool(self.features.get("set_position")) and bool(p.total_time),
+                "can_repeat": bool(self.features.get("set_repeat")),
+                "can_shuffle": bool(self.features.get("set_shuffle")),
+            }
+            if p.hash and p.hash != self.artwork_hash and self.features.get("artwork"):
+                if self._art_task and not self._art_task.done():
+                    self._art_task.cancel()
+                self._art_task = self.loop.create_task(self._fetch_artwork(p.hash))
+            elif not p.hash:
+                self.artwork_hash = ""
+                self.artwork_path = ""
+                self.playing["artwork"] = ""
+
+        async def _fetch_artwork(self, media_hash: str) -> None:
+            if not self.atv:
+                return
+            try:
+                art = await self.atv.metadata.artwork(width=320)
+                if not art or not art.bytes:
+                    return
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                ext = "png" if "png" in (art.mimetype or "").lower() else "jpg"
+                safe = "".join(c for c in media_hash if c.isalnum())[:24] or str(int(time.time()))
+                out = CACHE_DIR / f"art_{safe}.{ext}"
+                for old in CACHE_DIR.glob("art_*"):
+                    if old != out:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
+                out.write_bytes(art.bytes)
+                self.artwork_hash = media_hash
+                self.artwork_path = str(out)
+                self.playing["artwork"] = self.artwork_path
+                await self.broadcast()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        async def _refresh_secondary_data(self) -> None:
+            if not self.atv:
+                return
+            changed = False
+            if self.features.get("apps"):
+                try:
+                    app_list = await self.atv.apps.app_list()
+                    self.apps = sorted(
+                        [{"id": a.identifier, "name": a.name} for a in app_list],
+                        key=lambda x: x["name"].lower(),
+                    )
+                    changed = True
+                except Exception:
+                    pass
+            if self.features.get("accounts"):
+                try:
+                    acct_list = await self.atv.user_accounts.account_list()
+                    self.accounts = [{"id": a.identifier, "name": a.name} for a in acct_list]
+                    changed = True
+                except Exception:
+                    pass
+            if self.features.get("output_devices"):
+                try:
+                    self.outputs = [
+                        {"id": o.identifier, "name": o.name or o.identifier, "volume": round(o.volume, 1)}
+                        for o in (self.atv.audio.output_devices or [])
+                    ]
+                    changed = True
+                except Exception:
+                    pass
+            if self.features.get("keyboard"):
+                try:
+                    st = self.atv.keyboard.text_focus_state
+                    self.kb_focused = st == const.KeyboardFocusState.Focused
+                    if self.kb_focused:
+                        txt = await self.atv.keyboard.text_get()
+                        self.kb_text = txt or ""
+                    changed = True
+                except Exception:
+                    pass
+            if changed:
+                await self.broadcast()
+
+        async def connect(self, device_id: str) -> None:
+            async with self._connect_lock:
+                cfg = self.configs.get(device_id)
+                if not cfg:
+                    self._set_error("Device not found — try rescanning")
+                    await self.broadcast()
+                    return
+                dinfo = self._device_dict(cfg)
+                if not dinfo["paired_any"]:
+                    self.active_id = device_id
+                    self._set_notice(f"Pair {cfg.name} to connect")
+                    await self.broadcast()
+                    return
+
+                await self.disconnect()
+                self.active_id = device_id
+                self.preferred_id = device_id
+                self.connecting = True
+                self.error = ""
+                await self.broadcast()
+
+                try:
+                    atv = await pyatv.connect(cfg, self.loop, storage=self.storage)
+                    self.atv = atv
+
+                    # Listeners
+                    bridge = self
+
+                    class _DevListener(interface.DeviceListener):
+                        def connection_lost(self, exception: Exception) -> None:
+                            bridge._set_error(f"Disconnected: {exception}")
+                            bridge.loop.create_task(bridge.disconnect())
+
+                        def connection_closed(self) -> None:
+                            bridge.loop.create_task(bridge.disconnect())
+
+                    class _PushListener(interface.PushListener):
+                        def playstatus_update(self, updater, playstatus: interface.Playing) -> None:
+                            bridge._refresh_features()
+                            bridge._update_playing_from(playstatus)
+                            bridge._schedule_broadcast()
+
+                        def playstatus_error(self, updater, exception: Exception) -> None:
+                            pass
+
+                    class _PowerListener(interface.PowerListener):
+                        def powerstate_update(self, old_state, new_state) -> None:
+                            bridge.power_state = _enum_name(new_state, "Unknown")
+                            bridge._schedule_broadcast()
+
+                    class _AudioListener(interface.AudioListener):
+                        def volume_update(self, old_level: float, new_level: float) -> None:
+                            bridge.volume = float(new_level)
+                            bridge.muted = bridge.volume <= 0.1
+                            bridge._schedule_broadcast()
+
+                        def outputdevices_update(self, old_devices, new_devices) -> None:
+                            bridge.outputs = [
+                                {"id": o.identifier, "name": o.name or o.identifier, "volume": round(o.volume, 1)}
+                                for o in (new_devices or [])
+                            ]
+                            bridge._schedule_broadcast()
+
+                        def volume_device_update(self, output_device, old_level: float, new_level: float) -> None:
+                            for o in bridge.outputs:
+                                if o["id"] == output_device.identifier:
+                                    o["volume"] = round(float(new_level), 1)
+                            bridge._schedule_broadcast()
+
+                    class _KeyboardListener(interface.KeyboardListener):
+                        def focusstate_update(self, old_state, new_state) -> None:
+                            bridge.kb_focused = new_state == const.KeyboardFocusState.Focused
+                            if bridge.kb_focused:
+                                bridge.loop.create_task(bridge._sync_kb_text())
+                            else:
+                                bridge._schedule_broadcast()
+
+                    atv.listener = _DevListener()
+                    atv.power.listener = _PowerListener()
+                    atv.audio.listener = _AudioListener()
+                    atv.keyboard.listener = _KeyboardListener()
+                    atv.push_updater.listener = _PushListener()
+
+                    self._refresh_features()
+
+                    try:
+                        self.power_state = _enum_name(atv.power.power_state, "Unknown")
+                    except Exception:
+                        self.power_state = "Unknown"
+
+                    try:
+                        if self.features.get("volume_level"):
+                            self.volume = float(atv.audio.volume)
+                            self.muted = self.volume <= 0.1
+                    except Exception:
+                        self.volume = None
+
+                    try:
+                        atv.push_updater.start()
+                    except Exception:
+                        pass
+
+                    try:
+                        p = await atv.metadata.playing()
+                        self._update_playing_from(p)
+                    except Exception:
+                        pass
+
+                    self.notice = ""
+                    self.error = ""
+                    self.loop.create_task(self._refresh_secondary_data())
+                except Exception as exc:
+                    self.atv = None
+                    self._set_error(f"Connect failed: {exc}")
+                finally:
+                    self.connecting = False
+                    await self.broadcast()
+
+        async def _sync_kb_text(self) -> None:
+            if not self.atv:
+                return
+            try:
+                txt = await self.atv.keyboard.text_get()
+                self.kb_text = txt or ""
+            except Exception:
+                pass
+            await self.broadcast()
+
+        async def start_pair(self, device_id: str, protocol_name: str, next_protocol: str = "") -> None:
+            await self.cancel_pair(silent=True)
+            cfg = self.configs.get(device_id)
+            if not cfg:
+                self._set_error("Device not found for pairing")
+                await self.broadcast()
+                return
+            proto_map = {
+                "Companion": const.Protocol.Companion,
+                "AirPlay": const.Protocol.AirPlay,
+                "MRP": const.Protocol.MRP,
+            }
+            proto = proto_map.get(protocol_name)
+            if not proto:
+                self._set_error(f"Unknown protocol: {protocol_name}")
+                await self.broadcast()
+                return
+
+            # Close active connection while pairing to avoid conflicts
+            if self.atv is not None and self.active_id == device_id:
+                await self.disconnect()
+
+            try:
+                handler = await pyatv.pair(
+                    cfg,
+                    proto,
+                    self.loop,
+                    storage=self.storage,
+                    name="Omalauncher Remote",
+                )
+                await handler.begin()
+                self.pairing_handler = handler
+                provides = bool(handler.device_provides_pin)
+                pin_shown = ""
+                if not provides:
+                    # We pick a 4-digit PIN to show the user
+                    pin_shown = "1234"
+                    handler.pin(pin_shown)
+                self.pairing_info = {
+                    "active": True,
+                    "device_id": device_id,
+                    "device_name": cfg.name,
+                    "protocol": protocol_name,
+                    "device_provides_pin": provides,
+                    "pin_shown": pin_shown,
+                    "next_protocol": next_protocol,
+                }
+                self._set_notice(f"Enter the 4-digit PIN on {cfg.name} ({protocol_name})")
+            except Exception as exc:
+                self.pairing_handler = None
+                self.pairing_info = self._empty_pairing()
+                self._set_error(f"Pairing start failed ({protocol_name}): {exc}")
+            await self.broadcast()
+
+        async def submit_pair_pin(self, pin: str) -> None:
+            handler = self.pairing_handler
+            info = dict(self.pairing_info)
+            if not handler or not info.get("active"):
+                self._set_error("No pairing session active")
+                await self.broadcast()
+                return
+            try:
+                clean_pin = "".join(c for c in str(pin) if c.isdigit())
+                if info.get("device_provides_pin"):
+                    if len(clean_pin) < 4:
+                        self._set_error("Enter the 4-digit PIN shown on the TV")
+                        await self.broadcast()
+                        return
+                    handler.pin(int(clean_pin))
+                await handler.finish()
+                paired = bool(handler.has_paired)
+                await handler.close()
+                self.pairing_handler = None
+                self.pairing_info = self._empty_pairing()
+
+                if paired:
+                    await self.save_storage()
+                    # Refresh configs from storage so paired flags update
+                    cfg = self.configs.get(info["device_id"])
+                    if cfg and self.storage:
+                        settings = await self.storage.get_settings(cfg)
+                        cfg.apply(settings)
+                    next_proto = info.get("next_protocol", "")
+                    if next_proto:
+                        self._set_notice(f"{info['protocol']} paired! Now pairing {next_proto}...")
+                        await self.broadcast()
+                        await self.start_pair(info["device_id"], next_proto, "")
+                        return
+                    self._set_notice(f"Paired {info['device_name']} ({info['protocol']})")
+                    await self.broadcast()
+                    await self.connect(info["device_id"])
+                else:
+                    self._set_error("Pairing did not complete — check PIN and try again")
+                    await self.broadcast()
+            except Exception as exc:
+                try:
+                    await handler.close()
+                except Exception:
+                    pass
+                self.pairing_handler = None
+                self.pairing_info = self._empty_pairing()
+                self._set_error(f"Pairing failed: {exc}")
+                await self.broadcast()
+
+        async def cancel_pair(self, silent: bool = False) -> None:
+            if self.pairing_handler:
+                try:
+                    await self.pairing_handler.close()
+                except Exception:
+                    pass
+                self.pairing_handler = None
+            was_active = self.pairing_info.get("active", False)
+            self.pairing_info = self._empty_pairing()
+            if not silent and was_active:
+                self._set_notice("Pairing cancelled")
+                await self.broadcast()
+
+        async def unpair(self, device_id: str) -> None:
+            cfg = self.configs.get(device_id)
+            if not cfg or not self.storage:
+                return
+            if self.active_id == device_id:
+                await self.disconnect(clear_active=True)
+            try:
+                settings = await self.storage.get_settings(cfg)
+                await self.storage.remove_settings(settings)
+                await self.save_storage()
+                for svc in cfg.services:
+                    svc.credentials = None
+                self._set_notice(f"Cleared pairing for {cfg.name}")
+            except Exception as exc:
+                self._set_error(f"Unpair failed: {exc}")
+            await self.broadcast()
+
+        async def _wake_active(self) -> None:
+            if not self.atv:
+                return
+            woke = False
+            err_msg = ""
+            try:
+                await self.atv.power.turn_on()
+                woke = True
+            except Exception as exc:
+                err_msg = str(exc)
+            if not woke:
+                try:
+                    await self.atv.remote_control.wakeup()
+                    woke = True
+                except Exception as exc:
+                    err_msg = str(exc)
+            if not woke:
+                try:
+                    await self.atv.remote_control.home()
+                    woke = True
+                except Exception as exc:
+                    err_msg = str(exc)
+            if woke:
+                self.power_state = "On"
+                self._set_notice("Waking Apple TV…")
+            else:
+                self._set_error(f"Wake failed: {err_msg}")
+            await self.broadcast()
+
+        async def handle_message(self, msg: Dict[str, Any]) -> None:
+            op = msg.get("op", "")
+            if op == "ping":
+                await self.broadcast()
+                return
+            if op == "init":
+                pref = msg.get("last_id", "")
+                if pref:
+                    self.preferred_id = pref
+                if not self.configs and not self.scanning:
+                    await self.scan(auto_connect=True)
+                elif self.atv is None and pref and pref in self.configs:
+                    d = self._device_dict(self.configs[pref])
+                    if d["paired_any"]:
+                        await self.connect(pref)
+                    else:
+                        await self.broadcast()
+                else:
+                    await self.broadcast()
+                return
+            if op == "scan":
+                await self.scan(auto_connect=False)
+                return
+            if op == "scan_ip":
+                ip = str(msg.get("ip", "")).strip()
+                if ip:
+                    await self.scan(hosts=[ip], auto_connect=False)
+                return
+            if op == "connect":
+                await self.connect(str(msg.get("id", "")))
+                return
+            if op == "disconnect":
+                await self.disconnect(clear_active=False)
+                self._set_notice("Disconnected")
+                await self.broadcast()
+                return
+            if op == "pair":
+                did = str(msg.get("id", ""))
+                proto = str(msg.get("protocol", "Companion"))
+                next_proto = str(msg.get("next_protocol", ""))
+                if proto == "all":
+                    cfg = self.configs.get(did)
+                    if cfg:
+                        d = self._device_dict(cfg)
+                        if d["has_companion"] and not d["paired_companion"]:
+                            nxt = "AirPlay" if (d["has_airplay"] and not d["paired_airplay"]) else ""
+                            await self.start_pair(did, "Companion", nxt)
+                        elif d["has_airplay"] and not d["paired_airplay"]:
+                            await self.start_pair(did, "AirPlay", "")
+                        else:
+                            await self.connect(did)
+                    return
+                await self.start_pair(did, proto, next_proto)
+                return
+            if op == "pair_pin":
+                await self.submit_pair_pin(str(msg.get("pin", "")))
+                return
+            if op == "pair_cancel":
+                await self.cancel_pair()
+                return
+            if op == "unpair":
+                await self.unpair(str(msg.get("id", "")))
+                return
+
+            # Smart power wake/toggle: works even if Apple TV is asleep or disconnected
+            if op == "cmd" and msg.get("name") in ("power_toggle", "power_on"):
+                name = str(msg.get("name"))
+                if not self.atv:
+                    target = str(msg.get("id", "")) or self.active_id or self.preferred_id
+                    if not target or target not in self.configs:
+                        await self.scan(auto_connect=False)
+                    if not target or target not in self.configs:
+                        for cid, cfg in self.configs.items():
+                            d = self._device_dict(cfg)
+                            if d["is_atv"] and d["paired_any"]:
+                                target = cid
+                                break
+                    if not target or target not in self.configs:
+                        self._set_error("No paired Apple TV found to wake")
+                        await self.broadcast()
+                        return
+                    await self.connect(target)
+                    if not self.atv:
+                        return
+                    await self._wake_active()
+                    return
+                if name == "power_on" or self.power_state != "On":
+                    await self._wake_active()
+                    return
+                # Otherwise it is currently On -> put it to sleep
+                try:
+                    await self.atv.power.turn_off()
+                except Exception:
+                    try:
+                        await self.atv.remote_control.suspend()
+                    except Exception as exc:
+                        self._set_error(f"Sleep failed: {exc}")
+                        await self.broadcast()
+                        return
+                self.power_state = "Off"
+                self._set_notice("Put Apple TV to sleep")
+                await self.broadcast()
+                return
+
+            # All commands below require an active Apple TV connection
+            if not self.atv:
+                self._set_error("Not connected to an Apple TV")
+                await self.broadcast()
+                return
+
+            rc = self.atv.remote_control
+            try:
+                if op == "cmd":
+                    name = str(msg.get("name", ""))
+                    act = ACTION_MAP.get(str(msg.get("action", "single")), const.InputAction.SingleTap)
+                    if name in ("up", "down", "left", "right", "select", "menu", "home"):
+                        await getattr(rc, name)(act)
+                    elif name == "home_hold":
+                        await rc.home_hold()
+                    elif name == "top_menu":
+                        await rc.top_menu()
+                    elif name == "control_center":
+                        await rc.control_center()
+                    elif name == "guide":
+                        await rc.guide()
+                    elif name == "screensaver":
+                        await rc.screensaver()
+                    elif name in ("play_pause", "play", "pause", "stop", "next", "previous", "channel_up", "channel_down", "wakeup", "suspend"):
+                        await getattr(rc, name)()
+                    elif name == "skip_forward":
+                        secs = float(msg.get("seconds", 10))
+                        await rc.skip_forward(secs)
+                    elif name == "skip_backward":
+                        secs = float(msg.get("seconds", 10))
+                        await rc.skip_backward(secs)
+                    elif name == "vol_up":
+                        try:
+                            await self.atv.audio.volume_up()
+                        except Exception:
+                            await rc.volume_up()
+                    elif name == "vol_down":
+                        try:
+                            await self.atv.audio.volume_down()
+                        except Exception:
+                            await rc.volume_down()
+                    elif name == "power_off":
+                        try:
+                            await self.atv.power.turn_off()
+                        except Exception:
+                            await rc.suspend()
+                        self.power_state = "Off"
+                        self._set_notice("Put Apple TV to sleep")
+                        await self.broadcast()
+                    elif name == "repeat_cycle":
+                        cur = self.playing.get("repeat", "Off")
+                        idx = [r.name for r in REPEAT_CYCLE].index(cur) if cur in [r.name for r in REPEAT_CYCLE] else 0
+                        nxt = REPEAT_CYCLE[(idx + 1) % len(REPEAT_CYCLE)]
+                        await rc.set_repeat(nxt)
+                    elif name == "shuffle_cycle":
+                        cur = self.playing.get("shuffle", "Off")
+                        idx = [s.name for s in SHUFFLE_CYCLE].index(cur) if cur in [s.name for s in SHUFFLE_CYCLE] else 0
+                        nxt = SHUFFLE_CYCLE[(idx + 1) % len(SHUFFLE_CYCLE)]
+                        await rc.set_shuffle(nxt)
+
+                elif op == "swipe":
+                    sx = int(msg.get("sx", 500))
+                    sy = int(msg.get("sy", 500))
+                    ex = int(msg.get("ex", 500))
+                    ey = int(msg.get("ey", 500))
+                    dur = max(50, min(1000, int(msg.get("duration_ms", 180))))
+                    if self.features.get("touch_swipe"):
+                        await self.atv.touch.swipe(sx, sy, ex, ey, dur)
+                    else:
+                        dx, dy = ex - sx, ey - sy
+                        if abs(dx) > abs(dy):
+                            await (rc.right() if dx > 0 else rc.left())
+                        else:
+                            await (rc.down() if dy > 0 else rc.up())
+
+                elif op == "seek":
+                    pos = max(0, int(float(msg.get("position", 0))))
+                    await rc.set_position(pos)
+                    self.playing["position"] = pos
+                    await self.broadcast()
+
+                elif op == "vol_set":
+                    level = max(0.0, min(100.0, float(msg.get("level", 50))))
+                    await self.atv.audio.set_volume(level)
+                    self.volume = level
+                    self.muted = level <= 0.1
+                    await self.broadcast()
+
+                elif op == "mute_toggle":
+                    if self.features.get("set_volume") and self.volume is not None:
+                        if not self.muted and self.volume > 0.1:
+                            self.pre_mute_volume = self.volume
+                            await self.atv.audio.set_volume(0.0)
+                            self.volume = 0.0
+                            self.muted = True
+                        else:
+                            target = self.pre_mute_volume if self.pre_mute_volume > 1 else 35.0
+                            await self.atv.audio.set_volume(target)
+                            self.volume = target
+                            self.muted = False
+                        await self.broadcast()
+                    else:
+                        self._set_notice("HDMI-CEC volume: hold Vol − to mute")
+                        await self.broadcast()
+
+                elif op == "kb_set":
+                    text = str(msg.get("text", ""))
+                    await self.atv.keyboard.text_set(text)
+                    self.kb_text = text
+                    if not msg.get("quiet"):
+                        self._set_notice("Sent text to Apple TV")
+                    await self.broadcast()
+
+                elif op == "kb_backspace":
+                    cur = await self.atv.keyboard.text_get()
+                    cur = cur or self.kb_text or ""
+                    nxt = cur[:-1] if len(cur) > 0 else ""
+                    await self.atv.keyboard.text_set(nxt)
+                    self.kb_text = nxt
+                    await self.broadcast()
+
+                elif op == "kb_append":
+                    text = str(msg.get("text", ""))
+                    await self.atv.keyboard.text_append(text)
+                    await self._sync_kb_text()
+
+                elif op == "kb_clear":
+                    await self.atv.keyboard.text_clear()
+                    self.kb_text = ""
+                    self._set_notice("Cleared TV text field")
+                    await self.broadcast()
+
+                elif op == "kb_get":
+                    await self._sync_kb_text()
+
+                elif op == "kb_submit":
+                    text = str(msg.get("text", ""))
+                    if text != "":
+                        await self.atv.keyboard.text_set(text)
+                        self.kb_text = text
+                        await asyncio.sleep(0.12)
+                    await rc.select()
+                    self._set_notice("Submitted to Apple TV")
+                    await self.broadcast()
+
+                elif op == "launch_app":
+                    bid = str(msg.get("id", ""))
+                    if bid:
+                        await self.atv.apps.launch_app(bid)
+                        self._set_notice(f"Launching {msg.get('name', bid)}")
+                        await self.broadcast()
+
+                elif op == "refresh_apps":
+                    await self._refresh_secondary_data()
+
+                elif op == "switch_account":
+                    aid = str(msg.get("id", ""))
+                    if aid:
+                        await self.atv.user_accounts.switch_account(aid)
+                        self._set_notice(f"Switched profile to {msg.get('name', aid)}")
+                        await self.broadcast()
+
+                elif op == "set_output":
+                    oid = str(msg.get("id", ""))
+                    if oid:
+                        await self.atv.audio.set_output_devices(oid)
+                        self._set_notice(f"Audio output: {msg.get('name', oid)}")
+                        await self.broadcast()
+
+                elif op == "add_output":
+                    oid = str(msg.get("id", ""))
+                    if oid:
+                        await self.atv.audio.add_output_devices(oid)
+                        await self.broadcast()
+
+                elif op == "remove_output":
+                    oid = str(msg.get("id", ""))
+                    if oid:
+                        await self.atv.audio.remove_output_devices(oid)
+                        await self.broadcast()
+
+            except Exception as exc:
+                self._set_error(str(exc)[:140])
+                await self.broadcast()
+
+        async def ws_handler(self, request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse(heartbeat=20.0)
+            await ws.prepare(request)
+            self.clients.add(ws)
+            try:
+                await ws.send_str(json.dumps(self.snapshot()))
+                async for raw in ws:
+                    if raw.type == web.WSMsgType.TEXT:
+                        try:
+                            data = json.loads(raw.data)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(data, dict):
+                            self.loop.create_task(self.handle_message(data))
+                    elif raw.type in (web.WSMsgType.ERROR, web.WSMsgType.CLOSE):
+                        break
+            finally:
+                self.clients.discard(ws)
+            return ws
+
+
+    def _kill_stale_instance() -> None:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if PID_FILE.exists():
+            try:
+                old_pid = int(PID_FILE.read_text().strip())
+                if old_pid != os.getpid():
+                    cmdline = Path(f"/proc/{old_pid}/cmdline").read_text(errors="ignore")
+                    if "bridge.py" in cmdline:
+                        os.kill(old_pid, signal.SIGTERM)
+                        time.sleep(0.25)
+            except Exception:
+                pass
+        try:
+            PID_FILE.write_text(str(os.getpid()))
+        except OSError:
+            pass
+
+
+    async def _watch_parent_pipe(stop_event: asyncio.Event) -> None:
+        # Exit cleanly if the launching stream closes stdin or stdout breaks.# 
+        if sys.stdin.isatty():
+            return
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        try:
+            await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+            while not stop_event.is_set():
+                chunk = await reader.read(64)
+                if not chunk:
+                    stop_event.set()
+                    break
+        except Exception:
+            pass
+
+
+    async def main() -> None:
+        _kill_stale_instance()
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+
+        bridge = Bridge(loop)
+        await bridge.init_storage()
+
+        app = web.Application()
+        app.router.add_get("/ws", bridge.ws_handler)
+        app.router.add_get("/health", lambda _: web.json_response({"ok": True, "connected": bridge.atv is not None}))
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, HOST, PORT, reuse_address=True)
+        await site.start()
+
+        # Tell OWL stream source that the local WebSocket server is live
+        sys.stdout.write(json.dumps({"ready": True, "port": PORT}) + "\n")
+        sys.stdout.flush()
+
+        # Kick off initial discovery in the background
+        scan_task = loop.create_task(bridge.scan(auto_connect=True))
+
+        await stop_event.wait()
+
+        scan_task.cancel()
+        await bridge.cancel_pair(silent=True)
+        await bridge.disconnect()
+        await runner.cleanup()
+        try:
+            if PID_FILE.exists() and PID_FILE.read_text().strip() == str(os.getpid()):
+                PID_FILE.unlink()
+        except OSError:
+            pass
+
+
+    if __name__ == "__main__":
+        try:
+            asyncio.run(main())
+        except KeyboardInterrupt:
+            pass
+    ATV_BRIDGE_EOF
+    if [ ! -f "$DIR/.deps-v1" ] || [ ! -x "$DIR/.venv/bin/python" ]; then
+      printf '%s\n' '{"ready":false,"bootstrapping":true,"step":"First-time setup: installing pyatv (~15s)…"}'
+      if uv venv --python 3.12 "$DIR/.venv" >/dev/null 2>&1 && uv pip install --python "$DIR/.venv/bin/python" "pyatv==0.18.0" "srptools<2.0" >/dev/null 2>&1; then
+        touch "$DIR/.deps-v1"
+      else
+        printf '%s\n' '{"ready":false,"bootstrapping":false,"boot_err":"Setup failed — check internet connection and reopen"}'
+        sleep 3600
+        exit 1
+      fi
+    fi
+    exec "$DIR/.venv/bin/python" "$DIR/bridge.py"
+  """) json
+  source link = ws(srv != null && srv.ready == true ? "ws://127.0.0.1:47392/ws" : null) json status
+
+  state tv = null
+  state lastId = "" persist
+  state tab = "remote"
+  state padMode = "touch" persist
+  state padDown = false
+  state thumbX = 0
+  state thumbY = 0
+  state trailX = 0
+  state trailY = 0
+  state anchorX = 0
+  state anchorY = 0
+  state padMoved = false
+  state padHoldTime = 0
+  state padHoldFired = false
+  state thumbAlpha = 0
+  state rippleX = 0
+  state rippleY = 0
+  state rippleT = 0
+  state rippleStrong = false
+  state swipeDir = ""
+  state swipeT = 0
+  state livePos = 0
+  state kbDraft = ""
+  state liveType = false persist
+  state appQuery = ""
+  state manualIp = ""
+  state pinInput = ""
+  state clip = ""
+  state dismissedNotice = ""
+
+  when link.open {
+    send(link, {op: "init", last_id: lastId})
+  }
+
+  on link each {
+    if value != null && value.type == "state" {
+      let wasFocused = tv != null && tv.kb_focused == true
+      let wasPairing = tv != null && tv.pairing != null && tv.pairing.active == true
+      let prevNotice = tv != null ? (tv.notice ?? "") : ""
+      let prevErr = tv != null ? (tv.error ?? "") : ""
+      tv = value
+      if value.connected == true && value.device_id != "" {
+        lastId = value.device_id
+      }
+      if value.playing != null {
+        livePos = value.playing.position ?? 0
+      }
+      if value.kb_focused == true && !wasFocused {
+        kbDraft = value.kb_text ?? ""
+        haptic("medium")
+      }
+      if value.pairing != null && value.pairing.active == true && !wasPairing {
+        tab = "devices"
+        pinInput = ""
+      }
+      if (value.notice ?? "") != prevNotice || (value.error ?? "") != prevErr {
+        dismissedNotice = ""
+      }
+    }
+  }
+
+  every 1s {
+    if tv != null && tv.connected == true && tv.playing != null && tv.playing.state == "Playing" && (tv.playing.total_time ?? 0) > 0 {
+      livePos = min(livePos + 1, tv.playing.total_time)
+    }
+  }
+
+  every frame {
+    if padDown || thumbAlpha > 0.01 || rippleT > 0.01 || swipeT > 0.01 {
+      let follow = min(1, dt * 15)
+      trailX = lerp(trailX, thumbX, follow)
+      trailY = lerp(trailY, thumbY, follow)
+      if padDown {
+        thumbAlpha = min(1, thumbAlpha + dt * 10)
+        if !padMoved && !padHoldFired {
+          padHoldTime = padHoldTime + dt
+          if padHoldTime >= 0.48 {
+            padHoldFired = true
+            rippleX = thumbX
+            rippleY = thumbY
+            rippleT = 1
+            rippleStrong = true
+            haptic("strong")
+            send(link, {op: "cmd", name: "select", action: "hold"})
+          }
+        }
+      } else {
+        thumbAlpha = max(0, thumbAlpha - dt * 4.5)
+      }
+      if rippleT > 0 { rippleT = max(0, rippleT - dt * 2.6) }
+      if swipeT > 0 { swipeT = max(0, swipeT - dt * 4.2) }
+    }
+  }
+
+  let bootstrapping = srv != null && srv.bootstrapping == true
+  let bootErr = srv != null && srv.boot_err != null ? srv.boot_err : ""
+  let connected = tv != null && tv.connected == true
+  let connecting = tv != null && tv.connecting == true
+  let scanning = tv != null && tv.scanning == true
+  let pairing = tv != null ? tv.pairing : null
+  let pairingActive = pairing != null && pairing.active == true
+  let play = tv != null ? tv.playing : null
+  let isPlaying = play != null && play.state == "Playing"
+  let playTotal = play != null ? (play.total_time ?? 0) : 0
+  let feat = tv != null ? tv.features : null
+  let devices = tv != null && tv.devices != null ? tv.devices : []
+  let allApps = tv != null && tv.apps != null ? tv.apps : []
+  let filteredApps = trim(appQuery) == "" ? allApps : filter(allApps, a => contains(lower(a.name), lower(trim(appQuery))))
+  let accounts = tv != null && tv.accounts != null ? tv.accounts : []
+  let outputs = tv != null && tv.outputs != null ? tv.outputs : []
+  let kbFocused = tv != null && tv.kb_focused == true
+  let powerState = tv != null ? (tv.power ?? "Unknown") : "Unknown"
+  let volLevel = tv != null ? tv.volume : null
+  let volSlider = tv != null && tv.volume_supported == true && volLevel != null
+  let isMuted = tv != null && tv.muted == true
+
+  let devName = bootstrapping ? "First-time setup…" : connected ? (tv.device_name || "Apple TV") : connecting ? "Connecting…" : scanning ? "Scanning…" : (len(devices) > 0 ? "Tap to pair / connect" : "Select Apple TV")
+  let mediaTitle = bootstrapping ? "Setting up pyatv" : play != null && play.title != "" ? play.title : (play != null && play.app_name != "" ? play.app_name : (connected ? "Apple TV Ready" : "Not Connected"))
+  let epTag = play != null && play.season != null && play.episode != null ? "S${play.season}E${play.episode}" : ""
+  let mediaSub = bootstrapping ? "Installing Python bridge once (~15s)…" : play != null && play.series != "" ? (epTag != "" ? "${play.series} · ${epTag}" : play.series) : (play != null && play.artist != "" ? (play.album != "" ? "${play.artist} · ${play.album}" : play.artist) : (play != null && play.app_name != "" && play.title != "" ? play.app_name : (connected ? (tv.device_model || tv.device_ip) : "Tap Setup to pair your Apple TV")))
+
+  let rawBanner = bootErr != "" ? bootErr : (tv != null && tv.error != "" ? tv.error : (tv != null && tv.notice != "" ? tv.notice : ""))
+  let bannerIsErr = bootErr != "" || (tv != null && tv.error != "")
+  let showBanner = rawBanner != "" && rawBanner != dismissedNotice
+
+  let wide = screenWidth ?? 400
+  let padSize = min(wide - 56, 208)
+
+  component MiniPill(label, sub = "", tint = foreground, bg = surface, h = 44) {
+    Column {
+      fill: width
+      height: h
+      align: center
+      justify: center
+      gap: 1
+      background: bg
+      radius: 10 * corners
+      border: 1
+      borderColor: alpha(border, 0.75)
+      Text { text: label; fontSize: 13; bold: true; color: tint; align: center; maxLines: 1 }
+      if sub != "" {
+        Text { text: sub; fontSize: 9; color: muted; align: center; maxLines: 1 }
+      }
+    }
+  }
+
+  Column {
+    fill: true
+    background: background
+    padding: [14, 10, 14, 0]
+    gap: 10
+
+    // ── Top Bar: Power · Device Picker · Keyboard Quick Jump ──
+    Row {
+      fill: width
+      align: center
+      gap: 8
+
+      Box {
+        size: 40
+        radius: 20 * corners
+        background: powerState == "On" ? alpha(green, 0.16) : powerState == "Off" ? alpha(red, 0.18) : surface
+        border: 1
+        borderColor: powerState == "On" ? alpha(green, 0.6) : powerState == "Off" ? alpha(red, 0.6) : border
+        align: center
+        onTap: {
+          haptic("medium")
+          if connected || lastId != "" || any(devices, d => d.paired_any == true) {
+            send(link, {op: "cmd", name: "power_toggle", id: lastId})
+          } else {
+            tab = "devices"
+          }
+        }
+        onLongPress: {
+          haptic("strong")
+          if connected || lastId != "" || any(devices, d => d.paired_any == true) {
+            send(link, {op: "cmd", name: powerState == "On" ? "power_off" : "power_on", id: lastId})
+          } else {
+            tab = "devices"
+          }
+        }
+        Text { text: "⏻"; fontSize: 18; bold: true; align: center; color: powerState == "On" ? green : powerState == "Off" ? red : muted }
+      }
+
+      Row {
+        weight: 1
+        height: 40
+        padding: [12, 0]
+        gap: 8
+        align: center
+        justify: center
+        background: surface
+        radius: 20 * corners
+        border: 1
+        borderColor: connected ? alpha(accent, 0.55) : border
+        onTap: { haptic("light"); tab = tab == "devices" ? "remote" : "devices" }
+        Box {
+          size: 8
+          radius: 4
+          background: connected ? green : (connecting || scanning || bootstrapping) ? yellow : red
+        }
+        Text {
+          text: devName
+          fontSize: 14
+          bold: true
+          color: connected ? foreground : muted
+          maxLines: 1
+        }
+        Text { text: "▾"; fontSize: 11; color: muted }
+      }
+
+      Box {
+        size: 40
+        radius: 20 * corners
+        background: kbFocused ? alpha(accent, 0.22) : (tab == "keyboard" ? alpha(accent, 0.15) : surface)
+        border: 1
+        borderColor: kbFocused || tab == "keyboard" ? accent : border
+        align: center
+        onTap: {
+          haptic("light")
+          tab = tab == "keyboard" ? "remote" : "keyboard"
+          if connected { send(link, {op: "kb_get"}) }
+        }
+        Text { text: "⌨"; fontSize: 18; align: center; color: kbFocused || tab == "keyboard" ? accent : foreground }
+        Box {
+          visible: kbFocused
+          align: topEnd
+          size: 40
+          padding: 6
+          Box { size: 7; radius: 4; background: accent }
+        }
+      }
+    }
+
+    // ── Contextual Banner ──
+    if kbFocused && tab != "keyboard" {
+      Row {
+        fill: width
+        padding: [12, 7]
+        gap: 8
+        align: center
+        background: alpha(accent, 0.16)
+        border: 1
+        borderColor: alpha(accent, 0.6)
+        radius: 10 * corners
+        onTap: { haptic("light"); tab = "keyboard"; send(link, {op: "kb_get"}) }
+        Box { size: 7; radius: 4; background: accent }
+        Text { text: "TV text field active — tap to type"; fontSize: 12; bold: true; color: accent; weight: 1; maxLines: 1 }
+        Text { text: "Open ›"; fontSize: 12; color: accent }
+      }
+    } else if showBanner {
+      Row {
+        fill: width
+        padding: [12, 6]
+        gap: 8
+        align: center
+        background: bannerIsErr ? alpha(red, 0.16) : alpha(surface, 0.9)
+        border: 1
+        borderColor: bannerIsErr ? alpha(red, 0.5) : border
+        radius: 10 * corners
+        onTap: dismissedNotice = rawBanner
+        Text { text: rawBanner; fontSize: 12; color: bannerIsErr ? red : foreground; weight: 1; maxLines: 2 }
+        Text { text: "✕"; fontSize: 11; color: muted }
+      }
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // TAB 1: MAIN REMOTE
+    // ════════════════════════════════════════════════════════════════
+    if tab == "remote" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 10
+        scroll: true
+
+        // ── Now Playing Card ──
+        Column {
+          fill: width
+          padding: [12, 10]
+          gap: 8
+          background: surface
+          radius: 14 * corners
+          border: 1
+          borderColor: alpha(border, 0.8)
+
+          Row {
+            fill: width
+            align: center
+            gap: 10
+
+            Box {
+              size: 44
+              radius: 8 * corners
+              clip: true
+              align: center
+              background: alpha(background, 0.7)
+              border: 1
+              borderColor: alpha(border, 0.6)
+              if play != null && play.artwork != "" {
+                Image { src: play.artwork; fit: cover; fill: true }
+              } else {
+                Canvas {
+                  rect(0, 0, width, height, fill: linear(0, 0, width, height, [alpha(accent, 0.25), alpha(surface, 0.9)]))
+                  text(isPlaying ? "▶" : "TV", width / 2, height / 2, size: 15, bold: true, align: center, color: accent)
+                }
+              }
+            }
+
+            Column {
+              weight: 1
+              gap: 2
+              Text { text: mediaTitle; fontSize: 14; bold: true; color: foreground; maxLines: 1 }
+              Text { text: mediaSub; fontSize: 11; color: muted; maxLines: 1 }
+            }
+
+            if connected && play != null && play.can_repeat == true {
+              Row {
+                padding: [8, 5]
+                radius: 8 * corners
+                background: play.repeat != "Off" ? alpha(accent, 0.2) : alpha(background, 0.5)
+                align: center
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "repeat_cycle"}) }
+                Text { text: play.repeat == "Track" ? "↻1" : "↻"; fontSize: 13; color: play.repeat != "Off" ? accent : muted }
+              }
+            }
+            if connected && play != null && play.can_shuffle == true {
+              Row {
+                padding: [8, 5]
+                radius: 8 * corners
+                background: play.shuffle != "Off" ? alpha(accent, 0.2) : alpha(background, 0.5)
+                align: center
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "shuffle_cycle"}) }
+                Text { text: "⇄"; fontSize: 13; color: play.shuffle != "Off" ? accent : muted }
+              }
+            }
+            if !connected && !bootstrapping {
+              Row {
+                padding: [10, 6]
+                radius: 8 * corners
+                background: alpha(accent, 0.18)
+                border: 1
+                borderColor: accent
+                align: center
+                onTap: { haptic("light"); tab = "devices" }
+                Text { text: "Setup"; fontSize: 12; bold: true; color: accent }
+              }
+            }
+          }
+
+          if connected && playTotal > 0 {
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Text { text: fmtTime(livePos, playTotal >= 3600 ? "H:mm:ss" : "m:ss", "UTC"); fontSize: 10; font: mono; color: muted }
+              Slider {
+                weight: 1
+                height: 24
+                value: livePos
+                min: 0
+                max: playTotal
+                color: accent
+                track: alpha(border, 0.8)
+                onChange: {
+                  livePos = round(value)
+                  send(link, {op: "seek", position: round(value)})
+                }
+              }
+              Text { text: fmtTime(playTotal, playTotal >= 3600 ? "H:mm:ss" : "m:ss", "UTC"); fontSize: 10; font: mono; color: muted }
+            }
+          }
+        }
+
+        // ── Touchpad / D-Pad Card ──
+        Column {
+          fill: width
+          padding: [12, 10]
+          gap: 10
+          background: surface
+          radius: 18 * corners
+          border: 1
+          borderColor: alpha(border, 0.85)
+          align: center
+
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Text {
+              text: padMode == "touch" ? "TOUCHPAD" : "D-PAD"
+              fontSize: 10
+              bold: true
+              color: muted
+              weight: 1
+              maxLines: 1
+            }
+            Row {
+              gap: 2
+              padding: 2
+              background: background
+              radius: 8 * corners
+              border: 1
+              borderColor: alpha(border, 0.7)
+              Row {
+                padding: [9, 4]
+                radius: 6 * corners
+                background: padMode == "dpad" ? alpha(accent, 0.22) : transparent
+                align: center
+                onTap: { haptic("light"); padMode = "dpad" }
+                Text { text: "D-Pad"; fontSize: 11; bold: padMode == "dpad"; color: padMode == "dpad" ? accent : muted }
+              }
+              Row {
+                padding: [9, 4]
+                radius: 6 * corners
+                background: padMode == "touch" ? alpha(accent, 0.22) : transparent
+                align: center
+                onTap: { haptic("light"); padMode = "touch" }
+                Text { text: "Touch"; fontSize: 11; bold: padMode == "touch"; color: padMode == "touch" ? accent : muted }
+              }
+            }
+          }
+
+          if padMode == "dpad" {
+            Column {
+              width: padSize
+              height: padSize
+              gap: 6
+              align: center
+              justify: center
+
+              Box {
+                width: 96
+                height: 52
+                radius: 14 * corners
+                background: background
+                border: 1
+                borderColor: alpha(border, 0.85)
+                align: center
+                repeats: true
+                onPress: { haptic("light"); send(link, {op: "cmd", name: "up"}) }
+                Text { text: "▲"; fontSize: 18; align: center; color: foreground }
+              }
+
+              Row {
+                fill: width
+                gap: 6
+                align: center
+                justify: center
+
+                Box {
+                  weight: 1
+                  height: 78
+                  radius: 14 * corners
+                  background: background
+                  border: 1
+                  borderColor: alpha(border, 0.85)
+                  align: center
+                  repeats: true
+                  onPress: { haptic("light"); send(link, {op: "cmd", name: "left"}) }
+                  Text { text: "◀"; fontSize: 18; align: center; color: foreground }
+                }
+
+                Box {
+                  size: 82
+                  radius: 41 * corners
+                  background: radial(0.5, 0.35, 0.8, [alpha(accent, 0.32), alpha(accent, 0.14)])
+                  border: 2
+                  borderColor: accent
+                  align: center
+                  onTap: { haptic("medium"); send(link, {op: "cmd", name: "select", action: "single"}) }
+                  onLongPress: { haptic("strong"); send(link, {op: "cmd", name: "select", action: "hold"}) }
+                  Column {
+                    align: center
+                    gap: 0
+                    Text { text: "OK"; fontSize: 16; bold: true; color: foreground; align: center }
+                    Text { text: "hold"; fontSize: 9; color: muted; align: center }
+                  }
+                }
+
+                Box {
+                  weight: 1
+                  height: 78
+                  radius: 14 * corners
+                  background: background
+                  border: 1
+                  borderColor: alpha(border, 0.85)
+                  align: center
+                  repeats: true
+                  onPress: { haptic("light"); send(link, {op: "cmd", name: "right"}) }
+                  Text { text: "▶"; fontSize: 18; align: center; color: foreground }
+                }
+              }
+
+              Box {
+                width: 96
+                height: 52
+                radius: 14 * corners
+                background: background
+                border: 1
+                borderColor: alpha(border, 0.85)
+                align: center
+                repeats: true
+                onPress: { haptic("light"); send(link, {op: "cmd", name: "down"}) }
+                Text { text: "▼"; fontSize: 18; align: center; color: foreground }
+              }
+            }
+          } else {
+            Box {
+              fill: width
+              height: padSize
+              radius: 18 * corners
+              clip: true
+              background: radial(0.5, 0.5, 0.85, [alpha(accent, 0.1), background])
+              border: 1
+              borderColor: padDown ? accent : alpha(accent, 0.45)
+              align: center
+              onTouch: {
+                let f = first(touches)
+                if f != null {
+                  if !padDown {
+                    padDown = true
+                    thumbX = f.x
+                    thumbY = f.y
+                    trailX = f.x
+                    trailY = f.y
+                    anchorX = f.x
+                    anchorY = f.y
+                    padMoved = false
+                    padHoldTime = 0
+                    padHoldFired = false
+                    thumbAlpha = 1
+                  } else {
+                    thumbX = f.x
+                    thumbY = f.y
+                    let sdx = f.x - f.startX
+                    let sdy = f.y - f.startY
+                    if abs(sdx) > 14 || abs(sdy) > 14 { padMoved = true }
+                    let ddx = f.x - anchorX
+                    let ddy = f.y - anchorY
+                    if abs(ddx) >= 42 || abs(ddy) >= 42 {
+                      padMoved = true
+                      haptic("light")
+                      if abs(ddx) >= abs(ddy) {
+                        let dir = ddx > 0 ? "right" : "left"
+                        swipeDir = dir
+                        swipeT = 1
+                        send(link, {op: "cmd", name: dir})
+                      } else {
+                        let dir = ddy > 0 ? "down" : "up"
+                        swipeDir = dir
+                        swipeT = 1
+                        send(link, {op: "cmd", name: dir})
+                      }
+                      anchorX = f.x
+                      anchorY = f.y
+                    }
+                  }
+                } else {
+                  if padDown && !padMoved && !padHoldFired {
+                    rippleX = thumbX
+                    rippleY = thumbY
+                    rippleT = 1
+                    rippleStrong = false
+                    haptic("medium")
+                    send(link, {op: "cmd", name: "select", action: "single"})
+                  }
+                  padDown = false
+                  padHoldTime = 0
+                  padHoldFired = false
+                }
+              }
+              Canvas {
+                let cx = width / 2
+                let cy = height / 2
+                let r = min(width, height) * 0.34
+
+                circle(cx, cy, r, stroke: alpha(border, 0.55), width: 1.5)
+                circle(cx, cy, 3.5, fill: alpha(accent, 0.45))
+                circle(cx, 18, swipeDir == "up" && swipeT > 0.01 ? 3 + swipeT * 3 : 2.5, fill: swipeDir == "up" && swipeT > 0.01 ? accent : alpha(muted, 0.5))
+                circle(cx, height - 18, swipeDir == "down" && swipeT > 0.01 ? 3 + swipeT * 3 : 2.5, fill: swipeDir == "down" && swipeT > 0.01 ? accent : alpha(muted, 0.5))
+                circle(18, cy, swipeDir == "left" && swipeT > 0.01 ? 3 + swipeT * 3 : 2.5, fill: swipeDir == "left" && swipeT > 0.01 ? accent : alpha(muted, 0.5))
+                circle(width - 18, cy, swipeDir == "right" && swipeT > 0.01 ? 3 + swipeT * 3 : 2.5, fill: swipeDir == "right" && swipeT > 0.01 ? accent : alpha(muted, 0.5))
+
+                if swipeT > 0.01 {
+                  let ex = swipeDir == "left" ? 10 : swipeDir == "right" ? width - 10 : cx
+                  let ey = swipeDir == "up" ? 10 : swipeDir == "down" ? height - 10 : cy
+                  circle(ex, ey, 42, fill: radial(ex, ey, 42, [alpha(accent, 0.42 * swipeT), transparent]))
+                }
+
+                if thumbAlpha > 0.01 {
+                  circle(trailX, trailY, 52, fill: radial(trailX, trailY, 52, [alpha(accent, 0.24 * thumbAlpha), transparent]))
+                  circle(thumbX, thumbY, 44, fill: radial(thumbX, thumbY, 44, [alpha(accent, 0.42 * thumbAlpha), alpha(accent, 0.1 * thumbAlpha), transparent]))
+                  if dist([thumbX - trailX, thumbY - trailY]) > 3 {
+                    line(trailX, trailY, thumbX, thumbY, stroke: alpha(accent, 0.45 * thumbAlpha), width: 3, cap: round)
+                  }
+                  circle(thumbX, thumbY, 17, stroke: alpha(accent, 0.7 * thumbAlpha), width: 1.5)
+                  circle(thumbX, thumbY, 4.5, fill: alpha(foreground, 0.9 * thumbAlpha))
+
+                  if padDown && !padMoved && !padHoldFired && padHoldTime > 0.08 {
+                    let hp = clamp((padHoldTime - 0.08) / 0.4, 0, 1)
+                    arc(thumbX, thumbY, 24, 0, hp * 360, stroke: accent, width: 2.5, cap: round)
+                  }
+                }
+
+                if rippleT > 0.01 {
+                  let p = 1 - rippleT
+                  let ease = 1 - (1 - p) * (1 - p)
+                  let maxR = rippleStrong ? 74 : 56
+                  let rr = 12 + ease * maxR
+                  circle(rippleX, rippleY, rr, fill: radial(rippleX, rippleY, rr, [alpha(accent, 0.3 * rippleT), transparent]))
+                  circle(rippleX, rippleY, rr, stroke: alpha(accent, 0.85 * rippleT), width: 2.2 * rippleT + 0.8)
+                  if rippleStrong {
+                    let r2 = 8 + ease * 42
+                    circle(rippleX, rippleY, r2, stroke: alpha(foreground, 0.75 * rippleT), width: 1.8 * rippleT + 0.5)
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // ── Core Siri Remote Row ──
+        Row {
+          fill: width
+          gap: 8
+
+          Box {
+            weight: 1
+            onTap: { haptic("light"); send(link, {op: "cmd", name: "menu", action: "single"}) }
+            onLongPress: { haptic("medium"); send(link, {op: "cmd", name: "top_menu"}) }
+            MiniPill { label: "‹ Back"; sub: "hold: home"; h: 52 }
+          }
+
+          Box {
+            weight: 1
+            onTap: { haptic("light"); send(link, {op: "cmd", name: "home", action: "single"}) }
+            onLongPress: { haptic("medium"); send(link, {op: "cmd", name: "control_center"}) }
+            MiniPill { label: "⌂ TV"; sub: "hold: ctrl"; h: 52 }
+          }
+
+          Box {
+            weight: 1
+            onTap: { haptic("medium"); send(link, {op: "cmd", name: "play_pause"}) }
+            onLongPress: { haptic("strong"); send(link, {op: "cmd", name: "stop"}) }
+            MiniPill {
+              label: isPlaying ? "❚❚ Pause" : "▶ Play"
+              sub: "hold: stop"
+              tint: accent
+              bg: alpha(accent, 0.16)
+              h: 52
+            }
+          }
+        }
+
+        // ── Volume Rocker + Media & System Deck ──
+        Row {
+          fill: width
+          gap: 8
+          align: top
+
+          Column {
+            width: 82
+            padding: 4
+            gap: 4
+            background: surface
+            radius: 14 * corners
+            border: 1
+            borderColor: alpha(border, 0.8)
+            align: center
+
+            Box {
+              fill: width
+              height: 44
+              radius: 10 * corners
+              background: background
+              align: center
+              repeats: true
+              onPress: { haptic("light"); send(link, {op: "cmd", name: "vol_up"}) }
+              Text { text: "+"; fontSize: 22; bold: true; align: center; color: foreground }
+            }
+
+            Box {
+              fill: width
+              height: 36
+              radius: 8 * corners
+              background: isMuted ? alpha(red, 0.2) : transparent
+              align: center
+              onTap: { haptic("light"); send(link, {op: "mute_toggle"}) }
+              Column {
+                align: center
+                gap: 0
+                Text {
+                  text: isMuted ? "MUTE" : (volLevel != null ? "${round(volLevel)}%" : "VOL")
+                  fontSize: 11
+                  bold: true
+                  color: isMuted ? red : accent
+                  align: center
+                }
+                Text { text: "tap mute"; fontSize: 8; color: muted; align: center }
+              }
+            }
+
+            Box {
+              fill: width
+              height: 44
+              radius: 10 * corners
+              background: background
+              align: center
+              repeats: true
+              onPress: { haptic("light"); send(link, {op: "cmd", name: "vol_down"}) }
+              Text { text: "−"; fontSize: 22; bold: true; align: center; color: foreground }
+            }
+          }
+
+          Column {
+            weight: 1
+            gap: 6
+
+            Row {
+              fill: width
+              gap: 6
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "previous"}) }
+                MiniPill { label: "⏮"; sub: "prev"; h: 44 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "skip_backward", seconds: 10}) }
+                MiniPill { label: "↺ 10s"; h: 44 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "skip_forward", seconds: 10}) }
+                MiniPill { label: "10s ↻"; h: 44 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "next"}) }
+                MiniPill { label: "⏭"; sub: "next"; h: 44 }
+              }
+            }
+
+            Row {
+              fill: width
+              gap: 6
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "home", action: "double"}) }
+                MiniPill { label: "Apps"; sub: "switcher"; h: 44 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "control_center"}) }
+                MiniPill { label: "Ctrl"; sub: "center"; h: 44 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "screensaver"}) }
+                MiniPill { label: "Aerial"; sub: "saver"; h: 44 }
+              }
+            }
+
+            Row {
+              fill: width
+              gap: 6
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "channel_down"}) }
+                MiniPill { label: "Ch −"; h: 42 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "channel_up"}) }
+                MiniPill { label: "Ch +"; h: 42 }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); send(link, {op: "cmd", name: "guide"}) }
+                MiniPill { label: "Guide"; h: 42 }
+              }
+            }
+          }
+        }
+
+        if volSlider {
+          Row {
+            fill: width
+            padding: [12, 8]
+            gap: 10
+            align: center
+            background: surface
+            radius: 12 * corners
+            border: 1
+            borderColor: alpha(border, 0.8)
+            Text { text: "Vol"; fontSize: 12; color: muted }
+            Slider {
+              weight: 1
+              height: 28
+              value: volLevel
+              min: 0
+              max: 100
+              step: 2
+              color: accent
+              track: alpha(border, 0.8)
+              onChange: send(link, {op: "vol_set", level: round(value)})
+            }
+            Text { text: "${round(volLevel)}%"; fontSize: 12; font: mono; color: foreground; width: 38; align: end }
+          }
+        }
+      }
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // TAB 2: KEYBOARD INPUT
+    // ════════════════════════════════════════════════════════════════
+    else if tab == "keyboard" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 10
+        scroll: true
+
+        Row {
+          fill: width
+          padding: [12, 10]
+          gap: 10
+          align: center
+          background: kbFocused ? alpha(green, 0.14) : surface
+          radius: 12 * corners
+          border: 1
+          borderColor: kbFocused ? alpha(green, 0.6) : border
+          Box { size: 9; radius: 5; background: kbFocused ? green : muted }
+          Column {
+            weight: 1
+            gap: 1
+            Text {
+              text: kbFocused ? "Apple TV text field is active" : (connected ? "Open a search or login box on TV" : "Connect to an Apple TV first")
+              fontSize: 13
+              bold: true
+              color: kbFocused ? green : foreground
+              maxLines: 1
+            }
+            if tv != null && tv.kb_text != "" {
+              Text { text: "On TV: ${tv.kb_text}"; fontSize: 11; color: muted; maxLines: 1 }
+            }
+          }
+          Row {
+            padding: [10, 6]
+            radius: 8 * corners
+            background: background
+            border: 1
+            borderColor: border
+            align: center
+            onTap: {
+              haptic("light")
+              send(link, {op: "kb_get"})
+              if tv != null { kbDraft = tv.kb_text ?? "" }
+            }
+            Text { text: "Sync"; fontSize: 12; color: accent }
+          }
+        }
+
+        Column {
+          fill: width
+          padding: 12
+          gap: 10
+          background: surface
+          radius: 14 * corners
+          border: 1
+          borderColor: alpha(accent, 0.5)
+
+          Input {
+            text: kbDraft
+            placeholder: "Type text to send to Apple TV…"
+            focus: tab == "keyboard"
+            fontSize: 16
+            onChange: {
+              kbDraft = value
+              if liveType && connected {
+                send(link, {op: "kb_set", text: value, quiet: true})
+              }
+            }
+            onSubmit: {
+              haptic("medium")
+              kbDraft = value
+              send(link, {op: "kb_submit", text: value})
+            }
+          }
+
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Row {
+              padding: [10, 6]
+              radius: 8 * corners
+              background: liveType ? alpha(accent, 0.2) : background
+              border: 1
+              borderColor: liveType ? accent : border
+              align: center
+              onTap: { haptic("light"); liveType = !liveType }
+              Text { text: liveType ? "● Live type ON" : "○ Live type OFF"; fontSize: 11; bold: liveType; color: liveType ? accent : muted }
+            }
+            Spacer { weight: 1 }
+            Text { text: "${len(kbDraft)} chars"; fontSize: 11; color: muted }
+          }
+        }
+
+        Row {
+          fill: width
+          gap: 8
+          Box {
+            weight: 1
+            onTap: {
+              haptic("medium")
+              send(link, {op: "kb_set", text: kbDraft})
+            }
+            MiniPill { label: "Replace TV"; sub: "set text"; h: 48 }
+          }
+          Box {
+            weight: 1
+            onTap: {
+              haptic("medium")
+              send(link, {op: "kb_submit", text: kbDraft})
+            }
+            MiniPill { label: "Send + OK"; sub: "type & enter"; tint: accent; bg: alpha(accent, 0.16); h: 48 }
+          }
+        }
+
+        Row {
+          fill: width
+          gap: 8
+          Box {
+            weight: 1
+            onTap: {
+              haptic("light")
+              if kbDraft != "" { send(link, {op: "kb_append", text: kbDraft}) }
+            }
+            MiniPill { label: "Append"; h: 44 }
+          }
+          Box {
+            weight: 1
+            onTap: {
+              haptic("medium")
+              clip = paste()
+              let pasted = clip
+              clip = ""
+              if pasted != "" {
+                kbDraft = pasted
+                send(link, {op: "kb_set", text: pasted})
+              }
+            }
+            MiniPill { label: "Paste → TV"; tint: cyan; h: 44 }
+          }
+          Box {
+            weight: 1
+            onTap: {
+              haptic("light")
+              send(link, {op: "kb_backspace"})
+            }
+            MiniPill { label: "⌫ Del"; h: 44 }
+          }
+          Box {
+            weight: 1
+            onTap: {
+              haptic("medium")
+              kbDraft = ""
+              send(link, {op: "kb_clear"})
+            }
+            MiniPill { label: "Clear"; tint: red; h: 44 }
+          }
+        }
+
+        Column {
+          fill: width
+          padding: [12, 10]
+          gap: 8
+          background: surface
+          radius: 14 * corners
+          border: 1
+          borderColor: border
+          Text { text: "QUICK TV NAV"; fontSize: 10; bold: true; color: muted }
+          Row {
+            fill: width
+            gap: 6
+            Box { weight: 1; onTap: { haptic("light"); send(link, {op: "cmd", name: "left"}) }; MiniPill { label: "◀"; bg: background; h: 42 } }
+            Box { weight: 1; onTap: { haptic("light"); send(link, {op: "cmd", name: "down"}) }; MiniPill { label: "▼"; bg: background; h: 42 } }
+            Box { weight: 1; onTap: { haptic("light"); send(link, {op: "cmd", name: "up"}) }; MiniPill { label: "▲"; bg: background; h: 42 } }
+            Box { weight: 1; onTap: { haptic("light"); send(link, {op: "cmd", name: "right"}) }; MiniPill { label: "▶"; bg: background; h: 42 } }
+            Box { weight: 1; onTap: { haptic("medium"); send(link, {op: "cmd", name: "select"}) }; MiniPill { label: "OK"; tint: accent; bg: alpha(accent, 0.16); h: 42 } }
+            Box { weight: 1; onTap: { haptic("light"); send(link, {op: "cmd", name: "menu"}) }; MiniPill { label: "Back"; bg: background; h: 42 } }
+          }
+        }
+      }
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // TAB 3: APPS, PROFILES & AUDIO OUTPUTS
+    // ════════════════════════════════════════════════════════════════
+    else if tab == "apps" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 10
+
+        Row {
+          fill: width
+          gap: 8
+          align: center
+          Box {
+            weight: 1
+            padding: [12, 4]
+            background: surface
+            radius: 10 * corners
+            border: 1
+            borderColor: border
+            Input {
+              text: appQuery
+              placeholder: "Filter Apple TV apps…"
+              underline: false
+              onChange: appQuery = value
+            }
+          }
+          Row {
+            height: 40
+            padding: [14, 0]
+            radius: 10 * corners
+            background: surface
+            border: 1
+            borderColor: border
+            align: center
+            justify: center
+            onTap: { haptic("light"); send(link, {op: "refresh_apps"}) }
+            Text { text: "↻"; fontSize: 16; color: accent }
+          }
+        }
+
+        Column {
+          weight: 1
+          fill: width
+          gap: 10
+          scroll: true
+
+          if len(outputs) > 0 {
+            Column {
+              fill: width
+              padding: [12, 10]
+              gap: 6
+              background: surface
+              radius: 12 * corners
+              border: 1
+              borderColor: border
+              Text { text: "AUDIO OUTPUTS"; fontSize: 10; bold: true; color: muted }
+              for o in outputs key o.id {
+                Row {
+                  fill: width
+                  padding: [10, 8]
+                  gap: 8
+                  align: center
+                  background: background
+                  radius: 8 * corners
+                  onTap: { haptic("light"); send(link, {op: "set_output", id: o.id, name: o.name}) }
+                  Text { text: o.name; fontSize: 13; color: foreground; weight: 1; maxLines: 1 }
+                  Text { text: "${round(o.volume)}%"; fontSize: 11; font: mono; color: accent }
+                }
+              }
+            }
+          }
+
+          if len(accounts) > 0 {
+            Column {
+              fill: width
+              padding: [12, 10]
+              gap: 6
+              background: surface
+              radius: 12 * corners
+              border: 1
+              borderColor: border
+              Text { text: "TV PROFILES"; fontSize: 10; bold: true; color: muted }
+              Flow {
+                fill: width
+                gap: 6
+                for ac in accounts key ac.id {
+                  Row {
+                    padding: [12, 7]
+                    radius: 16 * corners
+                    background: background
+                    border: 1
+                    borderColor: alpha(accent, 0.5)
+                    align: center
+                    onTap: { haptic("medium"); send(link, {op: "switch_account", id: ac.id, name: ac.name}) }
+                    Text { text: ac.name; fontSize: 12; color: foreground }
+                  }
+                }
+              }
+            }
+          }
+
+          if !connected {
+            Column {
+              fill: width
+              padding: 20
+              align: center
+              gap: 10
+              background: surface
+              radius: 14 * corners
+              border: 1
+              borderColor: border
+              Text { text: "Connect to your Apple TV to see apps"; fontSize: 13; color: muted; align: center }
+              Row {
+                padding: [16, 8]
+                radius: 10 * corners
+                background: alpha(accent, 0.18)
+                border: 1
+                borderColor: accent
+                align: center
+                onTap: tab = "devices"
+                Text { text: "Open Devices"; fontSize: 13; bold: true; color: accent }
+              }
+            }
+          } else if len(filteredApps) == 0 {
+            Column {
+              fill: width
+              padding: 20
+              align: center
+              gap: 6
+              background: surface
+              radius: 14 * corners
+              border: 1
+              borderColor: border
+              Text { text: len(allApps) == 0 ? "No apps loaded yet — pair Companion protocol for app launching" : "No apps match '${appQuery}'"; fontSize: 13; color: muted; align: center }
+            }
+          } else {
+            Grid {
+              fill: width
+              columns: 2
+              gap: 8
+              for a in filteredApps key a.id {
+                Row {
+                  fill: width
+                  padding: [12, 12]
+                  gap: 8
+                  align: center
+                  background: surface
+                  radius: 12 * corners
+                  border: 1
+                  borderColor: alpha(border, 0.8)
+                  onTap: {
+                    haptic("medium")
+                    send(link, {op: "launch_app", id: a.id, name: a.name})
+                    tab = "remote"
+                  }
+                  Box {
+                    size: 28
+                    radius: 7 * corners
+                    background: alpha(accent, 0.18)
+                    align: center
+                    Text { text: upper(take(a.name, 1)); fontSize: 13; bold: true; align: center; color: accent }
+                  }
+                  Text { text: a.name; fontSize: 13; bold: true; color: foreground; weight: 1; maxLines: 1 }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // TAB 4: DEVICES & IN-APP PAIRING
+    // ════════════════════════════════════════════════════════════════
+    else if tab == "devices" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 10
+        scroll: true
+
+        if pairingActive {
+          Column {
+            fill: width
+            padding: 14
+            gap: 10
+            background: alpha(accent, 0.14)
+            radius: 14 * corners
+            border: 2
+            borderColor: accent
+
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Text { text: "Pairing ${pairing.device_name}"; fontSize: 15; bold: true; color: foreground; weight: 1; maxLines: 1 }
+              Row {
+                padding: [8, 3]
+                radius: 8 * corners
+                background: background
+                align: center
+                Text { text: pairing.protocol; fontSize: 11; bold: true; color: accent }
+              }
+            }
+
+            if pairing.device_provides_pin == true {
+              Text { text: "Look at your TV screen and enter the 4-digit PIN below."; fontSize: 12; color: foreground }
+              Box {
+                fill: width
+                padding: [12, 4]
+                background: background
+                radius: 10 * corners
+                border: 1
+                borderColor: accent
+                Input {
+                  text: pinInput
+                  placeholder: "4-digit PIN (e.g. 4829)"
+                  focus: true
+                  underline: false
+                  fontSize: 20
+                  font: mono
+                  onChange: pinInput = value
+                  onSubmit: {
+                    haptic("medium")
+                    send(link, {op: "pair_pin", pin: value})
+                    pinInput = ""
+                  }
+                }
+              }
+            } else {
+              Text { text: "Enter PIN ${pairing.pin_shown} on your Apple TV, then tap Finish."; fontSize: 13; bold: true; color: accent }
+            }
+
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: {
+                  haptic("medium")
+                  send(link, {op: "pair_pin", pin: pinInput})
+                  pinInput = ""
+                }
+                MiniPill { label: pairing.device_provides_pin == true ? "Submit PIN" : "Finish"; tint: accent; bg: alpha(accent, 0.22); h: 44 }
+              }
+              Box {
+                width: 96
+                onTap: {
+                  haptic("light")
+                  pinInput = ""
+                  send(link, {op: "pair_cancel"})
+                }
+                MiniPill { label: "Cancel"; tint: red; bg: background; h: 44 }
+              }
+            }
+          }
+        }
+
+        Column {
+          fill: width
+          padding: [12, 10]
+          gap: 8
+          background: surface
+          radius: 14 * corners
+          border: 1
+          borderColor: border
+
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Text { text: "APPLE TVs ON WI-FI"; fontSize: 11; bold: true; color: muted; weight: 1 }
+            Row {
+              padding: [12, 6]
+              radius: 8 * corners
+              background: alpha(accent, 0.16)
+              border: 1
+              borderColor: alpha(accent, 0.6)
+              align: center
+              onTap: { haptic("light"); send(link, {op: "scan"}) }
+              Text { text: scanning ? "Scanning…" : "↻ Rescan"; fontSize: 12; bold: true; color: accent }
+            }
+          }
+
+          Row {
+            fill: width
+            gap: 8
+            align: center
+            Box {
+              weight: 1
+              padding: [10, 2]
+              background: background
+              radius: 8 * corners
+              border: 1
+              borderColor: alpha(border, 0.8)
+              Input {
+                text: manualIp
+                placeholder: "Add by IP (e.g. 192.168.1.50)"
+                underline: false
+                fontSize: 13
+                font: mono
+                onChange: manualIp = value
+                onSubmit: {
+                  if trim(value) != "" {
+                    send(link, {op: "scan_ip", ip: trim(value)})
+                    manualIp = ""
+                  }
+                }
+              }
+            }
+            Row {
+              height: 36
+              padding: [12, 0]
+              radius: 8 * corners
+              background: background
+              border: 1
+              borderColor: border
+              align: center
+              justify: center
+              onTap: {
+                haptic("light")
+                if trim(manualIp) != "" {
+                  send(link, {op: "scan_ip", ip: trim(manualIp)})
+                  manualIp = ""
+                }
+              }
+              Text { text: "Probe"; fontSize: 12; bold: true; color: foreground }
+            }
+          }
+        }
+
+        if len(devices) == 0 {
+          Column {
+            fill: width
+            padding: 20
+            align: center
+            gap: 6
+            background: surface
+            radius: 14 * corners
+            border: 1
+            borderColor: border
+            Text { text: bootstrapping ? "Finishing first-time setup…" : scanning ? "Searching local Wi-Fi for Apple TVs…" : "No devices discovered yet"; fontSize: 13; color: muted; align: center }
+          }
+        } else {
+          for d in devices key d.id {
+            let isActive = connected && tv.device_id == d.id
+            Column {
+              fill: width
+              padding: 12
+              gap: 8
+              background: surface
+              radius: 14 * corners
+              border: 1
+              borderColor: isActive ? green : (d.is_atv ? alpha(accent, 0.45) : border)
+
+              Row {
+                fill: width
+                align: center
+                gap: 8
+                Box {
+                  size: 10
+                  radius: 5
+                  background: isActive ? green : (d.paired_any ? accent : muted)
+                }
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text { text: d.name; fontSize: 15; bold: true; color: foreground; maxLines: 1 }
+                  Text { text: "${d.model}${d.os != "" ? " · " + d.os : ""} · ${d.ip}"; fontSize: 11; color: muted; maxLines: 1 }
+                }
+                if isActive {
+                  Row {
+                    padding: [8, 3]
+                    radius: 8 * corners
+                    background: alpha(green, 0.18)
+                    align: center
+                    Text { text: "Active"; fontSize: 10; bold: true; color: green }
+                  }
+                }
+              }
+
+              Flow {
+                fill: width
+                gap: 6
+                if d.has_companion {
+                  Row {
+                    padding: [8, 3]
+                    radius: 6 * corners
+                    background: d.paired_companion ? alpha(green, 0.16) : alpha(yellow, 0.15)
+                    align: center
+                    Text {
+                      text: d.paired_companion ? "✓ Companion" : "○ Companion (remote + kb)"
+                      fontSize: 10
+                      color: d.paired_companion ? green : yellow
+                    }
+                  }
+                }
+                if d.has_airplay {
+                  Row {
+                    padding: [8, 3]
+                    radius: 6 * corners
+                    background: d.paired_airplay ? alpha(green, 0.16) : alpha(yellow, 0.15)
+                    align: center
+                    Text {
+                      text: d.paired_airplay ? "✓ AirPlay" : "○ AirPlay (now playing)"
+                      fontSize: 10
+                      color: d.paired_airplay ? green : yellow
+                    }
+                  }
+                }
+              }
+
+              Row {
+                fill: width
+                gap: 8
+                if !d.paired_any {
+                  Box {
+                    weight: 1
+                    onTap: {
+                      haptic("medium")
+                      send(link, {op: "pair", id: d.id, protocol: "all"})
+                    }
+                    MiniPill { label: "Pair & Connect"; tint: accent; bg: alpha(accent, 0.18); h: 40 }
+                  }
+                } else {
+                  if !isActive {
+                    Box {
+                      weight: 1
+                      onTap: {
+                        haptic("medium")
+                        send(link, {op: "connect", id: d.id})
+                        tab = "remote"
+                      }
+                      MiniPill { label: "Connect"; tint: green; bg: alpha(green, 0.16); h: 40 }
+                    }
+                  } else {
+                    Box {
+                      weight: 1
+                      onTap: { haptic("light"); send(link, {op: "cmd", name: "power_on"}) }
+                      MiniPill { label: "Wake"; bg: background; h: 40 }
+                    }
+                    Box {
+                      weight: 1
+                      onTap: { haptic("light"); send(link, {op: "cmd", name: "power_off"}) }
+                      MiniPill { label: "Sleep"; bg: background; h: 40 }
+                    }
+                    Box {
+                      weight: 1
+                      onTap: { haptic("light"); send(link, {op: "disconnect"}) }
+                      MiniPill { label: "Disconnect"; tint: yellow; bg: background; h: 40 }
+                    }
+                  }
+                  if d.has_companion && !d.paired_companion {
+                    Box {
+                      weight: 1
+                      onTap: { haptic("medium"); send(link, {op: "pair", id: d.id, protocol: "Companion"}) }
+                      MiniPill { label: "Pair Remote"; tint: accent; bg: alpha(accent, 0.16); h: 40 }
+                    }
+                  } else if d.has_airplay && !d.paired_airplay {
+                    Box {
+                      weight: 1
+                      onTap: { haptic("medium"); send(link, {op: "pair", id: d.id, protocol: "AirPlay"}) }
+                      MiniPill { label: "Pair AirPlay"; tint: accent; bg: alpha(accent, 0.16); h: 40 }
+                    }
+                  }
+                  Box {
+                    width: 68
+                    onTap: { haptic("strong"); send(link, {op: "unpair", id: d.id}) }
+                    MiniPill { label: "Forget"; tint: red; bg: background; h: 40 }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if connected && feat != null {
+          Column {
+            fill: width
+            padding: [12, 10]
+            gap: 6
+            background: surface
+            radius: 12 * corners
+            border: 1
+            borderColor: border
+            Text { text: "ACTIVE CAPABILITIES"; fontSize: 10; bold: true; color: muted }
+            Flow {
+              fill: width
+              gap: 6
+              for cap in [
+                {n: "Remote", on: true},
+                {n: "Keyboard", on: feat.keyboard == true},
+                {n: "Apps", on: feat.apps == true},
+                {n: "Volume ±", on: feat.volume_buttons == true},
+                {n: "Vol Slider", on: feat.set_volume == true},
+                {n: "Power", on: feat.power == true},
+                {n: "Seek", on: feat.set_position == true},
+                {n: "Artwork", on: feat.artwork == true},
+                {n: "Touch", on: feat.touch_swipe == true}
+              ] {
+                Row {
+                  padding: [8, 4]
+                  radius: 6 * corners
+                  background: cap.on ? alpha(green, 0.14) : background
+                  border: 1
+                  borderColor: cap.on ? alpha(green, 0.45) : alpha(border, 0.6)
+                  align: center
+                  Text { text: "${cap.on ? "✓" : "·"} ${cap.n}"; fontSize: 10; color: cap.on ? green : muted }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ── Bottom Navigation Bar ──
+    Row {
+      fill: width
+      padding: [4, 6]
+      gap: 6
+      background: surface
+      radius: 14 * corners
+      border: 1
+      borderColor: alpha(border, 0.85)
+
+      for item in [
+        {id: "remote", label: "Remote", glyph: "◎", dot: false},
+        {id: "keyboard", label: "Keyboard", glyph: "⌨", dot: kbFocused},
+        {id: "apps", label: "Apps", glyph: "▦", dot: false},
+        {id: "devices", label: "Devices", glyph: "◉", dot: !connected}
+      ] key item.id {
+        let active = tab == item.id
+        Box {
+          weight: 1
+          height: 44
+          radius: 10 * corners
+          background: active ? alpha(accent, 0.2) : transparent
+          align: center
+          onTap: {
+            haptic("light")
+            tab = item.id
+            if item.id == "keyboard" && connected { send(link, {op: "kb_get"}) }
+            if item.id == "apps" && connected && len(allApps) == 0 { send(link, {op: "refresh_apps"}) }
+          }
+          Row {
+            gap: 5
+            align: center
+            Text { text: item.glyph; fontSize: 14; color: active ? accent : muted }
+            Text { text: item.label; fontSize: 11; bold: active; color: active ? accent : muted; maxLines: 1 }
+            if item.dot {
+              Box { size: 6; radius: 3; background: item.id == "keyboard" ? accent : yellow }
+            }
+          }
+        }
+      }
+    }
+
+    Spacer { height: screenInset + 4 }
+  }
+}
