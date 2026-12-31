@@ -1,8 +1,8 @@
 widget "OwlGuard" {
   size: 6x2
   minSize: 4x2
-  // OwlGuard 1.1.0 by BIGweeed (https://github.com/BIGweeed) · MIT
-  meta { owl: 16; version: "1.1.0"; license: "MIT"; category: "system"; description: "Local checks by @BIGweeed. Review domains, compare code, quarantine files, restore backups and manage trash. First run saves the current files as a baseline." }
+  // OwlGuard 1.2.0 by BIGweeed (https://github.com/BIGweeed) · MIT
+  meta { owl: 16; version: "1.2.0"; license: "MIT"; category: "system"; description: "Local checks by @BIGweeed. Read code, compare versions, inspect domains, quarantine files and recover from archive or trash. First run saves the current files as a baseline." }
   requires { pacman: ["python"] }
   let ru = lang() == "ru"
   let engine = """
@@ -52,25 +52,139 @@ def reference():
         raise ValueError('reference')
     return d
 
+SECRET=re.compile(r'password|token|secret|api.?key|bearer|authorization|private.key|gh[pousr]_|sk-[A-Za-z0-9_-]{16}',re.I)
+ALERT=re.compile('|'.join(RULES.values()),re.I)
+
+def line_sets(old,new):
+    a=old.decode(errors='replace').splitlines(keepends=True)
+    b=new.decode(errors='replace').splitlines(keepends=True)
+    return a,b,difflib.SequenceMatcher(None,a,b).get_opcodes()
+
+def totals(ops):
+    return sum(l-k for op,i,j,k,l in ops if op!='equal'),sum(j-i for op,i,j,k,l in ops if op!='equal')
+
 def preview(old,new):
-    a=old.decode(errors='replace').splitlines()
-    b=new.decode(errors='replace').splitlines()
-    changes=[]
+    a,b,ops=line_sets(old,new)
     flags=set()
-    count=0
-    for op,i,j,k,l in difflib.SequenceMatcher(None,a,b).get_opcodes():
-        if op=='equal': continue
-        for sign,lines,start in [('-',a[i:j],i),('+',b[k:l],k)]:
-            for n,line in enumerate(lines,start+1):
-                count+=1
-                if sign=='+':
-                    flags.update(label for label,pat in RULES.items() if re.search(pat,line,re.I))
-                if len(changes)<10:
-                    if re.search(r'password|token|secret|api.?key|bearer|authorization',line,re.I):
-                        line=('[скрыта потенциально секретная строка]' if ru else '[potential secret hidden]')
-                    changes.append(f'{sign} {n}  '+line.strip()[:145]+('…' if len(line.strip())>145 else ''))
-    if count>10: changes.append((f'Ещё строк: {count-10}' if ru else f'More lines: {count-10}'))
-    return '\n'.join(changes) or ('Изменились байты или окончания строк' if ru else 'Byte or line-ending changes'), ', '.join(sorted(flags))
+    for op,i,j,k,l in ops:
+        if op!='equal':
+            flags.update(label for label,pat in RULES.items() if re.search(pat,''.join(b[k:l]),re.I))
+    return totals(ops),', '.join(sorted(flags))
+
+def stream_lines(a,b,ops,mode):
+    if mode=='old':
+        for i,line in enumerate(a,1): yield ' ',i,line
+        return
+    for op,i,j,k,l in ops:
+        if op=='equal':
+            if mode=='diff' and j-i>6:
+                if i:
+                    for m in range(k,k+3): yield ' ',m+1,b[m]
+                if j<len(a) or l<len(b):
+                    yield '@',0,'⋯'
+                    for m in range(l-3,l): yield ' ',m+1,b[m]
+            else:
+                for m in range(k,l): yield ' ',m+1,b[m]
+            continue
+        if mode=='diff':
+            for m in range(i,j): yield '-',m+1,a[m]
+        for m in range(k,l): yield '+',m+1,b[m]
+
+def version_of(p):
+    with p.open('rb') as f:
+        m=re.search(rb'\bversion:\s*"([\w.\-+]{1,32})"',f.read(16384))
+    return m[1].decode() if m else ''
+
+def archives(live,ref):
+    if not LOG.exists(): return []
+    entries=[]; seen=set()
+    for line in reversed(LOG.read_text().splitlines()):
+        row=json.loads(line)
+        name=row['name']
+        if name!=Path(name).name or name.startswith(".") or Path(name).suffix not in SUFFIX: continue
+        label={'Restored':'Восстановлено','Accepted':'Принято','From archive':'Из архива'}.get(row['label'],row['label'])
+        if label not in ('Восстановлено','Принято','Из архива'): continue
+        h=row['after'] if label=='Восстановлено' else row['before']
+        current=live.get(name)
+        if not h or not re.fullmatch('[a-f0-9]{64}',h) or (name,h) in seen: continue
+        seen.add((name,h))
+        if h in (current,ref.get(name)): continue
+        path=STORE/h
+        intact=digest(path)==h
+        conflict=(BASE/'quarantine'/sha(name.encode())).exists() or current=='!'
+        protected=name in ('owl-guard.py','owl-guard.owl') or (intact and path.read_bytes().startswith(b'widget "OwlGuard" {'))
+        ticket=sha(json.dumps(['archive',name,h,current,ref.get(name)]).encode())
+        entries.append(dict(id=ticket,name=name,ts=row['ts'],hash=h,version=version_of(path) if intact else '',
+            active=version_of(ROOT/name) if current and current!='!' else '',
+            size=path.stat().st_size if intact else 0,readable=intact and current!='!',
+            message=('Копия недоступна или повреждена' if ru else 'Copy unavailable or damaged') if not intact else ('Возврат заблокирован' if ru else 'Restore blocked') if conflict else ('Самозащита · только просмотр' if ru else 'Self-protection · read only') if protected else ''))
+    return entries
+
+def retrieve(item,live):
+    if item['message']: raise ValueError()
+    name=item['name']; p=ROOT/name; old=live.get(name)
+    h=item['hash']; data=(STORE/h).read_bytes()
+    if sha(data)!=h: raise ValueError()
+    if old:
+        original=p.read_bytes()
+        if sha(original)!=old: raise ValueError()
+        save(original)
+        if digest(p)!=old: raise ValueError()
+        write(p,data,p.stat().st_mode & 0o777)
+    else:
+        with p.open('xb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    return record(('Из архива' if ru else 'From archive'),name,old,h)
+
+def read_view(token,mode,page,reveal):
+    if mode not in ('diff','code','old'): raise ValueError()
+    ref=reference()
+    live={p.name:digest(p) for p in ROOT.iterdir() if p.suffix in SUFFIX}
+    archived=False
+    for name in sorted(set(ref)|set(live)):
+        before,after=ref.get(name),live.get(name)
+        if token in (sha(json.dumps([name,before,after]).encode()),sha(json.dumps(['isolate',name,after]).encode())): break
+    else:
+        entry=next((x for x in archives(live,ref) if x['id']==token and x['readable']),None)
+        if not entry: raise ValueError('stale')
+        archived=True
+        name=entry['name'];before=live.get(name);after=entry['hash']
+    def checked(p,h):
+        if not h: return b''
+        if p.is_symlink() or not p.is_file(): raise ValueError()
+        data=p.read_bytes()
+        if sha(data)!=h: raise ValueError()
+        return data
+    old=checked(ROOT/name if archived else STORE/before,before) if before else b''
+    new=checked(STORE/after if archived else ROOT/name,after)
+    a,b,ops=line_sets(old,new)
+    plus,minus=totals(ops)
+    pages=[[]];size=0;hidden=0
+    for sign,n,line in stream_lines(a,b,ops,mode):
+        text=line.rstrip('\r\n').expandtabs(4)
+        alert=sign=='+' and ALERT.search(text)
+        if reveal!='1' and SECRET.search(text):
+            text=('[скрыто]' if ru else '[hidden]');hidden+=1
+        if mode=='diff' and sign in ('+','-'):
+            if line.endswith('\r\n'): text+=' ⟨CRLF⟩'
+            elif not line.endswith('\n'): text+=(' ⟨без переноса⟩' if ru else ' ⟨no newline⟩')
+        style='!' if alert else sign
+        for start in range(0,max(len(text),1),500):
+            chunk=text[start:start+500]
+            prefix=('…' if start else sign)+str(n).rjust(4)+'  '
+            label=prefix+chunk if n else text
+            cost=len(json.dumps(label,ensure_ascii=False).encode())+30
+            if size+cost>52000 or len(pages[-1])>=450:
+                pages.append([]);size=0
+            size+=cost
+            pages[-1].append(dict(s=style,t=label))
+    page=int(page)
+    if not 0<=page<len(pages): raise ValueError()
+    return dict(ok=True,archived=archived,id=token,mode=mode,idx=page,reveal=reveal,name=name,plus=plus,minus=minus,
+                current=bool(after),prior=bool(before),pages=len(pages),rows=pages[page],hidden=hidden,
+                lines=len(a if mode=='old' else b))
 
 STUB='''widget "OwlGuard" {
   size: 2x2
@@ -105,9 +219,10 @@ def quarantine(root,ref,live,action,ticket):
     held=[]; catalog=[]; skip=set(); reserved=set()
     for folder in sorted(vault.iterdir()):
         if not re.fullmatch('[a-f0-9]{64}',folder.name): continue
+        if folder.is_symlink() or (folder/'info.json').is_symlink(): raise ValueError()
         meta=json.loads((folder/'info.json').read_text())
         name=meta['name']
-        if Path(name).name!=name or sha(name.encode())!=folder.name or Path(name).suffix not in SUFFIX: raise ValueError()
+        if Path(name).name!=name or name.startswith('.') or sha(name.encode())!=folder.name or Path(name).suffix not in SUFFIX: raise ValueError()
         reserved.add(name)
         p=root/name
         f=folder/'original'
@@ -198,6 +313,11 @@ def scan(action='',ticket=''):
     ref=reference()
     live={p.name:digest(p) for p in ROOT.iterdir() if p.suffix in SUFFIX}
     bad=[k for k,h in ref.items() if digest(STORE/h)!=h]
+    archive=archives(live,ref)
+    if action=='retrieve':
+        entry=next((x for x in archive if x['id']==ticket),None)
+        if not entry: raise ValueError('stale')
+        return retrieve(entry,live)
     state=quarantine(ROOT,ref,live,action,ticket)
     if isinstance(state,str): return state
     held,catalog,skip=state
@@ -226,7 +346,7 @@ def scan(action='',ticket=''):
                 else: raise ValueError('empty')
                 write(REF,json.dumps(ref,sort_keys=True,indent=2).encode())
                 label=('Принято' if ru else 'Accepted')
-            elif action=='restore' and before:
+            elif action=='restore' and before and not (p.is_symlink() or (after is None and p.exists())):
                 mode=stat.S_IMODE(p.stat().st_mode)&0o777 if after else 0o600
                 write(p,old,mode)
                 label=('Восстановлено' if ru else 'Restored')
@@ -235,11 +355,12 @@ def scan(action='',ticket=''):
                 print(json.dumps(dict(ts=int(time.time()),name=name,label=label,before=before,after=after)),file=f)
             return label+' · '+name
         detail,flags=(('Действия заблокированы. Проверь файл и копию вручную.' if ru else 'Actions blocked. Check the original and backup manually.'),'') if blocked else preview(old,new)
-        changes.append(dict(name=name,kind=kind,id=token,detail=detail,flags=flags,allow=not blocked,restore=bool(before) and not blocked))
+        plus,minus=detail if not blocked else (0,0)
+        changes.append(dict(name=name,kind=kind,id=token,detail=detail if blocked else '',plus=plus,minus=minus,current=bool(after),flags=flags,allow=not blocked,restore=bool(before) and not blocked))
     if action: raise ValueError('stale')
     history=[json.loads(line) for line in LOG.read_text().splitlines()[-5:][::-1]] if LOG.exists() else []
     sig=sha(json.dumps([ref,live,bad,held],sort_keys=True).encode())
-    return dict(ok=True,trash=removed,count=len(live.keys()-skip),held=held,catalog=catalog,copies=len(ref)-len(bad),total=len(ref),changes=changes,history=history,sig=sig,ts=int(time.time()))
+    return dict(ok=True,archive=archive,trash=removed,count=len(live.keys()-skip),held=held,catalog=catalog,copies=len(ref)-len(bad),total=len(ref),changes=changes,history=history,sig=sig,ts=int(time.time()))
 
 if __name__=='__main__':
     os.umask(0o077)
@@ -248,7 +369,8 @@ if __name__=='__main__':
         STORE.mkdir(mode=0o700,exist_ok=True)
         with (BASE/'guard.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            if not REF.exists() and not (BASE/'initialized').exists() and not REF.is_symlink():
+            if any(p.is_symlink() for p in (BASE, STORE, REF, LOG, BASE/'quarantine')): raise ValueError()
+            if not REF.exists() and not (BASE/'initialized').exists():
                 files={}
                 for path in ROOT.iterdir():
                     if path.suffix not in SUFFIX or path.is_symlink() or not path.is_file(): continue
@@ -258,10 +380,10 @@ if __name__=='__main__':
                 if not files: raise ValueError()
                 write(REF,json.dumps(files,sort_keys=True,indent=2).encode())
                 write(BASE/'initialized',b'1')
-            result=scan(*sys.argv[2:])
+            result=read_view(*sys.argv[3:]) if sys.argv[2:3]==['view'] else scan(*sys.argv[2:])
             print(result if isinstance(result,str) else json.dumps(result,ensure_ascii=False))
     except (OSError,ValueError,TypeError,KeyError,AttributeError):
-        print(('Проверь файлы заново. Данные изменились или недоступны.' if ru else 'Check again. Files have changed or are unavailable.') if len(sys.argv)>2 else json.dumps(dict(ok=False,changes=[],sig='error',ts=int(time.time()))))
+        print(('Проверь файлы заново. Данные изменились или недоступны.' if ru else 'Check again. Files have changed or are unavailable.') if len(sys.argv)>2 and sys.argv[2]!="view" else json.dumps(dict(ok=False,changes=[],sig='error',ts=int(time.time()))))
   """
   let tool = "python -I -c " + sh(engine) + " " + sh(lang()) + " "
   source audit = cmd(tool) every 5m json timeout 25s
@@ -277,7 +399,7 @@ if __name__=='__main__':
       notify("OwlGuard", audit.ok == true ? (ru ? "Изменений: ${n}. Открой виджет." : "${n} changes. Open OwlGuard.") : (ru ? "Не удалось проверить файлы" : "File check failed"))
     }
   }
-  onTap: screen()
+  onTap: { reading = ""; legendOpen = false; reveal = false; screen() }
   Column {
     fill: true
     justify: spaceBetween
@@ -293,6 +415,7 @@ if __name__=='__main__':
       Button { text: (ru ? "Проверить" : "Check"); onTap: refresh() }
     }
   }
+  state archiveOpen = false
   state binOpen = false
   state listing = false
   state expanded = ""
@@ -300,17 +423,104 @@ if __name__=='__main__':
   state selected = ""
   state pending = ""
   state result = ""
+  state legendOpen = false
+  state reading = ""
+  state mode = "diff"
+  state chunk = 0
+  state reveal = false
+  state zoom = 12
+  let positiveInk = #65dc9b
+  let negativeInk = #ff868c
+  let warnInk = #ffd166
+  let showSecrets = reveal ? "1" : "0"
+  source book = cmd(reading == "" ? null : tool + "view " + sh(reading) + " " + sh(mode) + " " + sh(chunk) + " " + sh(showSecrets)) every 5m json timeout 20s
+  let ready = book.ok == true && book.id == reading && book.idx == chunk && book.mode == mode && book.reveal == showSecrets
   let focus = (audit.changes ?? []).find(c => c.id == selected)
   on audit {
     if focus == null { selected = ""; pending = "" }
   }
   screen {
     title: "OwlGuard"
+    if reading != "" {
+      Column {
+        fill: true
+        padding: 10
+        gap: 7
+        Row {
+          align: center
+          Button { text: (ru ? "‹ Назад" : "‹ Back"); onTap: { reading = ""; legendOpen = false; reveal = false; chunk = 0 } }
+          Text { text: ready ? book.name : (ru ? "Просмотр кода" : "Code reader"); weight: 1; fontSize: 12; maxLines: 2 }
+        }
+        if ready {
+          Row {
+            gap: 6
+            Button { text: (ru ? "Разница" : "Diff"); color: mode == "diff" ? accent : muted; onTap: { mode = "diff"; chunk = 0 } }
+            if book.current { Button { text: book.archived ? (ru ? "Архив" : "Archive") : (ru ? "Файл" : "File"); color: mode == "code" ? accent : muted; onTap: { mode = "code"; chunk = 0 } } }
+            if book.prior { Button { text: book.archived ? (ru ? "Сейчас" : "Current") : (ru ? "Эталон" : "Baseline"); color: mode == "old" ? accent : muted; onTap: { mode = "old"; chunk = 0 } } }
+          }
+          Row {
+            align: center
+            Text { text: "+${book.plus}"; color: positiveInk; bold: true }
+            Text { text: "−${book.minus}"; color: negativeInk; bold: true }
+            Text { text: legendOpen ? (ru ? "Цвета ▴" : "Colors ▴") : (ru ? "Цвета ▾" : "Colors ▾"); color: muted; fontSize: 12; weight: 1; align: center; padding: [0,8]; onTap: legendOpen = !legendOpen }
+            Button { text: "A−"; onTap: zoom = max(9,zoom-1) }
+            Button { text: "A+"; onTap: zoom = min(19,zoom+1) }
+          }
+          if legendOpen {
+            Column {
+              background: #151b23
+              padding: 9
+              gap: 4
+              radius: 8
+              Text { text: (ru ? "+  Добавленная строка" : "+  Added line"); color: positiveInk; fontSize: 12 }
+              Text { text: (ru ? "−  Удалённая строка" : "−  Removed line"); color: negativeInk; fontSize: 12 }
+              Text { text: (ru ? "⚠  Добавление требует проверки" : "⚠  Check this addition"); color: warnInk; fontSize: 12 }
+              Text { text: (ru ? "   Контекст или исходный код" : "   Context or source code"); color: #e1e7ef; fontSize: 12 }
+              Text { text: (ru ? "⋯  Пропущен неизменённый блок" : "⋯  Unchanged section skipped"); color: #9cafc4; fontSize: 12 }
+            }
+          }
+          if book.hidden > 0 || reveal {
+            Button { text: reveal ? (ru ? "Скрыть секреты" : "Hide secrets") : (ru ? "Показать скрытые строки · ${book.hidden}" : "Show hidden lines · ${book.hidden}"); color: yellow; onTap: { reveal = !reveal; chunk = 0 } }
+          }
+          if len(book.rows) == 0 { Text { text: mode == "diff" ? (ru ? "Различий в строках нет" : "No line differences") : (ru ? "Файл пуст" : "Empty file") } }
+          Column {
+            weight: 1
+            fill: width
+            lazy: true
+            gap: 1
+            for line in book.rows {
+              Text {
+                text: line.s == "!" ? "⚠" + line.t : line.t
+                font: mono
+                fontSize: zoom
+                fill: width
+                color: line.s == "!" ? warnInk : line.s == "+" ? positiveInk : line.s == "-" ? negativeInk : line.s == "@" ? #9cafc4 : #e1e7ef
+                background: line.s == "!" ? #352d18 : line.s == "+" ? #122b23 : line.s == "-" ? #361e25 : #151b23
+                padding: [3,2]
+              }
+            }
+          }
+          if book.pages > 1 {
+            Row {
+              align: center
+              Button { text: "«"; onTap: chunk = 0 }
+              Button { text: "‹"; onTap: chunk = max(0,chunk-1) }
+              Text { text: (ru ? "Часть ${chunk+1} / ${book.pages}" : "Part ${chunk+1} / ${book.pages}"); fontSize: 12; weight: 1; align: center }
+              Button { text: "›"; onTap: chunk = min(book.pages-1,chunk+1) }
+              Button { text: "»"; onTap: chunk = book.pages-1 }
+            }
+          }
+        } else {
+          Text { text: book.ok == false ? (ru ? "Файл изменился или недоступен. Вернись и обнови проверку." : "File changed or unavailable. Go back and refresh.") : (ru ? "Читаю файл…" : "Reading file…") }
+        }
+      }
+    } else {
+
     Column {
       padding: 16
       gap: 14
       scroll: true
-      Text { text: "v1.1.0  ·  GitHub @BIGweeed ↗"; style: small; color: accent; onTap: url("https://github.com/BIGweeed") }
+      Text { text: "v1.2.0  ·  GitHub @BIGweeed ↗"; style: small; color: accent; onTap: url("https://github.com/BIGweeed") }
       Text { text: status; style: title; color: tint }
       if valid {
         Row {
@@ -323,7 +533,7 @@ if __name__=='__main__':
         }
         Text { text: (ru ? "SHA-256 · ${fmtTime(audit.ts, 'dd.MM HH:mm')} · каждые 5 мин" : "SHA-256 · ${fmtTime(audit.ts, 'dd.MM HH:mm')} · every 5 min"); style: small }
       }
-      Text { text: ru ? "При первом запуске текущие файлы сохраняются для сравнения. Проверь их перед использованием." : "First launch saves the current files for comparison. Review them before trusting them."; style: small }
+      Text { text: ru ? "Эталон — снимок при первой проверке. Он не гарантирует безопасность кода." : "The initial snapshot records existing files. Review their code before trusting them."; style: small }
       Button { text: (ru ? "Проверить сейчас" : "Check now"); onTap: { pending = ""; decision = ""; refresh() } }
       if result != "" { Text { text: result; color: accent } }
       if valid {
@@ -353,8 +563,42 @@ if __name__=='__main__':
             }
           }
         }
+        Button { text: archiveOpen ? (ru ? "Скрыть архив" : "Hide archive") : (ru ? "Архив версий · ${len(audit.archive ?? [])}" : "Version archive · ${len(audit.archive ?? [])}"); onTap: {
+          archiveOpen = !archiveOpen; binOpen = false; listing = false; decision = ""; pending = ""; selected = ""; result = ""
+        } }
+        if archiveOpen {
+          Text { text: (ru ? "Сохранённые версии" : "Saved versions"); bold: true }
+          Text { text: (ru ? "Здесь показаны копии из журнала, кроме активной версии и эталона. Дата указывает, когда сохранён файл." : "Past snapshots from the log, excluding the current file and baseline. Dates refer to saved snapshots."); style: small }
+          if len(audit.archive ?? []) == 0 { Text { text: (ru ? "Других версий пока нет." : "No other versions yet.") } }
+          for copyItem in (audit.archive ?? []) key copyItem.id {
+            Column {
+              background: surface
+              radius: 12
+              gap: 7
+              padding: 12
+              Text { text: copyItem.name; bold: true; maxLines: 5 }
+              if copyItem.version != "" {
+                Text { text: (ru ? "Архив · " : "Archive · ") + copyItem.version + (copyItem.active == "" ? "" : (ru ? "     Сейчас · " : "     Current · ") + copyItem.active); color: accent }
+              }
+              Text { text: "${fmtTime(copyItem.ts,'dd.MM.yyyy HH:mm')}   ·   ${fmtBytes(copyItem.size)}   ·   ${take(copyItem.hash,8)}"; style: small }
+              if copyItem.readable {
+                Button { text: (ru ? "Сравнить и прочитать" : "Compare and read"); onTap: { reading = copyItem.id; chunk = 0; reveal = false; mode = "diff"; decision = ""; pending = "" } }
+              }
+              if copyItem.message != "" { Text { text: copyItem.message; color: yellow; style: small } }
+              else {
+                if decision == copyItem.id {
+                  Text { text: (ru ? "Активировать эту версию? Код может запуститься сразу. Текущий файл сохранится, эталон не изменится." : "Activate this version? Code can run immediately. The current file is preserved and the baseline stays unchanged."); bold: true }
+                  Button { text: (ru ? "Отмена" : "Cancel"); onTap: decision = "" }
+                  Button { text: (ru ? "Подтвердить возврат" : "Confirm return"); color: orange; onTap: { result = run(tool + "retrieve " + sh(copyItem.id)); decision = "" } }
+                } else {
+                  Button { text: (ru ? "Вернуть из архива" : "Restore from archive"); onTap: { decision = copyItem.id; result = "" } }
+                }
+              }
+            }
+          }
+        }
         Button { text: binOpen ? (ru ? "Скрыть корзину" : "Hide trash") : (ru ? "Корзина · ${len(audit.trash ?? [])}" : "Trash · ${len(audit.trash ?? [])}"); onTap: {
-          binOpen = !binOpen
+          archiveOpen = false; binOpen = !binOpen
           decision = ""
           selected = ""
           pending = ""
@@ -395,7 +639,7 @@ if __name__=='__main__':
             }
           }
         }
-        Button { text: listing ? (ru ? "Скрыть отчёты" : "Hide reports") : (ru ? "Анализ файлов · ${len(audit.catalog)}" : "File reports · ${len(audit.catalog)}"); onTap: { binOpen = false; listing = !listing; decision = ""; expanded = ""; pending = ""; selected = "" } }
+        Button { text: listing ? (ru ? "Скрыть отчёты" : "Hide reports") : (ru ? "Анализ файлов · ${len(audit.catalog)}" : "File reports · ${len(audit.catalog)}"); onTap: { archiveOpen = false; binOpen = false; listing = !listing; decision = ""; expanded = ""; pending = ""; selected = "" } }
         if listing {
           Text { text: (ru ? "Выбери файл для проверки или карантина. Новые и изменённые выше остальных." : "Select a file to inspect or isolate. New and modified files appear first."); style: small }
           Text { text: (ru ? "Риск по коду · ссылки не доказывают передачу данных. Динамические адреса могут быть пропущены." : "Estimated risk. Links do not prove data transfer. Dynamic addresses may be missed."); style: small }
@@ -412,6 +656,7 @@ if __name__=='__main__':
                 Button { text: expanded == a.id ? (ru ? "Скрыть" : "Hide") : (ru ? "Отчёт" : "Report"); onTap: { expanded = expanded == a.id ? "" : a.id; decision = "" } }
               }
               if expanded == a.id {
+                Button { text: (ru ? "Читать код" : "Read code"); onTap: { chunk = 0; reveal = false; mode = "code"; reading = a.id; decision = "" } }
                 Text { text: (ru ? "Данные" : "Data"); style: small; color: accent }
                 Text { text: a.data; maxLines: 10 }
                 Text { text: (ru ? "Операции" : "Operations"); style: small; color: accent }
@@ -447,11 +692,16 @@ if __name__=='__main__':
             Text { text: item.kind; bold: true; color: orange }
             Text { text: item.name }
             if item.flags != "" { Text { text: (ru ? "В новых строках · ${item.flags}" : "New lines · ${item.flags}"); color: yellow } }
-            Button { text: selected == item.id ? (ru ? "Свернуть" : "Collapse") : (ru ? "Сравнить" : "Compare"); onTap: { decision = ""; selected = selected == item.id ? "" : item.id; pending = ""; result = "" } }
+            if item.allow {
+              Row {
+                align: center
+                Text { text: "+${item.plus}"; color: positiveInk; bold: true }
+                Text { text: "−${item.minus}"; color: negativeInk; bold: true }
+                Button { text: (ru ? "Сравнить" : "Compare"); onTap: { decision = ""; pending = ""; selected = item.id; result = ""; chunk = 0; reveal = false; mode = "diff"; reading = item.id } }
+              }
+            } else { Text { text: item.detail; color: red } }
             if selected == item.id {
-              Text { text: item.detail; font: mono; fontSize: 11; maxLines: 60 }
               if item.allow {
-                Text { text: (ru ? "Предпросмотр сокращён. Проверь весь файл перед принятием." : "Partial preview. Read the full file before trusting it."); style: small }
                 if pending == "" {
                   Button { text: (ru ? "Принять изменения" : "Accept changes"); onTap: pending = "accept" }
                   if item.restore { Button { text: (ru ? "Восстановить" : "Restore"); onTap: pending = "restore" } }
@@ -476,5 +726,6 @@ if __name__=='__main__':
       }
       Text { text: (ru ? "Контроль локальных файлов не блокирует запуск. Сетевые запросы и разрешения Android здесь не проверяются." : "Local checks cannot prevent execution or monitor traffic and Android permissions."); style: small }
     }
+  }
   }
 }
