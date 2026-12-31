@@ -1,8 +1,8 @@
 widget "OwlGuard" {
   size: 6x2
   minSize: 4x2
-  // OwlGuard 1.2.2 by BIGweeed (https://github.com/BIGweeed) · MIT
-  meta { owl: 16; version: "1.2.2"; license: "MIT"; category: "system"; description: "Watches your widget files for changes. Compare versions, see which sites and data a file mentions, quarantine it, or bring back an older copy from the archive or trash" }
+  // OwlGuard 1.3.0 by BIGweeed (https://github.com/BIGweeed) · MIT
+  meta { owl: 16; version: "1.3.0"; license: "MIT"; category: "system"; description: "Watches your widget files for changes. Compare versions, see which sites and data a file mentions, quarantine it, or bring back an older copy from the archive or trash" }
   requires { pacman: ["python"] }
   let ru = lang() == "ru"
   let engine = """
@@ -95,6 +95,9 @@ def version_of(p):
         m=re.search(rb'\bversion:\s*"([\w.\-+]{1,32})"',f.read(16384))
     return m[1].decode() if m else ''
 
+def is_guard(data):
+    return data.startswith(b'widget "OwlGuard" {') and b'owlguard-v1' in data and b'let engine = ' in data
+
 def archives(live,ref):
     if not LOG.exists(): return []
     entries=[]; seen=set(); deleted=set()
@@ -103,25 +106,37 @@ def archives(live,ref):
         name=row['name']
         if name!=Path(name).name or name.startswith(".") or Path(name).suffix not in SUFFIX: continue
         label={'Restored':'Восстановлено','Accepted':'Принято','From archive':'Из архива','Deleted from archive':'Удалён из архива'}.get(row['label'],row['label'])
-        if label in ('Удалён из архива','Deleted from archive'):
+        if label in ('Удалён из архива','Deleted from archive','Снимок удалён','Snapshot deleted'):
             if row.get('before'): deleted.add((name,row['before']))
             continue
-        if label not in ('Восстановлено','Принято','Из архива'): continue
+        manual=label in ('Снимок OwlGuard','OwlGuard snapshot')
+        if not manual and label not in ('Восстановлено','Принято','Из архива'): continue
         h=row['after'] if label=='Восстановлено' else row['before']
         current=live.get(name)
         if not h or not re.fullmatch('[a-f0-9]{64}',h) or (name,h) in seen: continue
         seen.add((name,h))
         if (name,h) in deleted: continue
-        if h in (current,ref.get(name)): continue
+        if not manual and h in (current,ref.get(name)): continue
         path=STORE/h
         intact=digest(path)==h
         conflict=(BASE/'quarantine'/sha(name.encode())).exists() or current=='!'
         protected=name in ('owl-guard.py','owl-guard.owl') or (intact and path.read_bytes().startswith(b'widget "OwlGuard" {'))
+        if current and current!='!' and name.endswith('.owl') and is_guard((ROOT/name).read_bytes()): protected=True
+        own=False
+        if protected and intact and current and current!='!' and name.endswith('.owl') and not conflict:
+            previous=path.read_bytes()
+            present=(ROOT/name).read_bytes()
+            own=is_guard(previous) and is_guard(present) and current!=h
+            if own:
+                try:
+                    compile(previous.split(bytes([34])*3)[1],name,'exec')
+                except (IndexError,SyntaxError,ValueError):
+                    own=False
         ticket=sha(json.dumps(['archive',name,h,current,ref.get(name)]).encode())
-        entries.append(dict(id=ticket,name=name,ts=row['ts'],hash=h,version=version_of(path) if intact else '',
+        entries.append(dict(own=own,manual=manual,activeCopy=current==h,id=ticket,name=name,ts=row['ts'],hash=h,version=version_of(path) if intact else '',
             active=version_of(ROOT/name) if current and current!='!' else '',
             size=path.stat().st_size if intact else 0,readable=intact and current!='!',
-            message=('Копия недоступна или повреждена' if ru else 'Copy unavailable or damaged') if not intact else ('Возврат заблокирован' if ru else 'Restore blocked') if conflict else ('Самозащита · только просмотр' if ru else 'Self-protection · read only') if protected else ''))
+            message=('Текущая версия сохранена' if ru else 'Current version saved') if manual and current==h and intact else ('Копия недоступна или повреждена' if ru else 'Copy unavailable or damaged') if not intact else ('Возврат заблокирован' if ru else 'Restore blocked') if conflict else ('Самозащита · только просмотр' if ru else 'Self-protection · read only') if protected and not own else ''))
     return entries
 
 def retrieve(item,live):
@@ -150,6 +165,8 @@ def purge_archive(ticket,live,ref):
     shared=h in set(live.values()) or h in set(ref.values()) or any(x['hash']==h and x['id']!=ticket for x in entries)
     if not path.is_symlink() and path.is_file() and digest(path)==h and not shared:
         path.unlink()
+    if item.get('manual'):
+        return record('Снимок удалён' if ru else 'Snapshot deleted',item['name'],h,None)
     return record(('Удалён из архива' if ru else 'Deleted from archive'),item['name'],h,h)
 
 def read_view(token,mode,page,reveal):
@@ -206,12 +223,35 @@ STUB='''widget "OwlGuard" {
   Text { text: "OwlGuard"; color: orange; bold: true }
 }
 '''.encode()
+def domains_of(data):
+    text=data.decode(errors='replace')
+    return set(x.lower().rstrip('.') for x in re.findall(r'(?i)\b(?:https?|wss?)://([a-z0-9][a-z0-9.-]*\.[a-z0-9-]+)',text))
+
+def weekly(changes):
+    path=BASE/'week.json'
+    now=int(time.time())
+    if path.is_symlink(): raise ValueError()
+    prev=json.loads(path.read_text()) if path.exists() else {}
+    rows=[r for r in prev.get('rows',[]) if r['ts']>=now-604800]
+    ids=[c['id'] for c in changes]
+    for c in changes:
+        if c['id'] not in prev.get('ids',[]):
+            rows.append(dict(ts=now,**{k:c[k] for k in ('name','kind','flags','domains')}))
+    state=dict(ids=ids,rows=rows,start=prev.get('start',now))
+    if state!=prev: write(path,json.dumps(state,ensure_ascii=False).encode())
+    return dict(start=state['start'],events=len(rows),marked=sum(bool(r['flags']) for r in rows),
+                hosts=len({h for r in rows for h in r['domains']}),recent=rows[::-1])
+
 def describe(data):
     text=data.decode(errors='replace')
-    domains=sorted(set(x.lower().rstrip('.') for x in re.findall(r'(?i)\b(?:https?|wss?)://([a-z0-9][a-z0-9.-]*\.[a-z0-9-]+)',text)))
+    domains=sorted(domains_of(data))
     access=set(re.findall(r'\bandroid\.([A-Za-z]+)',text))
     kinds={'notifications':('уведомления' if ru else 'notifications'),'calendar':('календарь' if ru else 'calendar'),'location':('геопозиция' if ru else 'location'),'calls':('звонки' if ru else 'calls'),'sms':'SMS','contacts':('контакты' if ru else 'contacts'),'steps':('шаги' if ru else 'steps'),'media':('медиа' if ru else 'media'),'apps':('список приложений' if ru else 'app list'),'battery':('батарея' if ru else 'battery'),'sim':'SIM','alarm':('будильник' if ru else 'alarm'),'modes':('режимы' if ru else 'modes'),'volume':('громкость' if ru else 'volume'),'agents':('ИИ-агенты' if ru else 'AI agents'),'airpods':('наушники' if ru else 'headphones'),'environment':('датчики' if ru else 'sensors')}
+    access.update(re.findall(r'\bomalauncher\s+(calendar|location|battery|steps|airpods|environment|screen)\b',text))
+    kinds['screen']='управление экраном' if ru else 'screen control'
     details=[label for k,label in kinds.items() if k in access]
+    if re.search(r'\bomalauncher\s+(folders|pick|get|put|ls)\b',text):
+        details.append('файлы Android' if ru else 'Android files')
     rules=[label for label,pat in RULES.items() if re.search(pat,text,re.I)]
     if re.search(r'\.codex/|\.claude/|rollout-.*jsonl',text):
         details.append(('файлы ИИ-агентов' if ru else 'AI session files'))
@@ -324,13 +364,30 @@ def trash(root,ref,live,held,action,ticket):
     return sorted(entries,key=lambda x:x['name'].lower())
 
 def scan(action='',ticket=''):
+    confirmed=action=='restore-self'
+    if confirmed: action='restore'
     ref=reference()
     live={p.name:digest(p) for p in ROOT.iterdir() if p.suffix in SUFFIX}
     bad=[k for k,h in ref.items() if digest(STORE/h)!=h]
+    candidates=[name for name,h in live.items() if h!='!' and name.endswith('.owl') and not name.startswith('.') and is_guard((ROOT/name).read_bytes())]
+    guard=None
+    if len(candidates)==1:
+        name=candidates[0]
+        guard=sha(json.dumps(['checkpoint',name,live[name]]).encode())
+        if action=='checkpoint' and ticket==guard:
+            data=(ROOT/name).read_bytes()
+            if sha(data)!=live[name]: raise ValueError()
+            save(data)
+            return record('Снимок OwlGuard' if ru else 'OwlGuard snapshot',name,live[name],live[name])
     archive=archives(live,ref)
-    if action=='retrieve':
+    if guard is None:
+        for item in archive:
+            if item['own']: item['message']='Несколько копий OwlGuard' if ru else 'Multiple OwlGuard installations'
+    if action in ('retrieve','selfrestore'):
         entry=next((x for x in archive if x['id']==ticket),None)
         if not entry: raise ValueError('stale')
+        if entry['own']!=(action=='selfrestore'): raise ValueError()
+        if entry['own'] and (not guard or entry['name']!=candidates[0]): raise ValueError()
         return retrieve(entry,live)
     if action=='purge-archive':
         return purge_archive(ticket,live,ref)
@@ -362,6 +419,8 @@ def scan(action='',ticket=''):
                 else: raise ValueError('empty')
                 write(REF,json.dumps(ref,sort_keys=True,indent=2).encode())
                 label=('Принято' if ru else 'Accepted')
+            elif action=='restore' and before and (is_guard(old) or is_guard(new)) and not confirmed:
+                raise ValueError()
             elif action=='restore' and before and not (p.is_symlink() or (after is None and p.exists())):
                 mode=stat.S_IMODE(p.stat().st_mode)&0o777 if after else 0o600
                 write(p,old,mode)
@@ -372,11 +431,25 @@ def scan(action='',ticket=''):
             return label+' · '+name
         detail,flags=(('Действия заблокированы. Проверь файл и копию вручную.' if ru else 'Actions blocked. Check the original and backup manually.'),'') if blocked else preview(old,new)
         plus,minus=detail if not blocked else (0,0)
-        changes.append(dict(name=name,kind=kind,id=token,detail=detail if blocked else '',plus=plus,minus=minus,current=bool(after),flags=flags,allow=not blocked,restore=bool(before) and not blocked))
+        domains=sorted(domains_of(new)-domains_of(old)) if not blocked else []
+        changes.append(dict(guardFile=is_guard(old) or is_guard(new),domains=domains,name=name,kind=kind,id=token,detail=detail if blocked else '',plus=plus,minus=minus,current=bool(after),flags=flags,allow=not blocked,restore=bool(before) and not blocked))
     if action: raise ValueError('stale')
-    history=[json.loads(line) for line in LOG.read_text().splitlines()[-5:][::-1]] if LOG.exists() else []
+    history=[]
+    if LOG.exists():
+        now=int(time.time())
+        for line in reversed(LOG.read_text().splitlines()):
+            row=json.loads(line)
+            if now-604800 <= row['ts'] <= now:
+                history.append({k:row[k] for k in ('ts','name','label')})
     sig=sha(json.dumps([ref,live,bad,held],sort_keys=True).encode())
-    return dict(ok=True,archive=archive,trash=removed,count=len(live.keys()-skip),held=held,catalog=catalog,copies=len(ref)-len(bad),total=len(ref),changes=changes,history=history,sig=sig,ts=int(time.time()))
+    try:
+        week=weekly(changes)
+        snapshots=[dict(ts=r['ts'],name=r['name'],kind=r['label'],flags='',domains=[])
+                   for r in history if r['label'] in ('Снимок OwlGuard','OwlGuard snapshot','Снимок удалён','Snapshot deleted')]
+        week['recent']=sorted(snapshots+week['recent'],key=lambda x:-x['ts'])
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        week=None
+    return dict(ok=True,week=week,guard=guard,archive=archive,trash=removed,count=len(live.keys()-skip),held=held,catalog=catalog,copies=len(ref)-len(bad),total=len(ref),changes=changes,history=history,sig=sig,ts=int(time.time()))
 
 if __name__=='__main__':
     os.umask(0o077)
@@ -415,22 +488,52 @@ if __name__=='__main__':
       notify("OwlGuard", audit.ok == true ? (ru ? "Изменений: ${n}. Открой виджет." : "${n} changes. Open OwlGuard.") : (ru ? "Не удалось проверить файлы" : "File check failed"))
     }
   }
-  onTap: { reading = ""; legendOpen = false; reveal = false; screen() }
+  onTap: { section = "main"; reading = ""; legendOpen = false; reveal = false; screen() }
+  asset crest = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCI+PHBhdGggZD0iTTI0IDNMNDMgMTBWMjJRNDMgMzYgMjQgNDVRNSAzNiA1IDIyVjEwWiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJibGFjayIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PHBhdGggZD0iTTEwIDEzTDI0IDE5TDM4IDEzTDM1IDI1UTMyIDMyIDI1IDI4TDI0IDM0TDIzIDI4UTE2IDMyIDEzIDI1Wk0xNSAyM2EzIDMgMCAxIDAgNiAwYTMgMyAwIDEgMCAtNiAwTTI3IDIzYTMgMyAwIDEgMCA2IDBhMyAzIDAgMSAwIC02IDAiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZmlsbD0iYmxhY2siLz48L3N2Zz4="
+  component Badge() {
+    Box {
+      size: 44
+      radius: 14
+      align: center
+      background: alpha(tint,0.13)
+      Image { src: crest; size: 35; tint: tint }
+    }
+  }
   Column {
     fill: true
+    gap: 3
     justify: spaceBetween
     Row {
       align: center
-      Text { text: "OwlGuard"; style: title; weight: 1 }
-      Text { text: "● ${status}"; color: tint; bold: true }
+      gap: 10
+      Badge {}
+      Column {
+        weight: 1
+        gap: 1
+        Text { text: "OwlGuard"; fontSize: 18; bold: true }
+        Text { text: status; color: tint; fontSize: 13; bold: true; maxLines: 1 }
+      }
+      Text { text: audit.ts == null ? "…" : fmtTime(audit.ts,"HH:mm"); font: mono; fontSize: 12; color: muted }
     }
-    Text { text: !valid ? (ru ? "Обнови проверку" : "Tap to refresh") : n > 0 ? audit.changes[0].name : (ru ? "Файлов: ${audit.count}  ·  SHA-256" : "Files · ${audit.count}  ·  SHA-256"); maxLines: 1 }
+    if valid {
+      Row {
+        fill: width
+        justify: spaceBetween
+        padding: [8,6]
+        radius: 8
+        background: alpha(accent,0.09)
+        Text { text: (ru ? "Файлы ${audit.count}" : "Files ${audit.count}"); fontSize: 11 }
+        Text { text: (ru ? "Копии ${audit.copies}/${audit.total}" : "Copies ${audit.copies}/${audit.total}"); fontSize: 11; color: audit.copies == audit.total ? foreground : red }
+        Text { text: (ru ? "Карантин ${len(audit.held)}" : "Held ${len(audit.held)}"); fontSize: 11; color: len(audit.held) > 0 ? orange : foreground }
+      }
+    }
     Row {
       align: center
-      Text { text: audit.ts == null ? "…" : fmtTime(audit.ts,"dd.MM · HH:mm"); weight: 1; color: muted }
+      Text { text: !valid ? (ru ? "Обнови проверку" : "Tap to refresh") : audit.week == null ? (ru ? "Нет сводки" : "No summary") : (ru ? "7д · Δ${audit.week.events} · !${audit.week.marked} · +${audit.week.hosts}" : "7d · Δ${audit.week.events} · !${audit.week.marked} · +${audit.week.hosts}"); weight: 1; fontSize: 11; maxLines: 1 }
       Button { text: (ru ? "Проверить" : "Check"); onTap: refresh() }
     }
   }
+  state section = "main"
   state archiveOpen = false
   state binOpen = false
   state listing = false
@@ -454,6 +557,25 @@ if __name__=='__main__':
   let focus = (audit.changes ?? []).find(c => c.id == selected)
   on audit {
     if focus == null { selected = ""; pending = "" }
+  }
+  component Stat(caption, valueText, ink) {
+    Column {
+      weight: 1
+      gap: 5
+      padding: [8,12]
+      background: surface
+      radius: 12
+      Text { text: valueText; fontSize: 18; bold: true; color: ink }
+      Text { text: caption; fontSize: 11 }
+    }
+  }
+  component Stamp(stampTime, labelText, ink) {
+    Row {
+      align: center
+      gap: 8
+      Text { text: labelText; fontSize: 12; bold: true; color: ink; background: alpha(ink,0.12); padding: [8,4]; radius: 7 }
+      Text { text: fmtTime(stampTime,"HH:mm"); weight: 1; align: end; font: mono; fontSize: 12 }
+    }
   }
   screen {
     title: "OwlGuard"
@@ -533,19 +655,117 @@ if __name__=='__main__':
     } else {
 
     Column {
-      padding: 16
+      fill: true
+      padding: 12
+      gap: 10
+      Row {
+        fill: width
+        background: surface
+        padding: 4
+        radius: 15
+        gap: 3
+        for tab in [(ru ? "Обзор" : "Overview"),(ru ? "История" : "History"),(ru ? "Решения" : "Decisions")] {
+          let target = tab == (ru ? "Обзор" : "Overview") ? "main" : tab == (ru ? "История" : "History") ? "history" : "actions"
+          let chosen = section == target
+          Text {
+            text: tab
+            align: center
+            weight: 1
+            fontSize: 13
+            bold: chosen
+            padding: [2,11]
+            radius: 11
+            background: alpha(accent,chosen ? 0.38 : 0)
+            color: foreground
+            onTap: { section = target; decision = ""; pending = ""; refresh() }
+          }
+        }
+      }
+      if section == "history" {
+        Column {
+          weight: 1
+          fill: width
+          lazy: true
+          gap: 10
+          if valid && audit.week != null {
+            Text { text: (ru ? "История за 7 дней" : "Last 7 days"); padding: [0,7]; bold: true; fontSize: 18 }
+            Row {
+              gap: 6
+              Stat { caption: (ru ? "Изменения" : "Changes"); valueText: "${audit.week.events}"; ink: accent }
+              Stat { caption: (ru ? "С отметкой" : "Flagged"); valueText: "${audit.week.marked}"; ink: audit.week.marked > 0 ? orange : foreground }
+              Stat { caption: (ru ? "Новые домены" : "New hosts"); valueText: "${audit.week.hosts}"; ink: foreground }
+            }
+            Text { padding: [0,8]; text: (ru ? "С ${fmtTime(audit.week.start,'dd.MM HH:mm')} · Время обнаружения отличий от эталона. Отметки и домены найдены в коде." : "Since ${fmtTime(audit.week.start,'dd.MM HH:mm')}. Times show when changes were detected. Flags and hosts come from source code."); fontSize: 12 }
+              if len(audit.week.recent) == 0 { Text { text: (ru ? "Записей пока нет" : "No entries yet") } }
+              for event, idx in audit.week.recent {
+              if idx == 0 || fmtTime(event.ts,"yyyyMMdd") != fmtTime(audit.week.recent[idx-1].ts,"yyyyMMdd") {
+                Text { text: fmtTime(event.ts,"dd MMMM · EEE"); color: accent; bold: true; fontSize: 13; padding: [2,5] }
+              }
+                Column {
+                  background: surface
+                  padding: 10
+                  radius: 10
+                  gap: 4
+                  Stamp { stampTime: event.ts; labelText: event.kind; ink: event.flags != "" ? orange : accent }
+                  Text { text: event.name; bold: true }
+                  if event.flags != "" { Text { text: event.flags; color: orange; fontSize: 12 } }
+                  if len(event.domains) > 0 { Text { text: "+ " + join(event.domains,", "); color: accent; fontSize: 12 } }
+                }
+              Spacer { height: 7 }
+              }
+          } else { Text { text: (ru ? "История пока недоступна" : "History unavailable"); color: yellow } }
+        }
+      } else if section == "actions" {
+        Column {
+          weight: 1
+          fill: width
+          lazy: true
+          gap: 10
+          if valid {
+            Text { text: (ru ? "Решения за 7 дней · ${len(audit.history)}" : "Decisions in 7 days · ${len(audit.history)}"); bold: true; fontSize: 18 }
+            if len(audit.history) == 0 { Text { text: (ru ? "За неделю решений не было." : "No decisions this week.") } }
+            for entry, idx in audit.history {
+              if idx == 0 || fmtTime(entry.ts,"yyyyMMdd") != fmtTime(audit.history[idx-1].ts,"yyyyMMdd") {
+                Text { text: fmtTime(entry.ts,"dd MMMM · EEE"); color: accent; bold: true; fontSize: 13; padding: [2,5] }
+              }
+              Column {
+                padding: 12
+                radius: 12
+                background: surface
+                gap: 5
+                Stamp { stampTime: entry.ts; labelText: entry.label; ink: entry.label == (ru ? "Принято" : "Accepted") ? green : entry.label == (ru ? "Карантин" : "Quarantine") ? orange : accent }
+                Text { text: entry.name }
+              }
+              Spacer { height: 7 }
+            }
+          } else { Text { text: (ru ? "Журнал пока недоступен" : "Log unavailable"); color: yellow } }
+        }
+      } else {
+    Column {
+      weight: 1
+      fill: width
       gap: 14
       scroll: true
-      Text { text: "v1.2.2  ·  GitHub @BIGweeed ↗"; style: small; color: accent; onTap: url("https://github.com/BIGweeed") }
-      Text { text: status; style: title; color: tint }
+      Row {
+        align: center
+        background: alpha(tint,0.08)
+        radius: 16
+        padding: 14
+        gap: 12
+        Badge {}
+        Column {
+          weight: 1
+          gap: 4
+          Text { text: status; fontSize: 18; color: tint; bold: true }
+          Text { text: (ru ? "Контроль кода · SHA-256" : "Code integrity · SHA-256"); fontSize: 12; color: muted }
+        }
+      }
       if valid {
         Row {
-          Text { text: (ru ? "Активная папка" : "Files monitored"); weight: 1 }
-          Text { text: "${audit.count}"; bold: true }
-        }
-        Row {
-          Text { text: (ru ? "Целых эталонных копий" : "Verified backups"); weight: 1 }
-          Text { text: "${audit.copies} / ${audit.total}"; color: audit.copies == audit.total ? green : red }
+          gap: 6
+          Stat { caption: (ru ? "Файлы" : "Files"); valueText: "${audit.count}"; ink: foreground }
+          Stat { caption: (ru ? "Эталоны" : "Backups"); valueText: "${audit.copies}/${audit.total}"; ink: audit.copies == audit.total ? green : red }
+          Stat { caption: (ru ? "Карантин" : "Quarantine"); valueText: "${len(audit.held)}"; ink: len(audit.held) > 0 ? orange : foreground }
         }
         Text { text: (ru ? "SHA-256 · ${fmtTime(audit.ts, 'dd.MM HH:mm')} · каждые 5 мин" : "SHA-256 · ${fmtTime(audit.ts, 'dd.MM HH:mm')} · every 5 min"); style: small }
       }
@@ -553,10 +773,6 @@ if __name__=='__main__':
       Button { text: (ru ? "Проверить сейчас" : "Check now"); onTap: { pending = ""; decision = ""; refresh() } }
       if result != "" { Text { text: result; color: accent } }
       if valid {
-        Row {
-          Text { text: (ru ? "В карантине" : "Quarantined"); weight: 1 }
-          Text { text: "${len(audit.held)}"; color: len(audit.held) > 0 ? orange : muted }
-        }
         for q in (audit.held ?? []) key q.id {
           Column {
             background: surface
@@ -584,8 +800,12 @@ if __name__=='__main__':
         } }
         if archiveOpen {
           Text { text: (ru ? "Сохранённые версии" : "Saved versions"); bold: true }
-          Text { text: (ru ? "Здесь показаны копии из журнала, кроме активной версии и эталона. Дата указывает, когда сохранён файл." : "Past snapshots from the log, excluding the current file and baseline. Dates refer to saved snapshots."); style: small }
+          Text { text: ru ? "Снимки и предыдущие версии. Дата показывает время сохранения." : "Snapshots and earlier versions, dated when saved."; style: small }
           if len(audit.archive ?? []) == 0 { Text { text: (ru ? "Других версий пока нет." : "No other versions yet.") } }
+          if audit.guard != null {
+            Button { text: ru ? "Сохранить OwlGuard" : "Save OwlGuard snapshot"; onTap: { decision = ""; result = run(tool + "checkpoint " + sh(audit.guard)); refresh() } }
+            Text { text: ru ? "Повторное сохранение обновляет дату снимка. Откат запускает старый код." : "Saving again updates the snapshot date. Rollback runs the older code."; style: small }
+          }
           for copyItem in (audit.archive ?? []) key copyItem.id {
             Column {
               background: surface
@@ -593,6 +813,7 @@ if __name__=='__main__':
               gap: 7
               padding: 12
               Text { text: copyItem.name; bold: true; maxLines: 5 }
+              if copyItem.manual { Text { text: ru ? "Снимок OwlGuard" : "OwlGuard snapshot"; color: accent } }
               if copyItem.version != "" {
                 Text { text: (ru ? "Архив · " : "Archive · ") + copyItem.version + (copyItem.active == "" ? "" : (ru ? "     Сейчас · " : "     Current · ") + copyItem.active); color: accent }
               }
@@ -612,12 +833,20 @@ if __name__=='__main__':
               Button { text: (ru ? "Удалить копию" : "Delete copy"); color: red; onTap: { decision = "delete-" + copyItem.id; result = "" } }
               if copyItem.message != "" { Text { text: copyItem.message; color: yellow; style: small } }
               else {
-                if decision == copyItem.id {
+                if copyItem.own && decision == copyItem.id {
+                  Text { text: ru ? "Откатить OwlGuard? Текущая версия сохранится. Эталон останется прежним." : "Roll back OwlGuard? The current version will be saved and the baseline kept."; color: orange }
+                  Button { text: ru ? "Отмена" : "Cancel"; onTap: decision = "" }
+                  Button { text: ru ? "Продолжить" : "Continue"; onTap: decision = "self-" + copyItem.id }
+                } else if copyItem.own && decision == "self-" + copyItem.id {
+                  Text { text: ru ? "Старый код сразу запустится. В нём может не быть самоотката." : "Older code runs immediately and may lack rollback support."; color: orange }
+                  Button { text: ru ? "Отмена" : "Cancel"; onTap: decision = "" }
+                  Button { text: ru ? "Подтвердить самооткат" : "Confirm rollback"; color: orange; onTap: { result = run(tool + "selfrestore " + sh(copyItem.id)); decision = ""; refresh() } }
+                } else if decision == copyItem.id {
                   Text { text: (ru ? "Активировать эту версию? Код может запуститься сразу. Текущий файл сохранится, эталон не изменится." : "Activate this version? Code can run immediately. The current file is preserved and the baseline stays unchanged."); bold: true }
                   Button { text: (ru ? "Отмена" : "Cancel"); onTap: decision = "" }
                   Button { text: (ru ? "Подтвердить возврат" : "Confirm return"); color: orange; onTap: { result = run(tool + "retrieve " + sh(copyItem.id)); decision = "" } }
                 } else {
-                  Button { text: (ru ? "Вернуть из архива" : "Restore from archive"); onTap: { decision = copyItem.id; result = "" } }
+                  Button { text: copyItem.own ? (ru ? "Откатить OwlGuard" : "Roll back OwlGuard") : (ru ? "Вернуть из архива" : "Restore from archive"); onTap: { decision = copyItem.id; result = "" } }
                 }
               }
               }
@@ -685,6 +914,7 @@ if __name__=='__main__':
               if expanded == a.id {
                 Button { text: (ru ? "Читать код" : "Read code"); onTap: { chunk = 0; reveal = false; mode = "code"; reading = a.id; decision = "" } }
                 Text { text: (ru ? "Данные" : "Data"); style: small; color: accent }
+                Text { text: ru ? "Возможный доступ по коду. Разрешения Android не проверяются." : "Possible access inferred from code. Android permissions are not checked."; style: small }
                 Text { text: a.data; maxLines: 10 }
                 Text { text: (ru ? "Операции" : "Operations"); style: small; color: accent }
                 Text { text: a.ops; maxLines: 10 }
@@ -718,6 +948,7 @@ if __name__=='__main__':
             radius: 12
             Text { text: item.kind; bold: true; color: orange }
             Text { text: item.name }
+            if len(item.domains ?? []) > 0 { Text { text: (ru ? "Новые домены · " : "New hosts · ") + join(item.domains,", "); color: accent } }
             if item.flags != "" { Text { text: (ru ? "В новых строках · ${item.flags}" : "New lines · ${item.flags}"); color: yellow } }
             if item.allow {
               Row {
@@ -731,28 +962,32 @@ if __name__=='__main__':
               if item.allow {
                 if pending == "" {
                   Button { text: (ru ? "Принять изменения" : "Accept changes"); onTap: pending = "accept" }
-                  if item.restore { Button { text: (ru ? "Восстановить" : "Restore"); onTap: pending = "restore" } }
+                  if item.restore { Button { text: (ru ? "Восстановить" : "Restore"); onTap: pending = item.guardFile ? "warnSelf" : "restore" } }
                 } else {
+                  if pending == "warnSelf" {
+                    Text { text: ru ? "Заменить OwlGuard эталоном? Старый код может запуститься сразу." : "Replace OwlGuard with the baseline? Older code may run immediately."; color: orange }
+                    Button { text: ru ? "Отмена" : "Cancel"; onTap: pending = "" }
+                    Button { text: ru ? "Продолжить" : "Continue"; onTap: pending = "restore" }
+                  } else {
                   Text { text: pending == "restore" ? (ru ? "Вернуть проверенную копию? Текущая версия останется в архиве." : "Restore the verified copy? The current file will be archived.") : item.kind == (ru ? "Удалён" : "Deleted") ? (ru ? "Снять удалённый файл с контроля?" : "Stop monitoring this deleted file?") : (ru ? "Считать эту версию доверенной?" : "Trust this version?"); bold: true }
                   Button { text: (ru ? "Отмена" : "Cancel"); onTap: pending = "" }
                   Button { text: (ru ? "Подтвердить" : "Confirm"); color: orange; onTap: {
-                    result = run(tool + sh(pending) + " " + sh(item.id))
+                    result = run(tool + sh(item.guardFile && pending == "restore" ? "restore-self" : pending) + " " + sh(item.id))
                     pending = ""
                     selected = ""
                   } }
+                  }
                 }
               }
             }
           }
         }
-        Text { text: (ru ? "Последние решения" : "Recent decisions"); bold: true }
-        if len(audit.history) == 0 { Text { text: (ru ? "Пока нет принятых изменений или восстановлений." : "No decisions yet."); style: small } }
-        for entry in audit.history {
-          Text { text: "${fmtTime(entry.ts, 'dd.MM HH:mm')} · ${entry.label}\n${entry.name}"; style: small }
-        }
       }
+      Text { text: "v1.3.0  ·  GitHub @BIGweeed ↗"; style: small; color: accent; onTap: url("https://github.com/BIGweeed") }
       Text { text: (ru ? "Контроль локальных файлов не блокирует запуск. Сетевые запросы и разрешения Android здесь не проверяются." : "Local checks cannot prevent execution or monitor traffic and Android permissions."); style: small }
     }
   }
+  }
+}
   }
 }
