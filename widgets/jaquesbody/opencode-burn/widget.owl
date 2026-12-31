@@ -18,7 +18,7 @@ widget "opencode-burn" {
   meta {
     owl: 16
     description: "Tracks OpenCode's shared daily free-model quota and each model's 5-hour window, with a per-machine chart and a paid key's balance in sats or your currency."
-    version: "2.0.1"
+    version: "2.0.2"
     license: "MIT"
     category: "dev"
   }
@@ -198,6 +198,7 @@ widget "opencode-burn" {
     # one it fills, so this survives opencode being upgraded too.
     filled=$(sqlite3 -readonly -cmd ".timeout 8000" "$db" "SELECT count(*) FROM session_message WHERE type='assistant';" 2>/dev/null || echo 0)
     if [ "${filled:-0}" -gt 0 ]; then
+      since="time_created >= :day*1000";
       tbl=session_message; where="type='assistant'"
       mid="json_extract(data,'\$.model.id')"
       tok="coalesce(json_extract(data,'\$.tokens.input'),0)+coalesce(json_extract(data,'\$.tokens.output'),0)+coalesce(json_extract(data,'\$.tokens.reasoning'),0)"
@@ -205,6 +206,7 @@ widget "opencode-burn" {
       tbl=message; where="json_extract(data,'\$.role')='assistant'"
       mid="json_extract(data,'\$.modelID')"
       tok="coalesce(json_extract(data,'\$.tokens.total'),0)"
+      since="time_created/1000 >= :day"
     fi
     sqlite3 -readonly -cmd ".timeout 8000" -cmd ".param init" -cmd ".param set :day $day" -cmd ".param set :now $now" -cmd ".param set :end $end" "$db" "
     WITH RECURSIVE
@@ -218,7 +220,7 @@ widget "opencode-burn" {
         FROM $tbl
         WHERE $where
           AND $mid IS NOT NULL
-          AND time_created/1000 >= :day
+          AND $since
         GROUP BY mid, b),
       per AS (
         SELECT a.mid AS mid, sum(a.n) AS u, sum(a.t) AS t, sum(a.r) AS r, sum(a.w) AS w,
@@ -440,7 +442,27 @@ umask 077
 cfg=$HOME/.config/opencode-burn/paid.json
 hist=$HOME/.config/opencode-burn/spend.tsv
 ocfg=$HOME/.config/opencode/opencode.json
-js() { jq -r "$1 // empty" "$cfg" 2>/dev/null; }
+# Fields are separated by US (unit separator), not tab: tab is an IFS whitespace
+# character, so `read` collapses an empty URL or key and shifts the rest over,
+# turning a provider's model name into its address. US keeps every empty field.
+us=$(printf '\037')
+cands=$HOME/.cache/opencode-burn/paid-cands
+lcache=$HOME/.cache/opencode-burn/paid-local.v2
+lmark=$HOME/.cache/opencode-burn/paid-local.v2.at
+
+# No paid.json and no remote means only opencode's own provider list can name a
+# node. When that hourly list was checked less than an hour ago (and opencode's
+# config has not changed since) and found none, skip everything below: probing
+# and scanning on every five-minute poll is what made an unused paid meter the
+# widget's most expensive source.
+if [ ! -r "$cfg" ] && [ ! -r "$HOME/.config/opencode-burn/remote" ] \
+   && [ -r "$lmark" ] && [ ! -s "$lcache" ] && [ ! "$ocfg" -nt "$lmark" ]; then
+  age=$(( $(date +%s) - $(stat -c %Y "$lmark" 2>/dev/null || echo 0) ))
+  if [ "$age" -ge 0 ] && [ "$age" -lt 3600 ]; then
+    echo '{"ok":0,"why":"setup"}'
+    exit 0
+  fi
+fi
 
 # opencode holds a provider in one of two shapes: {provider:{id:{options:…}}}
 # in the older config, {providers:{id:{settings:…}}} in the newer one. Both
@@ -462,10 +484,17 @@ prov_jq='
      ((.o.apiKey // "") | if type == "string" then . else "" end),
      (if (($root.model // "") | startswith($i + "/")) then ($root.model | ltrimstr($i + "/"))
       elif (($root.small_model // "") | startswith($i + "/")) then ($root.small_model | ltrimstr($i + "/"))
-      else ((.m // {}) | keys[0] // "") end)] | @tsv'
+      else ((.m // {}) | keys[0] // "") end)] | join("\u001f")'
 
-host=$(js .host); url=$(js .url); key=$(js .key); keyfile=$(js .keyfile)
-unit=$(js .unit); provider=$(js .provider); pmodel=$(js .model); topup=$(js .topup)
+host=''; url=''; key=''; keyfile=''
+unit=''; provider=''; pmodel=''; topup=''
+if [ -r "$cfg" ]; then
+  { IFS= read -r host; IFS= read -r url; IFS= read -r key; IFS= read -r keyfile
+    IFS= read -r unit; IFS= read -r provider; IFS= read -r pmodel; IFS= read -r topup
+  } <<EOF
+$(jq -r '(.host // ""), (.url // ""), (.key // ""), (.keyfile // ""), (.unit // ""), (.provider // ""), (.model // ""), (.topup // "")' "$cfg" 2>/dev/null)
+EOF
+fi
 [ -n "$unit" ] || unit=msat
 
 # A node whose books are a wallet on its own disk: the balance is the sum of
@@ -531,30 +560,46 @@ oclive=0
 if command -v opencode >/dev/null 2>&1 && pgrep -f 'opencode.*serve' >/dev/null 2>&1; then
   oclive=1
 fi
-cands=$HOME/.cache/opencode-burn/paid-cands
 mkdir -p "$(dirname "$cands")"
 : > "$cands"
 
 if [ -z "$url" ] && [ "$oclive" -eq 1 ]; then
-  sess=$(timeout 6 opencode api GET '/api/session?order=desc&limit=30' 2>/dev/null)
-  printf '%s' "${sess:-}" | jq -e '.data' >/dev/null 2>&1 || sess=''
-  timeout 8 opencode api GET /api/provider 2>/dev/null \
-    | jq -r '.data[]?
-        | select(((.id // "") != "opencode")
-            and ((((.settings.baseURL // "") | ascii_downcase) | test("opencode\\.ai")) | not))
-        | [(.id // ""), (.settings.baseURL // ""),
-           ((.settings.apiKey // "") | if type == "string" then . else "" end)] | @tsv' 2>/dev/null \
-    | tr '\t' '\037' | while IFS="$(printf '\037')" read -r pid purl pkey; do
-        # read drops empty fields between tabs, which put the key of a provider
-        # without an address where the address belongs; \037 keeps them
-        [ -n "$purl" ] || continue
-        pm=''
-        if [ -n "$sess" ]; then
-          pm=$(printf '%s' "$sess" | jq -r --arg p "$pid" \
-            '[.data[]? | .model | select((.providerID // "") == $p) | .id][0] // empty' 2>/dev/null)
-        fi
-        printf '%s\t%s\t%s\t%s\n' "$pid" "$purl" "$pkey" "$pm" >> "$cands"
-      done
+  # `opencode api` starts its whole process, so ask it at most once an hour
+  # (and at once when opencode.json changes), not every five minutes.
+  lage=999999
+  if [ -r "$lmark" ]; then
+    lage=$(( $(date +%s) - $(stat -c %Y "$lmark" 2>/dev/null || echo 0) ))
+  fi
+  if [ -r "$ocfg" ] && [ "$ocfg" -nt "$lmark" ]; then lage=999999; fi
+  if [ "$lage" -lt 3600 ] && [ -r "$lcache" ]; then
+    cat "$lcache" >> "$cands"
+  else
+    sess=$(timeout 6 opencode api GET '/api/session?order=desc&limit=30' 2>/dev/null)
+    printf '%s' "${sess:-}" | jq -e '.data' >/dev/null 2>&1 || sess=''
+    provs=$(timeout 8 opencode api GET /api/provider 2>/dev/null)
+    # a timeout or error answers nothing: leave last hour's list in place
+    # rather than caching "none" and skipping opencode.json for an hour
+    if printf '%s' "${provs:-}" | jq -e '.data | type == "array"' >/dev/null 2>&1; then
+      : > "$lcache.new"
+      printf '%s' "$provs" | jq -r '.data[]?
+          | select(((.id // "") != "opencode")
+              and ((((.settings.baseURL // "") | ascii_downcase) | test("opencode\\.ai")) | not))
+          | [(.id // ""), (.settings.baseURL // ""),
+             ((.settings.apiKey // "") | if type == "string" then . else "" end)] | join("\u001f")' 2>/dev/null \
+        | while IFS=$us read -r pid purl pkey; do
+            [ -n "$purl" ] || continue
+            pm=''
+            if [ -n "$sess" ]; then
+              pm=$(printf '%s' "$sess" | jq -r --arg p "$pid" \
+                '[.data[]? | .model | select((.providerID // "") == $p) | .id][0] // empty' 2>/dev/null)
+            fi
+            printf '%s\037%s\037%s\037%s\n' "$pid" "$purl" "$pkey" "$pm" >> "$lcache.new"
+          done
+      mv "$lcache.new" "$lcache"
+      : > "$lmark"
+    fi
+    [ -r "$lcache" ] && cat "$lcache" >> "$cands"
+  fi
 fi
 
 # then its config file, for when its own API is not answering
@@ -588,20 +633,16 @@ if [ -z "$url" ] && [ ! -s "$cands" ] && [ -r "$HOME/.config/opencode-burn/remot
       [ -n "$pv" ] || [ "$rwallet" -eq 1 ] || continue
       # one line per device: host, then the provider's four fields, then
       # whether that device keeps a wallet
-      printf '%s\t%s\t%s\n' "$rh" "$pv" "$rwallet" > "$rcache"
+      printf '%s\037%s\037%s\n' "$rh" "$pv" "$rwallet" > "$rcache"
       break
     done < "$HOME/.config/opencode-burn/remote"
   fi
   if [ -s "$rcache" ]; then
-    rline=$(cat "$rcache")
-    rh=$(printf '%s' "$rline" | cut -f1)
-    rp=$(printf '%s' "$rline" | cut -f2); ru=$(printf '%s' "$rline" | cut -f3)
-    rk=$(printf '%s' "$rline" | cut -f4); rmo=$(printf '%s' "$rline" | cut -f5)
-    rw=$(printf '%s' "$rline" | cut -f6)
+    IFS=$us read -r rh rp ru rk rmo rw < "$rcache"
     if [ -n "$rp" ] && [ -n "$ru" ]; then
       # a node on that machine's own loopback has to be asked there
       case "$ru" in *127.0.0.1*|*localhost*) [ -n "$host" ] || host=$rh ;; esac
-      printf '%s\t%s\t%s\t%s\n' "$rp" "$ru" "$rk" "$rmo" >> "$cands"
+      printf '%s\037%s\037%s\037%s\n' "$rp" "$ru" "$rk" "$rmo" >> "$cands"
     fi
     [ "$rw" = 1 ] && whost=$rh
   fi
@@ -612,11 +653,11 @@ fi
 # them, the first stays, so the switch and the error both have a subject.
 if [ -z "$url" ] && [ -s "$cands" ]; then
   pick=''
-  tr '\t' '\037' < "$cands" > "$cands.us"
-  while IFS="$(printf '\037')" read -r cpid cu ckey cmdl; do
-    # only an address is ever asked, never a key or a model's name
+  while IFS=$us read -r cpid cu ckey cmdl; do
+    # a provider with no address (a local ollama configured by model name) or a
+    # non-http one is not a node to probe
     case "$cu" in http://*|https://*) ;; *) continue ;; esac
-    [ -n "$pick" ] || pick=$(printf '%s\t%s\t%s\t%s' "$cpid" "$cu" "$ckey" "$cmdl")
+    [ -n "$pick" ] || pick=$(printf '%s\037%s\037%s\037%s' "$cpid" "$cu" "$ckey" "$cmdl")
     # a loopback address on the machine this widget runs on is right here; one
     # on another machine is asked over ssh, which the pick cannot do
     case "$cu" in *127.0.0.1*|*localhost*) [ -n "$host" ] && continue ;; esac
@@ -644,14 +685,19 @@ if [ -z "$url" ] && [ -s "$cands" ]; then
     fi
     [ -n "$pcfg" ] && rm -f "$pcfg"
     if [ "$pcode" = 200 ]; then
-      pick=$(printf '%s\t%s\t%s\t%s' "$cpid" "$cu" "$ckey" "$cmdl")
+      pick=$(printf '%s\037%s\037%s\037%s' "$cpid" "$cu" "$ckey" "$cmdl")
       break
     fi
-  done < "$cands.us"
-  [ -n "$provider" ] || provider=$(printf '%s' "$pick" | cut -f1)
-  [ -n "$url" ] || url=$(printf '%s' "$pick" | cut -f2)
-  [ -n "$key" ] || key=$(printf '%s' "$pick" | cut -f3)
-  [ -n "$pmodel" ] || pmodel=$(printf '%s' "$pick" | cut -f4)
+  done < "$cands"
+  if [ -n "$pick" ]; then
+    IFS=$us read -r cpid cu ckey cmdl <<EOF
+$pick
+EOF
+    [ -n "$provider" ] || provider=$cpid
+    [ -n "$url" ] || url=$cu
+    [ -n "$key" ] || key=$ckey
+    [ -n "$pmodel" ] || pmodel=$cmdl
+  fi
 fi
 
 # a device that keeps its own wallet needs no endpoint at all, and its periods
