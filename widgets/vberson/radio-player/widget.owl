@@ -8,7 +8,7 @@ widget "radio player" {
   // genre (its tags and name): party (dance, house, pop…) jumps with paws up and sunglasses on,
   // rock headbangs with horns, chill (lofi, jazz, ambient…) sways with eyes shut, anything else
   // grooves. Paused it sits and looks; stopped it sleeps, its tail twitching now and then.
-  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.1.0"; license: "MIT"; category: "media" }
+  meta { owl: 24; description: "Internet radio from Radio Browser, with a pixel cat in headphones that dances to the station's genre"; version: "1.2.0"; license: "MIT"; category: "media" }
   size: 5x2
   minSize: 4x2
   padding: [8, 8]
@@ -124,7 +124,7 @@ widget "radio player" {
   // playing, it comes back and plays the station again; a fresh start (the phone or launcher
   // restarted) stays quiet.
   let engine = """
-    D="$HOME/.cache/radio-player"; S="$D/mpv.sock"; V=1.1.0; mkdir -p "$D"
+    D="$HOME/.cache/radio-player"; S="$D/mpv.sock"; V=1.2.0; mkdir -p "$D"
     ipc() { printf '%s\n' "$1" | socat -t 2 - "UNIX-CONNECT:$S" 2>/dev/null; }
     # One engine at a time: wait for another tile's, but take over from another version's.
     wait_turn() {
@@ -179,7 +179,9 @@ widget "radio player" {
       disarm()
       timer = mp.add_timeout(seconds, function() timer = nil; fn() end)
     end
-    local function drop() entry = nil; mp.command("stop") end
+    -- Whether mpv has begun the entry, though it may still be filling its cache before a sound comes.
+    local started = false
+    local function drop() entry = nil; started = false; mp.command("stop") end
 
     -- Fades mpv's volume to `to` percent of the chosen one, in steps.
     local fader
@@ -243,6 +245,7 @@ widget "radio player" {
     local function open()
       local r = mp.command_native({ "loadfile", station.url, "replace" })
       entry = r and r.playlist_entry_id
+      started = false
       mp.set_property_bool("pause", false)
       go(played and "retry" or "connecting")
       arm(20, function() again() end)
@@ -297,12 +300,20 @@ widget "radio player" {
       else play(get("station.json")) end
     end
 
-    mp.register_event("playback-restart", function()
-      if not entry or (phase ~= "connecting" and phase ~= "retry") then return end
+    -- On air once mpv has begun the station and its cache holds enough to play from.
+    local function on_air()
+      if not entry or not started or (phase ~= "connecting" and phase ~= "retry") then return end
+      if mp.get_property_bool("paused-for-cache", false) then return end
       disarm()
       played, played_at = true, mp.get_time()
       if rising then rising = false; fade(3, 100, 30) end
       go("playing")
+    end
+    mp.register_event("playback-restart", function()
+      if not entry or (phase ~= "connecting" and phase ~= "retry") then return end
+      started = true
+      -- mpv says it waits for its cache only just after this, so look a moment later.
+      mp.add_timeout(0.3, on_air)
     end)
     mp.register_event("end-file", function(e)
       if not entry or e.playlist_entry_id ~= entry then return end
@@ -310,11 +321,12 @@ widget "radio player" {
       if phase == "paused" then disarm(); entry = nil else again() end
     end)
     mp.observe_property("paused-for-cache", "bool", function(_, stuck)
-      if stuck and phase == "playing" then
-        go("buffering"); arm(15, again)
-      elseif not stuck and phase == "buffering" then
-        disarm(); go("playing")
-      end
+      if stuck then
+        -- A stall shorter than a second isn't worth showing; one longer than 20 s reconnects.
+        if phase == "playing" then arm(1, function() go("buffering"); arm(20, again) end) end
+      elseif phase == "buffering" then disarm(); go("playing")
+      elseif phase == "playing" then disarm()
+      else on_air() end
     end)
     mp.observe_property("metadata", "native", function() write(); song() end)
 
@@ -372,7 +384,15 @@ widget "radio player" {
       started=$(date +%s)
       rm -f "$S"
       printf '\033[2J\033[H radio engine · tap the radio tile to choose a station\n'
-      RADIO_VERSION=$V mpv --no-config --ytdl=no --idle=yes --no-video --force-window=no --script="$D/radio.lua" \
+      # So the sound doesn't crackle or break off while the phone is busy: mpv runs ahead of other
+      # programs (nice -10, still behind the audio server's -11; where that isn't allowed it runs as
+      # before), the audio server holds 1 s of sound, not 0.1 s, and gets it already as its output
+      # wants it (48 kHz, 16-bit stereo), so it has nothing to convert. A station starts once 3 s are
+      # downloaded (most send more at once, so most start as quickly), and after a stall it waits
+      # for 3 s again, so one slow moment on the network doesn't stutter.
+      RADIO_VERSION=$V nice -n -10 mpv --no-config --ytdl=no --idle=yes --no-video --force-window=no --script="$D/radio.lua" \
+          --audio-buffer=0.5 --pulse-buffer=1000 --audio-samplerate=48000 --audio-format=s16 --audio-channels=stereo \
+          --cache-pause-initial=yes --cache-pause-wait=3 \
           --volume="$vol" --cache=yes --demuxer-max-bytes=4MiB --demuxer-readahead-secs=20 \
           --network-timeout=20 --stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=10 \
           --msg-level=all=error --term-osd-bar=no
@@ -424,6 +444,15 @@ widget "radio player" {
   state volPick = null
   on status.volume { volPick = null }
   let vol = volPick ?? status.volume ?? 70
+  // What the radio is doing, in words: the song on air, or why there's none.
+  let said = cur == null || cur.url == null ? str.pick
+    : phase == "idle" ? str.asleep
+    : phase == "connecting" ? str.connecting
+    : phase == "retry" ? str.retry
+    : phase == "failed" ? str.failed
+    : phase == "buffering" ? str.buffering
+    : phase == "paused" ? str.paused
+    : (status.title ?? "") != "" ? status.title : str.onAir
 
   // Stations are {uuid, name, url, favicon, genre, info} everywhere. The ones with a star, and the last
   // ten the engine played, are kept here, so they open without the network.
@@ -547,6 +576,46 @@ widget "radio player" {
     : any(["dance", "edm", "house", "techno", "trance", "electro", "club", "disco", "drum", "dnb", "dubstep", "hardstyle", "party", "pop", "hits", "80s", "90s", "synthwave", "chiptune"], k => contains(g, k)) ? "party"
     : "groove"
   let bpm = style == "rock" ? 140 : style == "party" ? 124 : style == "chill" ? 70 : 100
+
+  // Play and pause, and stop: on the tile and on the screen.
+  component PlayButton(side = 44) {
+    Box {
+      width: side; height: side; radius: side / 2; background: accent; align: center
+      onTap: {
+        haptic()
+        if asleep && station != null && station.url != null { pending = 5 }
+        run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-toggle"]}))} '{}'")
+      }
+      Image { src: asleep || phase == "paused" ? icPlay : icPause; tint: background; width: side / 2; height: side / 2 }
+    }
+  }
+  component StopButton(side = 36) {
+    Box {
+      width: side; height: side; radius: side / 2; background: alpha(foreground, 0.08); align: center
+      onTap: { haptic(); pending = 0; run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-stop"]}))} none") }
+      Image { src: icStop; tint: muted; width: side * 0.45; height: side * 0.45 }
+    }
+  }
+  // A station's logo, over its first letter, which shows while the logo loads or if it won't.
+  component Logo(s, side = 40) {
+    Box {
+      width: side; height: side; radius: side / 4; background: alpha(accent, 0.15); align: center
+      Text { text: upper(take(s.name ?? "", 1)); bold: true; color: accent; align: center }
+      if startsWith(s.favicon ?? "", "https://") {
+        Image { src: s.favicon; width: side; height: side; radius: side / 4; fit: cover }
+      }
+    }
+  }
+  // Three bars that jump while music plays, calmer for a chill station.
+  component Bars(h = 12) {
+    Canvas {
+      width: 14; height: h
+      for k in range(3) {
+        let bar = max(2, round(abs(sin(time * (style == "chill" ? 2.5 : 6) + k * 2.1)) * h))
+        rect(k * 5, h - bar, 3, bar, radius: 1, color: accent)
+      }
+    }
+  }
 
   // An arrow on the tile: the station before or after this one.
   component Step(dir) {
@@ -711,65 +780,40 @@ kkk.
 
     Column {
       weight: 1; gap: 4
-      Column {
-        gap: 0
+      // The station: its logo, its name, and what it plays now or what the radio is doing.
+      Row {
+        gap: 10; align: center
         onTap: { screen(); if tab == "" { tab = len(favorites) > 0 ? "fav" : "all"; refresh() } }
-        Row {
-          gap: 6; align: center
-          Text { text: cur.name ?? str.radio; bold: true; maxLines: 1; weight: 1 }
-          if (status.sleepAt ?? 0) > (now ?? 0) {
-            Text { text: "☾ ${str.min(ceil((status.sleepAt - now) / 60))}"; style: small; color: muted; maxLines: 1 }
-          } else if alarmAt > 0 {
-            Text { text: "⏰ ${fmtTime(alarmAt, "HH:mm")}"; style: small; color: muted; maxLines: 1 }
-          }
+        if cur != null && cur.url != null {
+          Logo { s: cur; side: 40 }
         }
-        Text {
-          style: small; color: moving ? accent : muted; maxLines: 2
-          text: cur == null || cur.url == null ? str.pick
-            : phase == "idle" ? str.asleep
-            : phase == "connecting" ? str.connecting
-            : phase == "retry" ? str.retry
-            : phase == "failed" ? str.failed
-            : phase == "buffering" ? str.buffering
-            : phase == "paused" ? str.paused
-            : (status.title ?? "") != "" ? status.title : str.onAir
+        Column {
+          weight: 1; gap: 0
+          Row {
+            gap: 6; align: center
+            Text { text: cur.name ?? str.radio; bold: true; maxLines: 1; weight: 1 }
+            if (status.sleepAt ?? 0) > (now ?? 0) {
+              Text { text: "☾ ${str.min(ceil((status.sleepAt - now) / 60))}"; style: small; color: muted; maxLines: 1 }
+            } else if alarmAt > 0 {
+              Text { text: "⏰ ${fmtTime(alarmAt, "HH:mm")}"; style: small; color: muted; maxLines: 1 }
+            }
+          }
+          Row {
+            gap: 6; align: center
+            if moving { Bars { h: 12 } }
+            Text { text: said; style: small; color: moving ? accent : phase == "failed" ? red : muted; maxLines: 2; weight: 1 }
+          }
         }
       }
       Spacer { weight: 1 }
       Row {
-        gap: 8; align: center
-        // What's left beside the cat, for the arrows first and then the station's logo.
-        let room = (tileWidth ?? 339) - 186 - (asleep ? 0 : 42)
+        gap: 6; align: center
         let arrows = len(ring) > 1 && (tileWidth ?? 339) >= 300
         if arrows { Step { dir: -1 } }
-        Box {
-          width: 40; height: 40; radius: 20; background: accent; align: center
-          onTap: {
-            if asleep && station != null && station.url != null { pending = 5 }
-            run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-toggle"]}))} '{}'")
-          }
-          Image { src: asleep || phase == "paused" ? icPlay : icPause; tint: background; width: 22; height: 22 }
-        }
+        PlayButton { side: 44 }
         if arrows { Step { dir: 1 } }
-        if !asleep {
-          Box {
-            width: 34; height: 34; radius: 17; background: surface; align: center
-            onTap: { pending = 0; run("bash -c ${sh(ctl)} radio ${sh(toJson({command: ["script-message", "radio-stop"]}))} none") }
-            Image { src: icStop; tint: muted; width: 16; height: 16 }
-          }
-        }
         Spacer { weight: 1 }
-        if cur != null && cur.url != null && room - (arrows ? 76 : 0) >= 58 {
-          Box {
-            width: 34; height: 34; radius: 10; background: surface; align: center
-            onTap: { screen(); if tab == "" { tab = len(favorites) > 0 ? "fav" : "all"; refresh() } }
-            // The letter lies under the logo, so a logo that won't load leaves the letter showing.
-            Text { text: upper(take(cur.name ?? "", 1)); bold: true; color: accent; align: center }
-            if startsWith(cur.favicon ?? "", "https://") {
-              Image { src: cur.favicon; width: 34; height: 34; radius: 10; fit: cover }
-            }
-          }
-        }
+        if !asleep { StopButton { side: 36 } }
       }
       Row {
         gap: 6; align: center
@@ -785,9 +829,26 @@ kkk.
   }
 
   screen {
-    title: cur.name ?? str.radio
+    title: str.radio
     Column {
       gap: 8
+      if cur != null && cur.url != null {
+        Row {
+          gap: 12; align: center; padding: [10, 10]; radius: 12 * corners; background: surface
+          Logo { s: cur; side: 52 }
+          Column {
+            weight: 1; gap: 2
+            Text { text: cur.name ?? ""; bold: true; maxLines: 1 }
+            Row {
+              gap: 6; align: center
+              if moving { Bars { h: 12 } }
+              Text { text: said; style: small; color: moving ? accent : phase == "failed" ? red : muted; maxLines: 2; weight: 1 }
+            }
+          }
+          if !asleep { StopButton { side: 40 } }
+          PlayButton { side: 48 }
+        }
+      }
       Row {
         gap: 6
         for t in ["fav", "recent", "all", "songs", "more"] {
