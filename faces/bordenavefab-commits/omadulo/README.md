@@ -11,9 +11,9 @@ https://github.com/bordenavefab-commits/omadulo
 - **Animations**: two-tab studio (**Editor** & **Player**) with single-axis (`k` or `N`) transitions, live preview, 30 FPS playback, sequence chaining, and smooth 24 FPS H.264 MP4 export via `ffmpeg`.
 - **String Art**: hollow ring workshop with full-width laser notches (`0.1 mm` steps) or midpoint nail markers, step-by-step construction guide with color-coded thread swatches, auto-saved projects, and 1:1 mm **Laser SVG** + **200 DPI Paper Template PNG** exports.
 - **Collection**: 3 categories (Figures, String Art projects, Animations) with real cached PNG thumbnails.
-- **9 languages**: English (default), French, German, Spanish, Italian, Russian, Chinese, Korean, Japanese.
+- **9 languages**: English (default), French, German, Spanish, Italian, Russian, Chinese, Korean, Japanese (including localized export error messages).
 - **Dynamic themes**: follows Omalauncher & Omarchy native theme tokens.
 
 ## About the embedded bundle
 
-`face.owl` is generated from the source repository with `scripts/build_store_face.py`. To make one-click Store installation self-contained (with no external downloads), it embeds the 4 Python helper scripts (`src/render/export_figure.py`, `src/render/export_string_art.py`, `src/render/export_animation.py`, `src/render/thumb_cache.py`) and `src/i18n/translations.json` as an XZ-compressed, SHA-256-verified JSON bundle extracted once into `~/.local/share/omadulo`.
+`face.owl` is generated from the source repository with `scripts/build_store_face.py`. To make one-click Store installation self-contained (with no external downloads), it embeds the 5 Python helper scripts (`src/render/export_i18n.py`, `src/render/export_figure.py`, `src/render/export_string_art.py`, `src/render/export_animation.py`, `src/render/thumb_cache.py`) and `src/i18n/translations.json` as an XZ-compressed, SHA-256-verified JSON bundle extracted once into `~/.local/share/omadulo`.
