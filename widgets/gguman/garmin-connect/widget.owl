@@ -1,0 +1,1257 @@
+widget "Garmin Connect" {
+  page: 1
+  order: 4
+  size: 3x3
+  minSize: 3x3
+  fps: 15
+
+  requires { pacman: ["python"] }
+
+  meta {
+    owl: 19
+    description: "Garmin Connect today: sleep, training load and body battery rings, plus steps and workouts on tap"
+    version: "1.1"
+    license: "MIT"
+    category: "sport"
+  }
+
+  // The Python helper is embedded so the widget is one self-contained file. Signing in creates
+  // a private venv and keeps only an OAuth token in ~/.config/garmin-connect.
+  let helper = """
+    # Garmin Connect helper for the omalauncher widget.
+    # Usage: today | login | logout (optional language code as the second argument)
+    from __future__ import annotations
+
+    import getpass
+    import json
+    import subprocess
+    import sys
+    import time
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    CONFIG_DIR = Path.home() / ".config" / "garmin-connect"
+    TOKENSTORE = CONFIG_DIR / "tokens.json"
+    CACHE = Path.home() / ".cache" / "garmin-connect" / "today.json"
+    WIDGET = "garmin-connect.owl"
+    LANG_CODE = (sys.argv[2] if len(sys.argv) > 2 else "en").split("-")[0].lower()
+    RU = LANG_CODE == "ru"
+
+
+    def t(en: str, ru: str) -> str:
+        return ru if RU else en
+
+
+    def emit(payload: dict) -> None:
+        print(json.dumps(payload, ensure_ascii=False))
+
+
+    def write_private_json(path: Path, payload: dict) -> None:
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                path.parent.chmod(0o700)
+            except OSError:
+                pass
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+
+    def read_cache() -> dict | None:
+        try:
+            data = json.loads(CACHE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) and data.get("state") == "ok" else None
+        except Exception:
+            return None
+
+
+    def safe(fn, default=None):
+        try:
+            return fn()
+        except Exception:
+            return default
+
+
+    def as_number(value):
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+
+    def as_int(value):
+        number = as_number(value)
+        return int(round(number)) if number is not None else None
+
+
+    def refresh_widget() -> None:
+        try:
+            subprocess.run(
+                ["owl-send", WIDGET, "refresh"],
+                timeout=5,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+    def latest_body_battery(entries) -> int | None:
+        if isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list):
+            return None
+        for entry in reversed(entries):
+            if not isinstance(entry, dict):
+                continue
+            points = entry.get("bodyBatteryValuesArray") or []
+            if not isinstance(points, list):
+                continue
+            for point in reversed(points):
+                value = None
+                if isinstance(point, (list, tuple)) and len(point) > 1:
+                    value = as_int(point[1])
+                elif isinstance(point, dict):
+                    value = as_int(point.get("value") or point.get("bodyBatteryLevel"))
+                if value is not None:
+                    return value
+        return None
+
+
+    def extract_sleep(raw) -> dict:
+        dto = {}
+        if isinstance(raw, dict):
+            candidate = raw.get("dailySleepDTO")
+            if isinstance(candidate, dict):
+                dto = candidate
+            else:
+                dto = raw
+
+        score = None
+        scores = dto.get("sleepScores")
+        if isinstance(scores, dict):
+            overall = scores.get("overall")
+            if isinstance(overall, dict):
+                score = as_int(overall.get("value"))
+            else:
+                score = as_int(overall)
+        if score is None:
+            score = as_int(dto.get("sleepScore"))
+
+        return {
+            "seconds": as_int(dto.get("sleepTimeSeconds")),
+            "deep": as_int(dto.get("deepSleepSeconds")),
+            "light": as_int(dto.get("lightSleepSeconds")),
+            "rem": as_int(dto.get("remSleepSeconds")),
+            "awake": as_int(dto.get("awakeSleepSeconds")),
+            "score": score,
+            "spo2": as_number(dto.get("avgSpO2")),
+            "respiration": as_number(dto.get("averageRespirationValue")),
+        }
+
+
+    def extract_readiness(raw) -> dict | None:
+        if isinstance(raw, dict):
+            items = [raw]
+        elif isinstance(raw, list):
+            items = [x for x in raw if isinstance(x, dict)]
+        else:
+            items = []
+        items = [x for x in items if as_int(x.get("score")) is not None]
+        if not items:
+            return None
+
+        def stamp(item):
+            return str(item.get("timestampLocal") or item.get("timestamp") or "")
+
+        latest = max(items, key=stamp)
+        return {
+            "score": as_int(latest.get("score")),
+            "level": latest.get("level"),
+            "feedback": latest.get("feedbackShort") or latest.get("feedbackLong"),
+            "recoveryMinutes": as_int(latest.get("recoveryTime")),
+        }
+
+
+    def latest_heart_rate(raw) -> int | None:
+        if not isinstance(raw, dict):
+            return None
+        values = raw.get("heartRateValues")
+        if not isinstance(values, list):
+            return None
+        for point in reversed(values):
+            value = None
+            if isinstance(point, (list, tuple)) and len(point) > 1:
+                value = as_int(point[1])
+            elif isinstance(point, dict):
+                value = as_int(point.get("heartRate") or point.get("heartrate") or point.get("value"))
+            if value is not None:
+                return value
+        return None
+
+
+    def extract_vo2max(raw) -> dict:
+        if not isinstance(raw, dict):
+            return {}
+        vo2 = raw.get("mostRecentVO2Max")
+        if not isinstance(vo2, dict):
+            return {}
+        generic = vo2.get("generic")
+        if not isinstance(generic, dict):
+            generic = {}
+        cycling = vo2.get("cycling")
+        if not isinstance(cycling, dict):
+            cycling = {}
+        value = as_number(generic.get("vo2MaxValue"))
+        if value is None:
+            value = as_number(cycling.get("vo2MaxValue"))
+        age = as_int(generic.get("fitnessAge"))
+        if age is None:
+            age = as_int(cycling.get("fitnessAge"))
+        return {"vo2max": value, "fitnessAge": age}
+
+
+    def extract_training_load(raw) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        latest = raw.get("mostRecentTrainingStatus")
+        if not isinstance(latest, dict):
+            return None
+        data = latest.get("latestTrainingStatusData")
+        if not isinstance(data, dict) or not data:
+            return None
+        entries = [x for x in data.values() if isinstance(x, dict)]
+        if not entries:
+            return None
+        entry = max(entries, key=lambda x: as_int(x.get("timestamp")) or 0)
+        acute = entry.get("acuteTrainingLoadDTO")
+        if not isinstance(acute, dict):
+            return None
+        return {
+            "acute": as_int(acute.get("dailyTrainingLoadAcute")),
+            "chronic": as_int(acute.get("dailyTrainingLoadChronic")),
+            "ratio": as_number(acute.get("dailyAcuteChronicWorkloadRatio")),
+            "status": acute.get("acwrStatus"),
+            "feedback": entry.get("trainingStatusFeedbackPhrase"),
+        }
+
+
+    def extract_activities(raw) -> list[dict]:
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return []
+        result = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            activity_type = item.get("activityType")
+            type_key = None
+            if isinstance(activity_type, dict):
+                type_key = activity_type.get("typeKey")
+            result.append(
+                {
+                    "id": item.get("activityId"),
+                    "name": item.get("activityName") or "",
+                    "type": type_key or "other",
+                    "start": item.get("startTimeLocal") or item.get("startTimeGMT"),
+                    "duration": as_int(item.get("duration")),
+                    "distance": as_number(item.get("distance")),
+                    "calories": as_int(item.get("calories")),
+                    "avgHr": as_int(item.get("averageHR")),
+                    "maxHr": as_int(item.get("maxHR")),
+                }
+            )
+        result.sort(key=lambda x: str(x.get("start") or ""), reverse=True)
+        return result[:6]
+
+
+    def extract_week(raw, week_start: date, today: date, goal: int | None) -> list[dict]:
+        items = []
+        if isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict):
+            for key in ("dailyStepCounts", "dailySteps", "steps"):
+                if isinstance(raw.get(key), list):
+                    items = raw[key]
+                    break
+            if not items and raw.get("calendarDate"):
+                items = [raw]
+
+        by_date = {}
+        for item in items:
+            if isinstance(item, dict) and item.get("calendarDate"):
+                by_date[str(item["calendarDate"])[:10]] = item
+
+        week = []
+        for offset in range(7):
+            day = week_start + timedelta(days=offset)
+            iso = day.isoformat()
+            item = by_date.get(iso) or {}
+            week.append(
+                {
+                    "date": iso,
+                    "steps": as_int(item.get("totalSteps")) or 0,
+                    "goal": as_int(item.get("stepGoal")) or goal,
+                }
+            )
+        return week
+
+
+    def fetch_today(g) -> dict:
+        today_d = date.today()
+        today = today_d.isoformat()
+        week_start_d = today_d - timedelta(days=6)
+        week_start = week_start_d.isoformat()
+
+        summary = safe(lambda: g.get_user_summary(today)) or {}
+        if not isinstance(summary, dict) or not summary:
+            raise RuntimeError(t("Garmin Connect returned no data for today", "Garmin Connect не вернул данные за сегодня"))
+
+        sleep_raw = safe(lambda: g.get_sleep_data(today))
+        battery_raw = safe(lambda: g.get_body_battery(today, today))
+        hrv_raw = safe(lambda: g.get_hrv_data(today))
+        hr_raw = safe(lambda: g.get_heart_rates(today))
+        readiness_raw = safe(lambda: g.get_training_readiness(today))
+        training_status_raw = safe(lambda: g.get_training_status(today))
+        activities_raw = safe(lambda: g.get_activities_by_date(week_start, today))
+        steps_raw = safe(lambda: g.get_daily_steps(week_start, today))
+
+        goal = as_int(summary.get("dailyStepGoal"))
+        if goal is None:
+            for item in steps_raw if isinstance(steps_raw, list) else []:
+                if isinstance(item, dict) and item.get("stepGoal"):
+                    goal = as_int(item.get("stepGoal"))
+                    break
+
+        battery = latest_body_battery(battery_raw)
+        if battery is None:
+            for key in (
+                "bodyBatteryMostRecentValue",
+                "bodyBatteryAtWakeTime",
+                "bodyBatteryHighestValue",
+            ):
+                battery = as_int(summary.get(key))
+                if battery is not None:
+                    break
+
+        hrv_summary = None
+        if isinstance(hrv_raw, dict):
+            hrv_summary = hrv_raw.get("hrvSummary")
+            if not isinstance(hrv_summary, dict):
+                hrv_summary = {}
+
+        payload = {
+            "state": "ok",
+            "date": today,
+            "updated": int(time.time()),
+            "offline": False,
+            "steps": as_int(summary.get("totalSteps")),
+            "stepGoal": goal,
+            "distance": as_number(summary.get("totalDistanceMeters")),
+            "calories": as_number(summary.get("totalKilocalories")),
+            "activeCalories": as_number(summary.get("activeKilocalories")),
+            "currentHr": latest_heart_rate(hr_raw),
+            "restingHr": as_int(summary.get("restingHeartRate")),
+            "minHr": as_int(summary.get("minHeartRate")),
+            "maxHr": as_int(summary.get("maxHeartRate")),
+            "stress": as_int(summary.get("averageStressLevel")),
+            "maxStress": as_int(summary.get("maxStressLevel")),
+            "floors": as_number(summary.get("floorsAscended")),
+            "intensityModerate": as_int(summary.get("moderateIntensityMinutes")),
+            "intensityVigorous": as_int(summary.get("vigorousIntensityMinutes")),
+            "activeSeconds": as_int(summary.get("activeSeconds")),
+            "bodyBattery": battery,
+            "bodyBatteryHigh": as_int(summary.get("bodyBatteryHighestValue")),
+            "bodyBatteryLow": as_int(summary.get("bodyBatteryLowestValue")),
+            "sleep": extract_sleep(sleep_raw),
+            "hrv": as_number(hrv_summary.get("lastNightAvg")) if hrv_summary else None,
+            "hrvWeekly": as_number(hrv_summary.get("weeklyAvg")) if hrv_summary else None,
+            "hrvStatus": hrv_summary.get("status") if hrv_summary else None,
+            "readiness": extract_readiness(readiness_raw),
+            "trainingLoad": extract_training_load(training_status_raw),
+            "vo2max": extract_vo2max(training_status_raw).get("vo2max"),
+            "fitnessAge": extract_vo2max(training_status_raw).get("fitnessAge"),
+            "activities": extract_activities(activities_raw),
+            "week": extract_week(steps_raw, week_start_d, today_d, goal),
+        }
+        return payload
+
+
+    def cmd_today() -> int:
+        if not TOKENSTORE.exists():
+            emit({"state": "login"})
+            return 0
+
+        try:
+            from garminconnect import Garmin, GarminConnectAuthenticationError
+        except Exception as exc:
+            emit({"state": "error", "error": f"garminconnect: {exc}"})
+            return 0
+
+        try:
+            g = Garmin(retry_attempts=2, retry_min_wait=0.5, retry_max_wait=2)
+            g.login(tokenstore=str(TOKENSTORE))
+        except GarminConnectAuthenticationError as exc:
+            emit({"state": "login", "error": str(exc)})
+            return 0
+        except Exception as exc:
+            cached = read_cache()
+            if cached is not None:
+                cached = {**cached, "offline": True}
+                emit(cached)
+            else:
+                emit({"state": "error", "error": str(exc)})
+            return 0
+
+        try:
+            try:
+                TOKENSTORE.chmod(0o600)
+            except OSError:
+                pass
+            payload = fetch_today(g)
+            write_private_json(CACHE, payload)
+            emit(payload)
+        except Exception as exc:
+            cached = read_cache()
+            if cached is not None:
+                emit({**cached, "offline": True})
+            else:
+                emit({"state": "error", "error": str(exc)})
+        return 0
+
+
+    def cmd_login() -> int:
+        try:
+            from garminconnect import Garmin
+        except Exception as exc:
+            print(t(f"Could not load garminconnect: {exc}", f"Не удалось загрузить garminconnect: {exc}"))
+            input(t("Press Enter to close…", "Нажмите Enter, чтобы закрыть…"))
+            return 1
+
+        if TOKENSTORE.exists():
+            try:
+                g = Garmin(retry_attempts=1)
+                g.login(tokenstore=str(TOKENSTORE))
+                print(t("Already signed in to Garmin Connect.", "Вход в Garmin Connect уже выполнен."))
+                refresh_widget()
+                return 0
+            except Exception:
+                pass
+
+        print(t("Sign in to Garmin Connect", "Вход в Garmin Connect"))
+        print(t("The password is not saved on the phone — only an access token.", "Пароль не сохраняется на телефоне — только токен доступа."))
+        try:
+            email = input(t("Garmin email: ", "Email Garmin: ")).strip()
+            if not email:
+                print(t("No email entered.", "Email не указан."))
+                return 1
+            password = getpass.getpass(t("Password: ", "Пароль: "))
+            if not password:
+                print(t("No password entered.", "Пароль не указан."))
+                return 1
+            g = Garmin(
+                email,
+                password,
+                prompt_mfa=lambda: input(t("Verification code (MFA): ", "Код подтверждения (MFA): ")).strip(),
+                retry_attempts=2,
+                retry_min_wait=0.5,
+                retry_max_wait=2,
+            )
+            g.login(tokenstore=str(TOKENSTORE))
+            try:
+                TOKENSTORE.chmod(0o600)
+            except OSError:
+                pass
+        except KeyboardInterrupt:
+            print(t("\nCancelled.", "\nОтменено."))
+            return 1
+        except Exception as exc:
+            print(t(f"\nCould not sign in: {exc}", f"\nНе удалось войти: {exc}"))
+            input(t("Press Enter to close…", "Нажмите Enter, чтобы закрыть…"))
+            return 1
+
+        print(t("Done! Token saved; the widget will refresh.", "Готово! Токен сохранён, виджет обновится."))
+        refresh_widget()
+        return 0
+
+
+    def cmd_logout() -> int:
+        for path in (TOKENSTORE, CACHE):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        print(t("Signed out of Garmin Connect.", "Выход из Garmin Connect выполнен."))
+        refresh_widget()
+        return 0
+
+
+    def main() -> int:
+        command = sys.argv[1] if len(sys.argv) > 1 else "today"
+        if command == "login":
+            return cmd_login()
+        if command == "logout":
+            return cmd_logout()
+        return cmd_today()
+
+
+    if __name__ == "__main__":
+        try:
+            sys.exit(main())
+        except KeyboardInterrupt:
+            sys.exit(1)
+        except Exception as exc:
+            emit({"state": "error", "error": str(exc)})
+            sys.exit(0)
+"""
+
+  source now = clock every 1m
+  source tapClock = clock every 1s
+  source g = cmd("p=~/.local/share/garmin-connect/venv/bin/python; [ -x $p ] || p=python; $p -c ${sh(helper)} today ${sh(lang())}") every 24h json timeout 45s
+
+  state tapLastTime = -10
+  state tapAt = 0
+  state secTime = 0
+  state screenMode = "widget"
+  state miniOn = {sleep: true, load: true, battery: true} persist
+  state miniTextPos = "top" persist
+  state refreshMin = 15 persist
+  state lastRefresh = 0
+  state menu = ""
+  state expSleep = true persist
+  state expHealth = true persist
+  state expHrv = true persist
+  state expWeek = true persist
+  state expActivities = true persist
+
+  strings {
+    en {
+      title: "garmin connect"; steps: "steps"; bodyBattery: "battery"; sleep: "sleep"; hr: "pulse"
+      load: "load"
+      restingHr: "resting pulse"; calories: "calories"; distance: "distance"; stress: "stress"; km: "km"
+      offline: "offline"; updated: "updated"; loading: "loading…"
+      loginTitle: "Sign in to Garmin Connect"; loginHint: "Enter your Garmin email and password in the terminal. The password is not saved; only an access token stays on this phone."; signIn: "Sign in"
+      error: "Could not load Garmin data"; retry: "Retry"
+      goalShort: (goal, pct) => "goal ${goal} · ${pct}%"
+      goalSteps: (n, pct) => "${n} steps · ${pct}% of goal"
+      active: "active"; floors: "floors"; intensity: "intensity"; week: "steps, last 7 days"
+      sleepDeep: "deep"; sleepLight: "light"; sleepRem: "REM"; sleepAwake: "awake"; sleepScore: "score"
+      readiness: "training readiness"; readinessLevel: l => lower(l ?? "")
+      hrv: "HRV"; hrvWeekly: "7-day avg"; hrvStatus: s => lower(replace(s ?? "", "_", " "))
+      recovery: h => h == null ? "" : "recovery ${h} min"
+      high: "high"; low: "low"; avg: "avg"; max: "max"
+      activities: "workouts, last 7 days"; noActivities: "No workouts in the last 7 days."
+      openApp: "Open Garmin Connect"; refresh: "Refresh"; signOut: "Sign out"
+      settings: "Settings"; sectionMini: "Mini widget"; sectionMiniHint: "Rings on the home screen"
+      sectionExpanded: "Expanded view"; sectionExpandedHint: "What shows on a single tap"
+      health: "health"; on: "on"; off: "off"; openExpanded: "Open expanded view"
+      sleepScoreName: "sleep score"; sleepDurName: "sleep time"; activeCal: "active kcal"
+      activeMinutes: "active minutes"; maxStressName: "max stress"; hrv7: "HRV 7d"
+      recoveryName: "recovery"; respiration: "breathing"; fitnessAge: "fitness age"
+      spo2: "SpO2"; vo2max: "VO2max"
+      textPos: "text position"; posTop: "top"; posBottom: "bottom"; posLeft: "left"; posRight: "right"; posInside: "inside ring"
+      refreshRate: "update frequency"; rateLabel: m => m == 60 ? "1 h" : "${m} min"
+      weekSteps: "weekly steps"; workouts: "workouts"
+      hoursMinutes: s => s == null ? "—" : "${floor(s / 3600)}:${pad(floor(s % 3600 / 60), 2, "0")}"
+      activityType: t => get({
+        "running": "running", "walking": "walking", "hiking": "hiking", "cycling": "cycling",
+        "road_biking": "cycling", "indoor_cycling": "indoor cycling", "mountain_biking": "mountain biking",
+        "treadmill_running": "treadmill", "trail_running": "trail running", "strength_training": "strength",
+        "functional_strength_training": "functional strength", "cardio_training": "cardio", "yoga": "yoga",
+        "pilates": "pilates", "swimming": "swimming", "open_water_swimming": "open water swimming",
+        "elliptical": "elliptical", "rowing": "rowing", "stair_climbing": "stair climbing", "hiit": "HIIT",
+        "breathwork": "breathwork", "other": "workout"
+      }, t, replace(t ?? "workout", "_", " "))
+    }
+    ru {
+      title: "garmin connect"; steps: "шаги"; bodyBattery: "батарейка"; sleep: "сон"; hr: "пульс"
+      load: "нагрузка"
+      restingHr: "пульс покоя"; calories: "калории"; distance: "дистанция"; stress: "стресс"; km: "км"
+      offline: "офлайн"; updated: "обновлено"; loading: "загрузка…"
+      loginTitle: "Вход в Garmin Connect"; loginHint: "Введите email и пароль Garmin в терминале. Пароль не сохраняется — на телефоне остаётся только токен доступа."; signIn: "Войти"
+      error: "Не удалось получить данные Garmin"; retry: "Повторить"
+      goalShort: (goal, pct) => "цель ${goal} · ${pct}%"
+      goalSteps: (n, pct) => "${n} шагов · ${pct}% цели"
+      active: "активные"; floors: "этажи"; intensity: "активность"; week: "шаги за 7 дней"
+      sleepDeep: "глубокий"; sleepLight: "лёгкий"; sleepRem: "REM"; sleepAwake: "бодрств."; sleepScore: "оценка"
+      readiness: "готовность"; readinessLevel: l => get({
+        "PRIME": "отличная", "HIGH": "высокая", "MODERATE": "средняя", "LOW": "низкая", "POOR": "плохая"
+      }, upper(l ?? ""), lower(l ?? ""))
+      hrv: "HRV"; hrvWeekly: "среднее за 7 дней"; hrvStatus: s => get({
+        "BALANCED": "сбалансированный", "UNBALANCED": "несбалансированный", "LOW": "низкий", "POOR": "плохой"
+      }, upper(s ?? ""), lower(replace(s ?? "", "_", " ")))
+      recovery: h => h == null ? "" : "восстановление ${h} мин"
+      high: "макс"; low: "мин"; avg: "сред"; max: "максимум"
+      activities: "тренировки за неделю"; noActivities: "За последние 7 дней тренировок нет."
+      openApp: "Открыть Garmin Connect"; refresh: "Обновить"; signOut: "Выйти"
+      settings: "Настройки"; sectionMini: "Мини-виджет"; sectionMiniHint: "Кольца на главном экране"
+      sectionExpanded: "Раскрытый вид"; sectionExpandedHint: "Что показывать при одном нажатии"
+      health: "здоровье"; on: "вкл"; off: "выкл"; openExpanded: "Открыть раскрытый вид"
+      sleepScoreName: "сон: оценка"; sleepDurName: "сон: время"; activeCal: "активные ккал"
+      activeMinutes: "активные минуты"; maxStressName: "макс. стресс"; hrv7: "HRV 7д"
+      recoveryName: "восстановление"; respiration: "дыхание"; fitnessAge: "возраст"
+      spo2: "SpO2"; vo2max: "VO2max"
+      textPos: "положение текста"; posTop: "сверху"; posBottom: "снизу"; posLeft: "слева"; posRight: "справа"; posInside: "внутри кольца"
+      refreshRate: "частота обновления"; rateLabel: m => m == 60 ? "1 ч" : "${m} мин"
+      weekSteps: "шаги за неделю"; workouts: "тренировки"
+      hoursMinutes: s => s == null ? "—" : "${floor(s / 3600)}:${pad(floor(s % 3600 / 60), 2, "0")}"
+      activityType: t => get({
+        "running": "бег", "walking": "ходьба", "hiking": "поход", "cycling": "велосипед",
+        "road_biking": "велосипед", "indoor_cycling": "велотренажёр", "mountain_biking": "маунтинбайк",
+        "treadmill_running": "беговая дорожка", "trail_running": "трейл", "strength_training": "силовая",
+        "functional_strength_training": "функциональная", "cardio_training": "кардио", "yoga": "йога",
+        "pilates": "пилатес", "swimming": "плавание", "open_water_swimming": "плавание на открытой воде",
+        "elliptical": "эллипсоид", "rowing": "гребля", "stair_climbing": "лестница", "hiit": "HIIT",
+        "breathwork": "дыхание", "other": "другое"
+      }, t, replace(t ?? "workout", "_", " "))
+    }
+  }
+
+  let has = g != null && g.state == "ok"
+  let d = has ? g : {}
+  let loggedIn = g != null && g.state != "login"
+  let rawSteps = d.steps
+  let steps = rawSteps == null ? null : num(rawSteps)
+  let goal = d.stepGoal == null ? 10000 : num(d.stepGoal)
+  let pct = steps == null || goal <= 0 ? 0 : steps / goal * 100
+  let distanceKm = d.distance == null ? null : num(d.distance) / 1000
+  let calories = d.calories == null ? null : num(d.calories)
+  let activeCalories = d.activeCalories == null ? null : num(d.activeCalories)
+  let floors = d.floors == null ? null : num(d.floors)
+  let currentHrRaw = d.currentHr != null ? d.currentHr : d.restingHr
+  let currentHr = currentHrRaw == null ? null : num(currentHrRaw)
+  let restingHr = d.restingHr == null ? null : num(d.restingHr)
+  let minHr = d.minHr == null ? null : num(d.minHr)
+  let maxHr = d.maxHr == null ? null : num(d.maxHr)
+  let stress = d.stress == null ? null : num(d.stress)
+  let maxStress = d.maxStress == null ? null : num(d.maxStress)
+  let bb = d.bodyBattery == null ? null : num(d.bodyBattery)
+  let bbHigh = d.bodyBatteryHigh == null ? null : num(d.bodyBatteryHigh)
+  let bbLow = d.bodyBatteryLow == null ? null : num(d.bodyBatteryLow)
+  let intensity = (d.intensityModerate == null && d.intensityVigorous == null) ? null : (num(d.intensityModerate ?? 0) + 2 * num(d.intensityVigorous ?? 0))
+  let sl = d.sleep ?? {}
+  let slSec = sl.seconds == null ? null : num(sl.seconds)
+  let slDeep = sl.deep == null ? 0 : num(sl.deep)
+  let slLight = sl.light == null ? 0 : num(sl.light)
+  let slRem = sl.rem == null ? 0 : num(sl.rem)
+  let slAwake = sl.awake == null ? 0 : num(sl.awake)
+  let slScore = sl.score == null ? null : num(sl.score)
+  let sleepTotal = slDeep + slLight + slRem + slAwake
+  let tl = d.trainingLoad ?? {}
+  let loadAcute = tl.acute == null ? null : num(tl.acute)
+  let loadChronic = tl.chronic == null ? null : num(tl.chronic)
+  let loadRatio = tl.ratio == null ? (loadAcute != null && loadChronic != null && loadChronic > 0 ? loadAcute / loadChronic : null) : num(tl.ratio)
+  let loadPct = loadRatio == null ? 0 : clamp(loadRatio / 1.5 * 100, 0, 100)
+  let loadStatus = tl.status
+  let hrv = d.hrv == null ? null : num(d.hrv)
+  let hrvWeekly = d.hrvWeekly == null ? null : num(d.hrvWeekly)
+  let hrvStatus = d.hrvStatus
+  let rd = d.readiness
+  let rdScore = rd == null || rd.score == null ? null : num(rd.score)
+  let rdLevel = rd == null ? null : rd.level
+  let rdFeedback = rd == null ? null : rd.feedback
+  let rdRecovery = rd == null ? null : rd.recoveryMinutes
+  let activities = d.activities ?? []
+  let week = d.week ?? []
+  let peakRaw = len(week) > 0 ? max(week.map(w => w.steps ?? 0)) : 1
+  let peak = peakRaw > 0 ? peakRaw : 1
+  let activeSeconds = d.activeSeconds == null ? null : num(d.activeSeconds)
+  let spo2 = sl.spo2 == null ? null : num(sl.spo2)
+  let respiration = sl.respiration == null ? null : num(sl.respiration)
+  let vo2max = d.vo2max == null ? null : num(d.vo2max)
+  let fitnessAge = d.fitnessAge == null ? null : num(d.fitnessAge)
+  let weekSteps = sum(week, w => w.steps ?? 0)
+  let workoutsCount = len(activities)
+
+  let bbColor = bb == null ? muted : bb >= 60 ? green : bb >= 30 ? yellow : red
+  let sleepColor = slScore == null ? muted : slScore >= 80 ? green : slScore >= 60 ? yellow : red
+  let stressColor = stress == null ? muted : stress <= 25 ? green : stress <= 50 ? yellow : red
+  let readinessColor = rdScore == null ? muted : rdScore >= 70 ? green : rdScore >= 50 ? yellow : red
+  let loadColor = loadStatus == null ? muted : loadStatus == "OPTIMAL" ? green : loadStatus == "HIGH" ? red : loadStatus == "LOW" ? blue : yellow
+
+  let ringColorSleep = blue
+  let ringColorLoad = orange
+  let ringColorBattery = green
+  let textPosLabel = miniTextPos == "inside" ? str.posInside : miniTextPos == "bottom" ? str.posBottom : miniTextPos == "left" ? str.posLeft : miniTextPos == "right" ? str.posRight : str.posTop
+  let refreshLabel = str.rateLabel(refreshMin)
+  let posAngle = miniTextPos == "bottom" ? 180 : miniTextPos == "left" ? 270 : miniTextPos == "right" ? 90 : 0
+
+  let metrics = [
+    {key: "sleep", name: str.sleepScoreName, label: "${str.sleep} ${slScore != null ? round(slScore) : str.hoursMinutes(slSec)}", pct: clamp(slScore ?? 0, 0, 100), color: blue},
+    {key: "sleepTime", name: str.sleepDurName, label: "${str.sleep} ${str.hoursMinutes(slSec)}", pct: clamp((slSec ?? 0) / 3600 / 8 * 100, 0, 100), color: cyan},
+    {key: "sleepDeep", name: str.sleepDeep, label: "${str.sleepDeep} ${str.hoursMinutes(slDeep)}", pct: sleepTotal > 0 ? clamp(slDeep / sleepTotal * 100, 0, 100) : 0, color: purple},
+    {key: "sleepLight", name: str.sleepLight, label: "${str.sleepLight} ${str.hoursMinutes(slLight)}", pct: sleepTotal > 0 ? clamp(slLight / sleepTotal * 100, 0, 100) : 0, color: bright_blue},
+    {key: "sleepRem", name: str.sleepRem, label: "${str.sleepRem} ${str.hoursMinutes(slRem)}", pct: sleepTotal > 0 ? clamp(slRem / sleepTotal * 100, 0, 100) : 0, color: magenta},
+    {key: "sleepAwake", name: str.sleepAwake, label: "${str.sleepAwake} ${str.hoursMinutes(slAwake)}", pct: sleepTotal > 0 ? clamp(slAwake / sleepTotal * 100, 0, 100) : 0, color: yellow},
+    {key: "load", name: str.load, label: "${str.load} ${loadAcute != null ? fmtNum(round(loadAcute)) : "—"}", pct: clamp(loadPct, 0, 100), color: orange},
+    {key: "battery", name: str.bodyBattery, label: "${str.bodyBattery} ${bb != null ? round(bb) : "—"}", pct: clamp(bb ?? 0, 0, 100), color: green},
+    {key: "steps", name: str.steps, label: "${str.steps} ${steps != null ? fmtNum(round(steps)) : "—"}", pct: clamp(pct, 0, 100), color: accent},
+    {key: "distance", name: str.distance, label: "${str.distance} ${distanceKm != null ? fixed(distanceKm, 1) + " " + str.km : "—"}", pct: clamp((distanceKm ?? 0) / 10 * 100, 0, 100), color: yellow},
+    {key: "calories", name: str.calories, label: "${str.calories} ${calories != null ? fmtNum(round(calories)) : "—"}", pct: clamp((calories ?? 0) / 2500 * 100, 0, 100), color: red},
+    {key: "activeCal", name: str.activeCal, label: "${str.active} ${activeCalories != null ? fmtNum(round(activeCalories)) : "—"}", pct: clamp((activeCalories ?? 0) / 1000 * 100, 0, 100), color: bright_red},
+    {key: "floors", name: str.floors, label: "${str.floors} ${floors != null ? fmtNum(round(floors)) : "—"}", pct: clamp((floors ?? 0) / 10 * 100, 0, 100), color: purple},
+    {key: "intensity", name: str.intensity, label: "${str.intensity} ${intensity != null ? fmtNum(round(intensity)) : "—"}", pct: clamp((intensity ?? 0) / 150 * 100, 0, 100), color: magenta},
+    {key: "activeMin", name: str.activeMinutes, label: "${str.activeMinutes} ${activeSeconds != null ? round(activeSeconds / 60) : "—"}", pct: clamp((activeSeconds ?? 0) / 3600 * 100, 0, 100), color: cyan},
+    {key: "stress", name: str.stress, label: "${str.stress} ${stress != null ? round(stress) : "—"}", pct: clamp(stress ?? 0, 0, 100), color: yellow},
+    {key: "maxStress", name: str.maxStressName, label: "${str.maxStressName} ${maxStress != null ? round(maxStress) : "—"}", pct: clamp(maxStress ?? 0, 0, 100), color: red},
+    {key: "hr", name: str.hr, label: "${str.hr} ${currentHr != null ? round(currentHr) : "—"}", pct: clamp((currentHr ?? 0) / max(maxHr ?? 180, 120) * 100, 0, 100), color: red},
+    {key: "restingHr", name: str.restingHr, label: "${str.restingHr} ${restingHr != null ? round(restingHr) : "—"}", pct: clamp((restingHr ?? 0) / 100 * 100, 0, 100), color: brown},
+    {key: "hrv", name: str.hrv, label: "HRV ${hrv != null ? fixed(hrv, 0) : "—"}", pct: clamp((hrv ?? 0) / 100 * 100, 0, 100), color: cyan},
+    {key: "hrv7", name: str.hrv7, label: "${str.hrv7} ${hrvWeekly != null ? fixed(hrvWeekly, 0) : "—"}", pct: clamp((hrvWeekly ?? 0) / 100 * 100, 0, 100), color: bright_cyan},
+    {key: "readiness", name: str.readiness, label: "${str.readiness} ${rdScore != null ? round(rdScore) : "—"}", pct: clamp(rdScore ?? 0, 0, 100), color: green},
+    {key: "recovery", name: str.recoveryName, label: "${str.recoveryName} ${rdRecovery != null ? rdRecovery : "—"}", pct: clamp((rdRecovery ?? 0) / 120 * 100, 0, 100), color: blue},
+    {key: "spo2", name: str.spo2, label: "SpO2 ${spo2 != null ? round(spo2) : "—"}", pct: clamp(spo2 ?? 0, 0, 100), color: cyan},
+    {key: "respiration", name: str.respiration, label: "${str.respiration} ${respiration != null ? round(respiration) : "—"}", pct: clamp((respiration ?? 0) / 25 * 100, 0, 100), color: green},
+    {key: "vo2max", name: str.vo2max, label: "VO2max ${vo2max != null ? round(vo2max) : "—"}", pct: clamp((vo2max ?? 0) / 60 * 100, 0, 100), color: accent},
+    {key: "fitnessAge", name: str.fitnessAge, label: "${str.fitnessAge} ${fitnessAge != null ? round(fitnessAge) : "—"}", pct: clamp((60 - (fitnessAge ?? 60)) / 40 * 100, 0, 100), color: magenta},
+    {key: "weekSteps", name: str.weekSteps, label: "${str.weekSteps} ${fmtNum(round(weekSteps))}", pct: clamp(weekSteps / max(7 * goal, 1) * 100, 0, 100), color: blue},
+    {key: "workouts", name: str.workouts, label: "${str.workouts} ${workoutsCount}", pct: clamp(workoutsCount / 7 * 100, 0, 100), color: orange}
+  ]
+
+
+
+  on tapClock first { secTime = time }
+  on tapClock {
+    secTime = time
+    if lastRefresh == 0 { lastRefresh = time }
+    if time - lastRefresh >= refreshMin * 60 {
+      lastRefresh = time
+      refresh()
+    }
+  }
+  at tapAt {
+    if tapAt > 0 {
+      let pressedAt = time
+      if pressedAt - tapLastTime < 0.4 {
+        tapAt = tapAt + 0.45
+      } else {
+        tapAt = 0; tapLastTime = -10
+        screenMode = "widget"
+        screen()
+      }
+    }
+  }
+  onTap: {
+    let pressedAt = time
+    if pressedAt - tapLastTime < 0.4 {
+      tapLastTime = -10; tapAt = 0
+      screenMode = "settings"
+      screen()
+    } else {
+      tapLastTime = pressedAt
+      tapAt = tapClock + ((pressedAt - secTime) % 1) + 0.45
+    }
+  }
+
+  component Stat(label, value, tint = foreground) {
+    Column {
+      gap: 0
+      Text { text: label; style: small; color: muted; maxLines: 1; fontSize: 10 }
+      Text { text: value; fontSize: 16; bold: true; color: tint; maxLines: 1 }
+    }
+  }
+
+  component Metric(label, value, tint = foreground) {
+    Column {
+      gap: 1
+      Text { text: label; style: small; color: muted; maxLines: 1 }
+      Text { text: value; style: body; bold: true; color: tint; maxLines: 1 }
+    }
+  }
+
+  let sortedMetrics = metrics.sortBy(m => lower(m.name))
+
+  component Mini() {
+    Canvas {
+      fill: true
+      let cx = width / 2
+      let cy = height / 2
+      let R = min(width, height) / 2 - 4
+      let active = metrics.filter(m => get(miniOn, m.key, false))
+      let n = len(active)
+      let t = n > 1 ? max(1.5, min(R * 0.12, (R * 0.56 / (n - 1)) * 0.68)) : max(10, R * 0.12)
+      let spacing = n > 1 ? min(t + max(5, R * 0.055), (R - t / 2 - R * 0.44) / (n - 1)) : 0
+      let fs = clamp(round(t * 0.9), 5, 14)
+      for ring, i in active key ring.key {
+        let r = n > 1 ? R - t / 2 - i * spacing : R - t / 2
+        let step = deg(fs * 0.6 / max(r, 1))
+        let h = min((len(ring.label) / 2 + 1) * step + deg(t / 2 / max(r, 1)), 165)
+        arc(cx, cy, r, posAngle + h, 360 - 2 * h, stroke: alpha(foreground, 0.12), width: t)
+        if ring.pct > 0 {
+          arc(cx, cy, r, posAngle + h, ring.pct / 100 * (360 - 2 * h), stroke: ring.color, width: t, cap: round)
+        }
+        if miniTextPos == "inside" {
+          arc(cx, cy, r, posAngle - h, 2 * h, stroke: ring.color, width: t, cap: round)
+        }
+        for j in range(len(ring.label)) {
+          let a = posAngle + (miniTextPos == "bottom" ? -1 : 1) * (j - (len(ring.label) - 1) / 2) * step
+          let ar = a * pi / 180
+          translate(cx + r * sin(ar), cy - r * cos(ar)) {
+            rotate(miniTextPos == "bottom" ? a - 180 : a, 0, 0) {
+              text(sub(ring.label, j, j + 1), 0, 0, size: fs, align: center, color: miniTextPos == "inside" ? background : ring.color, bold: true)
+            }
+          }
+        }
+      }
+        let phase = (time / clamp(60 / max(currentHr ?? 60, 40), 0.35, 1.5)) % 1
+        let thump = (phase < 0.16 ? sin(pi * phase / 0.16) : 0) + (phase >= 0.26 && phase < 0.42 ? 0.6 * sin(pi * (phase - 0.26) / 0.16) : 0)
+        let beat = 1 + 0.12 * thump
+        scale(beat, beat, cx, cy) {
+          text("❤️", cx + R * 0.02, cy + R * 0.01, size: max(24, round(R * 0.62)), align: center)
+          text(currentHr == null ? "…" : "${round(currentHr)}", cx, cy + 2, size: max(16, round(R * 0.16)), align: center, color: white, bold: true)
+        }
+    }
+  }
+
+  Column {
+    gap: 0
+
+    if g == null {
+      Column {
+        weight: 1
+        justify: center
+        align: center
+        gap: 4
+        Text { text: str.loading; style: body; color: muted }
+      }
+    } else if g.state == "login" {
+      Column {
+        weight: 1
+        justify: center
+        align: center
+        gap: 6
+        Text { text: str.loginTitle; style: body; bold: true; align: center; maxLines: 2 }
+        Text { text: str.loginHint; style: small; color: muted; align: center; maxLines: 3 }
+        Button { text: str.signIn; color: accent; onTap: terminal("p=~/.local/share/garmin-connect/venv/bin/python; if [ ! -x $p ]; then python -m venv ~/.local/share/garmin-connect/venv && $p -m pip install -q --disable-pip-version-check garminconnect; fi; $p -c ${sh(helper)} login ${sh(lang())}") }
+      }
+    } else if g.state == "error" {
+      Column {
+        weight: 1
+        justify: center
+        align: center
+        gap: 6
+        Text { text: str.error; style: body; bold: true; color: yellow; align: center; maxLines: 2 }
+        Text { text: g.error ?? ""; style: small; color: muted; align: center; maxLines: 2 }
+        Button { text: str.retry; color: accent; onTap: refresh() }
+      }
+    } else {
+      Mini { weight: 1; fill: width }
+    }
+  }
+
+  screen {
+    title: screenMode == "settings" ? str.settings : "Garmin Connect"
+    Column {
+      scroll: true
+      onPull: refresh()
+      gap: 14
+
+      if screenMode == "settings" {
+        Column {
+          gap: 8
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Box {
+            fill: width
+            Row {
+              align: center
+              gap: 8
+              Text { text: str.refreshRate; weight: 1 }
+              Button { text: refreshLabel; color: accent; onTap: menu = menu == "refresh" ? "" : "refresh" }
+            }
+            Popup {
+              visible: menu == "refresh"
+              position: below
+              onDismiss: menu = ""
+              width: 240
+              gap: 0
+              for r in [1, 5, 15, 30, 60] {
+                Text {
+                  text: str.rateLabel(r)
+                  fontSize: 15
+                  fill: width
+                  padding: [14, 12]
+                  color: refreshMin == r ? accent : foreground
+                  onTap: { refreshMin = r; lastRefresh = time; refresh(); menu = "" }
+                }
+              }
+            }
+          }
+        }
+        Column {
+          gap: 10
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Text { text: str.sectionMini; style: label; color: accent }
+          Text { text: str.sectionMiniHint; style: small; color: muted }
+          Row {
+            justify: center
+            Mini { width: 170; height: 170 }
+          }
+          Box {
+            fill: width
+            Row {
+              align: center
+              gap: 8
+              Text { text: str.textPos; weight: 1 }
+              Button { text: textPosLabel; color: accent; onTap: menu = menu == "pos" ? "" : "pos" }
+            }
+            Popup {
+              visible: menu == "pos"
+              position: below
+              onDismiss: menu = ""
+              width: 240
+              gap: 0
+              for p in [["top", str.posTop], ["bottom", str.posBottom], ["left", str.posLeft], ["right", str.posRight], ["inside", str.posInside]] key p[0] {
+                Text {
+                  text: p[1]
+                  fontSize: 15
+                  fill: width
+                  padding: [14, 12]
+                  color: miniTextPos == p[0] ? accent : foreground
+                  onTap: { miniTextPos = p[0]; menu = "" }
+                }
+              }
+            }
+          }
+          for m in sortedMetrics key m.key {
+            Row {
+              align: center
+              gap: 8
+              Text { text: m.name; weight: 1 }
+              Button {
+                text: get(miniOn, m.key, false) ? str.on : str.off
+                color: get(miniOn, m.key, false) ? accent : muted
+                onTap: miniOn = set(miniOn, m.key, !get(miniOn, m.key, false))
+              }
+            }
+          }
+        }
+        Column {
+          gap: 10
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Text { text: str.sectionExpanded; style: label; color: accent }
+          Text { text: str.sectionExpandedHint; style: small; color: muted }
+          Row {
+            align: center
+            gap: 8
+            Text { text: str.sleep; weight: 1 }
+            Button { text: expSleep ? str.on : str.off; color: expSleep ? accent : muted; onTap: expSleep = !expSleep }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text { text: str.health; weight: 1 }
+            Button { text: expHealth ? str.on : str.off; color: expHealth ? accent : muted; onTap: expHealth = !expHealth }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text { text: str.hrv; weight: 1 }
+            Button { text: expHrv ? str.on : str.off; color: expHrv ? accent : muted; onTap: expHrv = !expHrv }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text { text: str.week; weight: 1 }
+            Button { text: expWeek ? str.on : str.off; color: expWeek ? accent : muted; onTap: expWeek = !expWeek }
+          }
+          Row {
+            align: center
+            gap: 8
+            Text { text: str.activities; weight: 1 }
+            Button { text: expActivities ? str.on : str.off; color: expActivities ? accent : muted; onTap: expActivities = !expActivities }
+          }
+          Row {
+            justify: center
+            Button { text: str.openExpanded; color: accent; onTap: screenMode = "widget" }
+          }
+        }
+      } else if g == null {
+        Text { text: str.loading; style: title; color: muted }
+      } else if g.state == "login" {
+        Column {
+          gap: 12
+          padding: 8
+          Text { text: str.loginTitle; style: title }
+          Text { text: str.loginHint; style: body; color: muted }
+          Row {
+            Button { text: str.signIn; color: accent; onTap: terminal("p=~/.local/share/garmin-connect/venv/bin/python; if [ ! -x $p ]; then python -m venv ~/.local/share/garmin-connect/venv && $p -m pip install -q --disable-pip-version-check garminconnect; fi; $p -c ${sh(helper)} login ${sh(lang())}") }
+          }
+          if g.error != null && g.error != "" {
+            Text { text: g.error; style: small; color: yellow }
+          }
+        }
+      } else if g.state == "error" {
+        Column {
+          gap: 12
+          Text { text: str.error; style: title }
+          Text { text: g.error ?? ""; style: small; color: muted }
+          Row {
+            gap: 8
+            Button { text: str.retry; color: accent; onTap: refresh() }
+            Button { text: str.signIn; color: muted; onTap: terminal("p=~/.local/share/garmin-connect/venv/bin/python; if [ ! -x $p ]; then python -m venv ~/.local/share/garmin-connect/venv && $p -m pip install -q --disable-pip-version-check garminconnect; fi; $p -c ${sh(helper)} login ${sh(lang())}") }
+          }
+        }
+      } else {
+        Row {
+          gap: 8
+          align: center
+          Text { text: fmtTime(now, "EEEE, d MMMM"); style: body; weight: 1; maxLines: 1 }
+          Text { text: d.offline == true ? str.offline : "${str.updated} ${fmtAgo(d.updated ?? now, now)}"; style: small; color: d.offline == true ? yellow : muted; maxLines: 1 }
+        }
+
+        // Today's steps and main numbers.
+        Column {
+          gap: 10
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Row {
+            gap: 14
+            align: center
+            Box {
+              width: 90
+              height: 90
+              align: center
+              Ring { value: clamp(pct, 0, 100); max: 100; size: 90; thickness: 8; color: pct >= 100 ? green : accent; animate value: spring() }
+              Column {
+                align: center
+                gap: 0
+                width: 70
+                Text { text: steps == null ? "…" : fmtNum(steps); fontSize: 16; bold: true; maxLines: 1; align: center }
+                Text { text: str.steps; style: small; color: muted; maxLines: 1; align: center }
+              }
+            }
+            Column {
+              gap: 6
+              weight: 1
+              Text { text: str.goalSteps(fmtNum(goal), round(pct)); style: body; bold: true; maxLines: 1 }
+              Progress { value: clamp(pct, 0, 100); color: pct >= 100 ? green : accent; track: alpha(foreground, 0.12) }
+              Row {
+                gap: 8
+                Metric { label: str.distance; value: distanceKm == null ? "—" : "${fixed(distanceKm, 1)} ${str.km}"; weight: 1 }
+                Metric { label: str.calories; value: calories == null ? "—" : fmtNum(round(calories)); weight: 1 }
+                Metric { label: str.active; value: activeCalories == null ? "—" : fmtNum(round(activeCalories)); weight: 1 }
+              }
+            }
+          }
+          Row {
+            gap: 8
+            Metric { label: str.floors; value: floors == null ? "—" : fmtNum(round(floors)); weight: 1 }
+            Metric { label: str.intensity; value: intensity == null ? "—" : fmtNum(round(intensity)); weight: 1 }
+            Metric { label: str.stress; value: stress == null ? "—" : "${round(stress)}"; tint: stressColor; weight: 1 }
+            Metric { label: str.restingHr; value: restingHr == null ? "—" : "${round(restingHr)}"; tint: red; weight: 1 }
+          }
+        }
+
+        // Sleep.
+        if expSleep {
+        Column {
+          gap: 8
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Row {
+            align: center
+            gap: 8
+            Text { text: str.sleep; style: label; color: accent; weight: 1 }
+            Text { text: slScore == null ? "" : "${str.sleepScore} ${slScore}"; style: small; color: sleepColor; maxLines: 1 }
+          }
+          Row {
+            gap: 12
+            align: bottom
+            Text { text: str.hoursMinutes(slSec); style: title; color: sleepColor; maxLines: 1 }
+          }
+          if sleepTotal > 0 {
+            Row {
+              gap: 2
+              height: 8
+              Box { weight: max(slDeep, 0); height: 8; background: blue; radius: 2 }
+              Box { weight: max(slLight, 0); height: 8; background: alpha(accent, 0.7); radius: 2 }
+              Box { weight: max(slRem, 0); height: 8; background: magenta; radius: 2 }
+              Box { weight: max(slAwake, 0); height: 8; background: yellow; radius: 2 }
+            }
+            Row {
+              gap: 8
+              for item in [[str.sleepDeep, slDeep, blue], [str.sleepLight, slLight, alpha(accent, 0.7)], [str.sleepRem, slRem, magenta], [str.sleepAwake, slAwake, yellow]] {
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text { text: item[0]; style: small; color: muted; maxLines: 1 }
+                  Text { text: str.hoursMinutes(item[1]); style: small; color: item[2]; maxLines: 1 }
+                }
+              }
+            }
+          } else {
+            Text { text: "—"; style: small; color: muted }
+          }
+        }
+
+        }
+
+        // Body battery, heart, stress, readiness and HRV.
+        if expHealth {
+        Grid {
+          columns: 2
+          gap: 10
+          Column {
+            gap: 6
+            padding: 12
+            background: alpha(surface, 0.55)
+            radius: 14 * corners
+            Text { text: str.bodyBattery; style: label; color: accent }
+            Text { text: bb == null ? "—" : "${bb}"; style: title; color: bbColor }
+            Progress { value: clamp(bb ?? 0, 0, 100); color: bbColor; track: alpha(foreground, 0.12) }
+            Text { text: "${str.low} ${bbLow ?? "—"} · ${str.high} ${bbHigh ?? "—"}"; style: small; color: muted; maxLines: 1 }
+          }
+          Column {
+            gap: 6
+            padding: 12
+            background: alpha(surface, 0.55)
+            radius: 14 * corners
+            Text { text: str.restingHr; style: label; color: accent }
+            Text { text: restingHr == null ? "—" : "${round(restingHr)}"; style: title; color: red }
+            Text { text: "${str.low} ${minHr == null ? "—" : round(minHr)} · ${str.high} ${maxHr == null ? "—" : round(maxHr)}"; style: small; color: muted; maxLines: 1 }
+          }
+          Column {
+            gap: 6
+            padding: 12
+            background: alpha(surface, 0.55)
+            radius: 14 * corners
+            Text { text: str.stress; style: label; color: accent }
+            Text { text: stress == null ? "—" : "${round(stress)}"; style: title; color: stressColor }
+            Text { text: "${str.avg} ${stress == null ? "—" : round(stress)} · ${str.max} ${maxStress == null ? "—" : round(maxStress)}"; style: small; color: muted; maxLines: 1 }
+          }
+          Column {
+            gap: 6
+            padding: 12
+            background: alpha(surface, 0.55)
+            radius: 14 * corners
+            Text { text: str.readiness; style: label; color: accent }
+            Row {
+              gap: 8
+              align: bottom
+              Text { text: rdScore == null ? "—" : "${rdScore}"; style: title; color: readinessColor; maxLines: 1 }
+              Text { text: rdLevel == null ? "" : str.readinessLevel(rdLevel); style: small; color: muted; weight: 1; maxLines: 1 }
+            }
+            Text { text: rdRecovery == null ? (rdFeedback ?? "") : str.recovery(rdRecovery); style: small; color: muted; maxLines: 2 }
+          }
+        }
+
+        }
+
+        if expHrv {
+        Column {
+          gap: 6
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Text { text: str.hrv; style: label; color: accent }
+          Row {
+            gap: 8
+            align: bottom
+            Text { text: hrv == null ? "—" : fixed(hrv, 0); style: title; color: accent; maxLines: 1 }
+            Text { text: hrv == null ? "" : "ms"; style: small; color: muted; weight: 1; maxLines: 1 }
+            Text { text: hrvStatus == null ? "" : str.hrvStatus(hrvStatus); style: small; color: muted; maxLines: 1 }
+          }
+          if hrvWeekly != null {
+            Text { text: "${str.hrvWeekly}: ${fixed(hrvWeekly, 0)} ms"; style: small; color: muted; maxLines: 1 }
+          }
+        }
+
+        }
+
+        // Steps over the last seven days.
+        if expWeek && len(week) > 0 {
+          Column {
+            gap: 8
+            padding: 12
+            background: alpha(surface, 0.55)
+            radius: 14 * corners
+            Text { text: str.week; style: label; color: accent }
+            Row {
+              gap: 4
+              height: 76
+              align: bottom
+              for day in week key day.date {
+                Column {
+                  weight: 1
+                  gap: 3
+                  align: center
+                  justify: end
+                  Text { text: day.steps > 0 ? fmtNum(day.steps, {compact: true}) : ""; style: small; color: muted; fontSize: 9; maxLines: 1 }
+                  Box { fill: width; height: max(3, 44 * (day.steps ?? 0) / peak); background: day.date == d.date ? accent : alpha(accent, 0.45); radius: 3 }
+                  Text { text: fmtTime(parseTime(day.date), "EE"); style: small; color: day.date == d.date ? foreground : muted; maxLines: 1; fontSize: 10 }
+                }
+              }
+            }
+          }
+        }
+
+        // Workouts over the last seven days.
+        if expActivities {
+        Column {
+          gap: 8
+          padding: 12
+          background: alpha(surface, 0.55)
+          radius: 14 * corners
+          Text { text: str.activities; style: label; color: accent }
+          if len(activities) == 0 {
+            Text { text: str.noActivities; style: small; color: muted }
+          }
+          for a in activities key a.id ?? a.start {
+            Row {
+              gap: 10
+              align: center
+              Column {
+                weight: 1
+                gap: 1
+                Text { text: (a.name ?? "") == "" ? str.activityType(a.type) : a.name; style: body; maxLines: 1 }
+                Text { text: "${fmtTime(parseTime(a.start), "EEE d MMM HH:mm")} · ${str.activityType(a.type)}"; style: small; color: muted; maxLines: 1 }
+              }
+              Column {
+                gap: 1
+                align: end
+                Text {
+                  text: fmtDuration(a.duration ?? 0) + (a.distance != null ? " · ${fixed(a.distance / 1000, 1)} ${str.km}" : "")
+                  style: small
+                  color: foreground
+                  maxLines: 1
+                  align: end
+                }
+                Text { text: a.calories != null ? "${a.calories} kcal${a.avgHr != null ? " · ${a.avgHr} bpm" : ""}" : (a.avgHr != null ? "${a.avgHr} bpm" : ""); style: small; color: muted; maxLines: 1; align: end }
+              }
+            }
+          }
+        }
+
+        }
+
+        Row {
+          gap: 8
+          justify: center
+          wrap: true
+          Button { text: str.refresh; color: accent; onTap: refresh() }
+          Button { text: str.openApp; color: muted; onTap: androidApp("com.garmin.android.apps.connectmobile") }
+          Button { text: str.signOut; color: muted; onTap: run("p=python; $p -c ${sh(helper)} logout ${sh(lang())}") }
+        }
+      }
+    }
+  }
+}
