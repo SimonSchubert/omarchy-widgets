@@ -5,7 +5,7 @@ widget "terminal amp" {
   minSize: 4x3
   padding: 0
 
-  meta { owl: 12; description: "For cliamp, the retro terminal music player: song name, visualizer bars, settings and up next on the tile, tap to expand the full player"; version: "1.2.2"; license: "MIT"; category: "media" }
+  meta { owl: 12; description: "For cliamp, the retro terminal music player: song, visualizer, progress, controls and settings on the tile, tap to expand the full player"; version: "1.3.0"; license: "MIT"; category: "media" }
 
   requires { pacman: ["tmux"] }
 
@@ -18,24 +18,49 @@ widget "terminal amp" {
 
   let cmd = "d=\"$HOME/.local/state/cliamp-widget\"; mkdir -p \"$d\"; [ -s \"$d/tmux.conf\" ] || printf '%s\\n' 'set -g status off' 'set -g prefix None' 'unbind C-b' 'set -g default-terminal \"tmux-256color\"' 'set -as terminal-features \",*:RGB\"' 'set -g window-size largest' 'set -g destroy-unattached on' 'set -g escape-time 0' > \"$d/tmux.conf\"; exec tmux -L cliamp-widget -f \"$d/tmux.conf\" new-session -A -s cliamp cliamp"
 
-  // The tile shows what cliamp is playing: track name, Bars visualizer,
-  // settings and the next two tracks, read from cliamp's own API.
+  // The tile shows what cliamp is playing and lets it be controlled, read
+  // from cliamp's own API. Status every 5 s and queue every 10 s keep battery
+  // use low; the clock fills in the progress between status reads.
   source st = cmd("cliamp status --json") every 5s json status
   source vis = stream("while true; do cliamp visstream --fps 15 2>/dev/null || sleep 1; done") json
+  source now = clock every 1s
+
+  state basePos = 0
+  state baseAt = 0
+  on st first {
+    if st != null && st.ok && st.out != null && st.out.player != null {
+      basePos = num(st.out.player.position, 0)
+      baseAt = now ?? 0
+    }
+  }
 
   let ok = st != null && st.ok && st.out != null
+  let player = ok ? st.out.player : null
   let track = ok ? st.out.track : null
   let queue = ok ? st.out.queue : null
   let settings = ok ? st.out.settings : null
+  let playState = player != null && player.state != null ? str(player.state) : ""
+  let playing = playState == "playing"
+  let buffering = player != null && player.buffering == true
+  let stateText = buffering ? "Buffering" : playState == "" ? "Stopped" : capitalize(playState)
+  let dur = player != null && player.duration != null ? num(player.duration, 0) : 0
+  let elapsed = playing && now != null && baseAt != null && baseAt > 0 ? max(0, now - baseAt) : 0
+  let rawPos = basePos + elapsed
+  let pos = dur > 0 ? clamp(rawPos, 0, dur) : rawPos
+  let posText = "${floor(pos / 60)}:${pad(floor(pos % 60), 2, "0")}"
+  let durText = dur > 0 ? "${floor(dur / 60)}:${pad(floor(dur % 60), 2, "0")}" : "0:00"
   let song = st == null ? "…" : !st.ok ? "install cliamp from the app list" : (track != null && track.title != null && track.title != "" ? track.title : "no track loaded")
   let bands = vis != null && vis.bands != null ? vis.bands : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   let sourceName = track != null && track.path != null ? (startsWith(track.path, "spotify:") ? "Spotify" : (startsWith(track.path, "http") ? "Radio" : "Local")) : "—"
   let volDb = settings != null && settings.volume != null ? settings.volume : 0
   let volText = (volDb >= 0 ? "+" : "") + fixed(volDb, 0) + " dB"
   let eqText = settings != null && settings.eq != null && settings.eq.preset != null ? settings.eq.preset : "—"
-  let shfText = queue != null && queue.shuffle == true ? "On" : "Off"
+  let shfOn = queue != null && queue.shuffle == true
+  let shfText = shfOn ? "On" : "Off"
   let rptText = queue != null && queue.repeat != null ? capitalize(str(queue.repeat)) : "Off"
+  let rptOn = rptText != "Off"
   let spdText = settings != null && settings.speed != null ? fixed(settings.speed, 1) + "x" : "1.0x"
+  let sideW = clamp((tileWidth ?? 220) * 0.42, 72, 108)
   let nextOffset = queue != null && queue.index != null && queue.index >= 0 ? int(queue.index) + 1 : 0
   source nx = cmd("cliamp remote call queue.list offset=${int(nextOffset)} limit=3") every 10s json status
   let nextItems = nx != null && nx.ok && nx.out != null && nx.out.items != null ? nx.out.items.take(2) : []
@@ -69,6 +94,37 @@ widget "terminal amp" {
       {label: "spotify", key: "S", fontSize: 8}
     ]
   ]
+
+  // Small drawn transport glyphs, so no icon font is needed.
+  component Glyph(kind, tint) {
+    Canvas {
+      let cx = width / 2
+      let cy = height / 2
+      let d = min(width, height) * 0.68
+      if kind == "prev" || kind == "next" {
+        let dir = kind == "next" ? 1 : -1
+        path([[cx - d * 0.22 * dir, cy - d * 0.3], [cx + d * 0.12 * dir, cy], [cx - d * 0.22 * dir, cy + d * 0.3]], closed: true, fill: tint)
+        rect(dir > 0 ? cx + d * 0.12 : cx - d * 0.24, cy - d * 0.3, d * 0.12, d * 0.6, radius: 1, fill: tint)
+      } else if kind == "toggle" {
+        if playing {
+          rect(cx - d * 0.24, cy - d * 0.3, d * 0.17, d * 0.6, radius: 1, fill: tint)
+          rect(cx + d * 0.07, cy - d * 0.3, d * 0.17, d * 0.6, radius: 1, fill: tint)
+        } else {
+          path([[cx - d * 0.18, cy - d * 0.32], [cx + d * 0.3, cy], [cx - d * 0.18, cy + d * 0.32]], closed: true, fill: tint)
+        }
+      } else if kind == "shuffle" {
+        line(cx - d * 0.36, cy - d * 0.22, cx + d * 0.36, cy + d * 0.22, stroke: tint, width: 1.5, cap: round)
+        line(cx - d * 0.36, cy + d * 0.22, cx + d * 0.36, cy - d * 0.22, stroke: tint, width: 1.5, cap: round)
+        path([[cx + d * 0.38, cy + d * 0.24], [cx + d * 0.17, cy + d * 0.24], [cx + d * 0.38, cy + d * 0.03]], closed: true, fill: tint)
+        path([[cx + d * 0.38, cy - d * 0.24], [cx + d * 0.17, cy - d * 0.24], [cx + d * 0.38, cy - d * 0.03]], closed: true, fill: tint)
+      } else if kind == "repeat" {
+        line(cx - d * 0.34, cy - d * 0.20, cx + d * 0.26, cy - d * 0.20, stroke: tint, width: 1.5, cap: round)
+        path([[cx + d * 0.38, cy - d * 0.20], [cx + d * 0.17, cy - d * 0.34], [cx + d * 0.17, cy - d * 0.06]], closed: true, fill: tint)
+        line(cx + d * 0.34, cy + d * 0.20, cx - d * 0.26, cy + d * 0.20, stroke: tint, width: 1.5, cap: round)
+        path([[cx - d * 0.38, cy + d * 0.20], [cx - d * 0.17, cy + d * 0.06], [cx - d * 0.17, cy + d * 0.34]], closed: true, fill: tint)
+      }
+    }
+  }
 
   component KeyPlain(k) {
     Box {
@@ -116,7 +172,8 @@ widget "terminal amp" {
       fill: true
       fontSize: 7
     }
-    // Tile: song name, Bars visualizer, settings and Up next.
+    // Tile: song, progress, transport/shuffle/repeat, Bars visualizer,
+    // settings and Up next. Tapping the empty parts opens the full player.
     Box {
       fill: true
       frost: 18
@@ -124,57 +181,140 @@ widget "terminal amp" {
       onTap: screen()
       Column {
         fill: true
-        padding: 8
-        gap: 3
+        padding: 6
+        gap: 2
         Text { text: song; color: accent; font: mono; fontSize: 12; maxLines: 1 }
-        Row {
-          weight: 1
-          fill: width
-          gap: 8
-          Box {
+        if !ok {
+          Text { text: st == null ? "…" : "tap to open cliamp"; color: muted; font: mono; fontSize: 9; maxLines: 2 }
+        } else {
+          Row {
+            align: center
+            gap: 4
+            Text { text: stateText; color: playing ? accent : muted; font: mono; fontSize: 9; maxLines: 1 }
+            Text { text: posText + " / " + durText; color: foreground; font: mono; fontSize: 9; maxLines: 1; weight: 1 }
+            Text { text: sourceName; color: muted; font: mono; fontSize: 9; maxLines: 1 }
+          }
+          Slider {
+            fill: width
+            value: pos
+            max: dur > 0 ? dur : 1
+            step: 5
+            color: accent
+            track: alpha(muted, 0.25)
+            height: 16
+            onChange: {
+              basePos = value
+              baseAt = now ?? 0
+              run("cliamp seek --to ${round(value)}")
+            }
+          }
+          Row {
+            height: 24
+            gap: 2
+            align: center
+            Box {
+              weight: 1
+              fill: height
+              align: center
+              onTap: run("cliamp prev")
+              Glyph { kind: "prev"; tint: foreground }
+            }
+            Box {
+              weight: 1
+              fill: height
+              align: center
+              background: alpha(accent, 0.18)
+              radius: 4
+              onTap: run("cliamp toggle")
+              Glyph { kind: "toggle"; tint: accent }
+            }
+            Box {
+              weight: 1
+              fill: height
+              align: center
+              onTap: run("cliamp next")
+              Glyph { kind: "next"; tint: foreground }
+            }
+            Box {
+              weight: 1
+              fill: height
+              align: center
+              background: alpha(accent, shfOn ? 0.18 : 0)
+              radius: 4
+              onTap: run("cliamp shuffle toggle")
+              Glyph { kind: "shuffle"; tint: shfOn ? accent : muted }
+            }
+            Box {
+              weight: 1
+              fill: height
+              align: center
+              background: alpha(accent, rptOn ? 0.18 : 0)
+              radius: 4
+              onTap: run("cliamp repeat cycle")
+              Glyph { kind: "repeat"; tint: rptOn ? accent : muted }
+            }
+          }
+          Row {
             weight: 1
-            fill: height
-            Canvas {
-              fill: true
-              let n = max(1, len(bands))
-              let slot = width / n
-              let gap = slot * 0.28
-              let bw = slot - gap
-              for i in range(n) {
-                let v = clamp(bands[i] ?? 0, 0, 1)
-                let h = v * height
-                let x = i * slot + gap / 2
-                if h > 0 {
-                  rect(x, height - min(h, height * 0.3), bw, min(h, height * 0.3), fill: green)
-                }
-                if h > height * 0.3 {
-                  rect(x, height - min(h, height * 0.6), bw, min(h, height * 0.6) - height * 0.3, fill: yellow)
-                }
-                if h > height * 0.6 {
-                  rect(x, height - h, bw, h - height * 0.6, fill: red)
+            fill: width
+            gap: 6
+            Box {
+              weight: 1
+              fill: height
+              Canvas {
+                fill: true
+                let n = max(1, len(bands))
+                let slot = width / n
+                let gap = slot * 0.28
+                let bw = slot - gap
+                for i in range(n) {
+                  let v = clamp(bands[i] ?? 0, 0, 1)
+                  let h = v * height
+                  let x = i * slot + gap / 2
+                  if h > 0 {
+                    rect(x, height - min(h, height * 0.3), bw, min(h, height * 0.3), fill: green)
+                  }
+                  if h > height * 0.3 {
+                    rect(x, height - min(h, height * 0.6), bw, min(h, height * 0.6) - height * 0.3, fill: yellow)
+                  }
+                  if h > height * 0.6 {
+                    rect(x, height - h, bw, h - height * 0.6, fill: red)
+                  }
                 }
               }
             }
+            Column {
+              width: sideW
+              gap: 1
+              Text { spans: [{text: "SRC ", color: muted}, {text: sourceName, color: accent}]; font: mono; fontSize: 8; maxLines: 1 }
+              Row {
+                align: center
+                gap: 0
+                Text { text: "−"; color: muted; font: mono; fontSize: 9; width: 12; align: center; onTap: run("cliamp volume down 1") }
+                Text { spans: [{text: "VOL ", color: muted}, {text: volText, color: foreground}]; font: mono; fontSize: 8; maxLines: 1; weight: 1 }
+                Text { text: "+"; color: muted; font: mono; fontSize: 9; width: 12; align: center; onTap: run("cliamp volume up 1") }
+              }
+              Text { spans: [{text: "EQ  ", color: muted}, {text: eqText, color: foreground}]; font: mono; fontSize: 8; maxLines: 1 }
+              Box {
+                onTap: run("cliamp shuffle toggle")
+                Text { spans: [{text: "SHF ", color: muted}, {text: shfText, color: shfOn ? accent : foreground}]; font: mono; fontSize: 8; maxLines: 1 }
+              }
+              Box {
+                onTap: run("cliamp repeat cycle")
+                Text { spans: [{text: "RPT ", color: muted}, {text: rptText, color: rptOn ? accent : foreground}]; font: mono; fontSize: 8; maxLines: 1 }
+              }
+              Text { spans: [{text: "SPD ", color: muted}, {text: spdText, color: foreground}]; font: mono; fontSize: 8; maxLines: 1 }
+            }
           }
           Column {
-            width: 96
-            gap: 1
-            Text { spans: [{text: "SRC ", color: muted}, {text: sourceName, color: accent}]; font: mono; fontSize: 9; maxLines: 1 }
-            Text { spans: [{text: "VOL ", color: muted}, {text: volText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
-            Text { spans: [{text: "EQ  ", color: muted}, {text: eqText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
-            Text { spans: [{text: "SHF ", color: muted}, {text: shfText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
-            Text { spans: [{text: "RPT ", color: muted}, {text: rptText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
-            Text { spans: [{text: "SPD ", color: muted}, {text: spdText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
-          }
-        }
-        Column {
-          gap: 0
-          Text { text: "Up next"; color: muted; font: mono; fontSize: 9; maxLines: 1 }
-          if len(nextItems) == 0 {
-            Text { text: "—"; color: muted; font: mono; fontSize: 9; maxLines: 1 }
-          } else {
-            for t, i in nextItems {
-              Text { text: "${pad(str((t.index ?? i) + 1), 2, "0")}  ${t.title ?? ""}"; color: foreground; font: mono; fontSize: 9; maxLines: 1 }
+            gap: 0
+            Text { text: "Up next"; color: muted; font: mono; fontSize: 8; maxLines: 1 }
+            if len(nextItems) == 0 {
+              Text { text: "—"; color: muted; font: mono; fontSize: 8; maxLines: 1 }
+            } else {
+              for t, i in nextItems {
+                Text { text: "${pad(str((t.index ?? i) + 1), 2, "0")}  ${t.title ?? ""}"; color: foreground; font: mono; fontSize: 8; maxLines: 1 }
+              }
             }
           }
         }
