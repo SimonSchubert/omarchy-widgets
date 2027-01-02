@@ -18,9 +18,9 @@ restarting the local server if it is already running are the only permission/pro
 - Activity panel ("Ход работы") with reasoning, tool calls and events.
 - Top limit bar: active model selector, DeepSeek balance and daily/weekly spend converted to the currency of the selected language (Russian ₽ RUB, English $ USD, German/French € EUR, Japanese ¥ JPY, Chinese ¥ CNY).
 - Photo gallery attachments (`omalauncher pick`) and file attachments, emoji picker.
-- Dashboard: language picker, calculator, GitHub PR notifications, clock, weather, calendar tasks and Binance crypto chart.
-- Themes, fonts, panel appearance and OpenCode connection diagnostics (OpenCode is the only supported backend).
-- Six interface languages: English, Russian, German, Japanese, Chinese and French, including chat welcome, permission cards, questions and errors. The first bottom widget tab on the left is the language tab, showing the active language flag; it opens the language picker. The choice is stored in the browser and can also be set with `?lang=en|ru|de|ja|zh|fr`.
+- Dashboard: themes and icon-field style, calculator, GitHub PR notifications, clock, weather, calendar tasks and Binance crypto chart.
+- Themes (including 10 graffiti styles), fonts, panel appearance, icon-field style (Normal / Transparent) and OpenCode connection diagnostics (OpenCode is the only supported backend).
+- Six interface languages: English, Russian, German, Japanese, Chinese and French, including chat welcome, permission cards, questions and errors. The active language flag is a compact button in the top row of the chat screen; it opens a compact two-column language picker. The choice is stored in the browser and can also be set with `?lang=en|ru|de|ja|zh|fr`. Languages are not in the bottom icon bar; themes live on their own 🎨 tab.
 - Calculator tab (buttons and keyboard) and PR notifications tab (GitHub notifications for pull requests, unread badge, refresh and open in phone browser). The GitHub token is read from `~/.git-credentials` only when the PR notifications tab is opened, never at launch.
 - Bottom widget tabs are separate rounded tabs spaced evenly: 3 mm from the screen edges and 3 mm between tabs; they can be reordered by dragging and the saved order is kept in the browser.
 - Per-start random access token: every request without it is rejected, including `/config/` and `/pick-photo`.
@@ -55,9 +55,9 @@ With Chromium for Testing 161 Russian input from the system keyboard works norma
 
 ## Interface languages
 
-The app UI is translated into English, Russian, German, Japanese, Chinese and French. The first bottom
-widget tab on the left shows a flag and opens the language picker; the tab shows the active language flag.
-The preview screenshot is taken from the English UI with sample chats and a hidden balance; no API keys or personal data are shown.
+The app UI is translated into English, Russian, German, Japanese, Chinese and French. The active
+language flag is a compact button in the top row of the chat screen; it opens the compact two-column language picker. Themes and the icon-field style are on the 🎨 tab in the bottom icon bar.
+The preview screenshot is taken from the English UI welcome screen with a hidden balance; no API keys or personal data are shown.
 
 ## Files embedded in app.owl
 
