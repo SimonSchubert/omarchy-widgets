@@ -12,3 +12,7 @@ A highly customizable app folder for the home screen. The tile arranges its mini
 - Six interface languages: English (default), Russian, German, French, Japanese and Chinese.
 
 The widget has no external package requirements. Its only helper command is the launcher's `owl-send`, used when creating another folder widget.
+
+## Credits
+
+Parts of the folder tile and its pages build on [`tlubowe/home-folder`](../../tlubowe/home-folder) (MIT).
