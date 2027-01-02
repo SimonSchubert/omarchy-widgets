@@ -11,7 +11,8 @@ Goethe, Heine, Rilke, Verlaine, Baudelaire, Pushkin, Bashō, Sappho and Li Bai.
 ## How it works
 
 - One poem a day, chosen by the date; the same poem all day.
-- Tap the tile to read the whole poem, with **another**, **copy** and **share**.
+- Tap the tile to read the whole poem, with **another**, **copy** and **share**; the tile shows
+  the opening lines, and the poem's stanzas are kept as the poet wrote them.
 - No network, no commands, no permissions: the texts are in the widget itself and only the
   clock is read.
 - A small pixel-art quill and inkwell, drawn in the theme's own colors.
