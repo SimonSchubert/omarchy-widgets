@@ -1,0 +1,1869 @@
+app "live server" {
+  meta {
+    owl: 13
+    description: "Pick a directory, start a Bun live-server with automatic reload, and preview the rendered website right inside the app. Tap, scroll and type into the page."
+    version: "1.0"
+    license: "MIT"
+    category: "dev"
+  }
+  requires { pacman: ["bun", "curl", "chromium", "util-linux", "xdg-utils"] }
+  title: ""
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#101827"/>
+    <rect x="34" y="50" width="188" height="156" rx="22" fill="#1E293B"/>
+    <path d="M34 72a22 22 0 0 1 22-22h144a22 22 0 0 1 22 22v26H34z" fill="#0B1220"/>
+    <circle cx="62" cy="75" r="8" fill="#F87171"/>
+    <circle cx="88" cy="75" r="8" fill="#FBBF24"/>
+    <circle cx="114" cy="75" r="8" fill="#34D399"/>
+    <rect x="60" y="122" width="78" height="14" rx="7" fill="#64748B"/>
+    <rect x="60" y="150" width="54" height="14" rx="7" fill="#475569"/>
+    <rect x="60" y="178" width="68" height="14" rx="7" fill="#334155"/>
+    <circle cx="168" cy="155" r="34" fill="#2563EB"/>
+    <path d="M158 139l27 16-27 16z" fill="#F8FAFC"/>
+    <circle cx="192" cy="112" r="12" fill="#22C55E" stroke="#101827" stroke-width="6"/>
+  </svg>"""
+
+  // The Bun live-server/preview backend, embedded so the app is one self-contained file.
+  let SERVER_SRC = """#!/usr/bin/env bun
+// owl-live-preview: Bun live server + headless Chromium preview for the "live server" owl app.
+// Serves a directory with live reload, renders it in headless Chromium and streams JPEG frames
+// into ~/.cache/owl-live-preview/state.json for the owl app to draw.
+import { spawn, spawnSync, type Subprocess } from "bun";
+import { watch } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  utimesSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
+
+const CACHE = join(homedir(), ".cache", "owl-live-preview");
+const PROFILE = join(CACHE, "chrome-profile");
+const STATE = join(CACHE, "state.json");
+const PIDFILE = join(CACHE, "pid");
+const HB = join(CACHE, "hb");
+const LOG = join(CACHE, "server.log");
+
+function log(...a: unknown[]) {
+  try {
+    console.log(new Date().toISOString(), ...a);
+  } catch {}
+}
+
+function expand(p: string): string {
+  p = (p ?? "").trim();
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) return join(homedir(), p.slice(2));
+  return p;
+}
+
+function arg(name: string, fallback = ""): string {
+  const i = process.argv.indexOf("--" + name);
+  if (i >= 0 && i + 1 < process.argv.length) return process.argv[i + 1];
+  const eq = process.argv.find((x) => x.startsWith("--" + name + "="));
+  if (eq) return eq.slice(name.length + 3);
+  return fallback;
+}
+
+// ---- stop mode: stop a running server and its browser ----
+if (process.argv.includes("--stop")) {
+  try {
+    const pid = parseInt(readFileSync(PIDFILE, "utf8").trim(), 10);
+    if (pid > 0) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+  } catch {}
+  try {
+    spawnSync(["pkill", "-f", PROFILE]);
+  } catch {}
+  await Bun.sleep(350);
+  try {
+    rmSync(STATE, { force: true });
+    rmSync(STATE + ".tmp", { force: true });
+    rmSync(PIDFILE, { force: true });
+    for (const f of readdirSync(CACHE)) {
+      if (/^frame-\d+\.jpg(\.tmp)?$/.test(f)) {
+        try {
+          unlinkSync(join(CACHE, f));
+        } catch {}
+      }
+    }
+  } catch {}
+  process.exit(0);
+}
+
+// ---- directory listing mode, used by the owl app to browse folders ----
+if (process.argv.includes("--list")) {
+  const i = process.argv.indexOf("--list");
+  const raw = process.argv[i + 1] || "~";
+  const dir = resolve(expand(raw));
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    console.log(JSON.stringify({ dir, ok: false, error: "not a directory", entries: [] }));
+    process.exit(0);
+  }
+  let entries: any[] = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => !e.name.startsWith(".") && e.name !== "node_modules")
+      .filter((e) => e.isDirectory() || e.isFile())
+      .map((e) => {
+        const isDir = e.isDirectory();
+        const web = isDir && existsSync(join(dir, e.name, "index.html"));
+        const isHtml = !isDir && /\.html?$/i.test(e.name);
+        return { name: e.name, dir: isDir, web, html: isHtml };
+      })
+      .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1))
+      .slice(0, 300);
+  } catch (e) {
+    console.log(JSON.stringify({ dir, ok: false, error: String(e), entries: [] }));
+    process.exit(0);
+  }
+  const parent = dir === "/" ? "" : dirname(dir);
+  console.log(JSON.stringify({ dir, ok: true, parent, hasIndex: existsSync(join(dir, "index.html")), entries }));
+  process.exit(0);
+}
+
+mkdirSync(CACHE, { recursive: true });
+rmSync(PROFILE, { recursive: true, force: true });
+
+const root = resolve(expand(arg("dir", homedir())));
+const wantPort = parseInt(arg("port", "3000"), 10) || 3000;
+const wantW = Math.max(200, Math.min(2000, parseInt(arg("width", "400"), 10) || 400));
+const wantH = Math.max(200, Math.min(3000, parseInt(arg("height", "800"), 10) || 800));
+
+let stop = false;
+let server: ReturnType<typeof Bun.serve> | null = null;
+let cdp: CDP | null = null;
+let chrome: Subprocess | null = null;
+let watcher: ReturnType<typeof watch> | null = null;
+let currentPort = wantPort;
+let viewW = wantW;
+let viewH = wantH;
+let seq = 0;
+let frameTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingFrame: string | null = null;
+let lastFrameWrite = 0;
+let stateTimer: ReturnType<typeof setTimeout> | null = null;
+let lastStateWrite = 0;
+let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+let shuttingDown = false;
+
+type LogItem = { level: string; text: string; t: number };
+
+const state: any = {
+  running: true,
+  app: "owl-live-preview",
+  pid: process.pid,
+  t: Math.floor(Date.now() / 1000),
+  dir: root,
+  port: wantPort,
+  url: "",
+  w: viewW,
+  h: viewH,
+  frame: null,
+  seq: 0,
+  frameW: viewW,
+  frameH: viewH,
+  path: "/",
+  title: basename(root),
+  loading: true,
+  focused: false,
+  error: "",
+  previewError: "",
+  logs: [] as LogItem[],
+  files: 0,
+  clients: 0,
+};
+
+function writeState(force = false) {
+  if (shuttingDown) return;
+  const now = Date.now();
+  if (!force && now - lastStateWrite < 100) {
+    if (!stateTimer) {
+      stateTimer = setTimeout(() => {
+        stateTimer = null;
+        writeState(true);
+      }, 100 - (now - lastStateWrite));
+    }
+    return;
+  }
+  lastStateWrite = now;
+  state.t = Math.floor(now / 1000);
+  try {
+    const tmp = STATE + ".tmp";
+    writeFileSync(tmp, JSON.stringify(state));
+    renameSync(tmp, STATE);
+  } catch (e) {
+    log("state write failed", e);
+  }
+}
+
+function addLog(level: string, text: string) {
+  text = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return;
+  if (text.length > 500) text = text.slice(0, 500) + "…";
+  const last = state.logs[state.logs.length - 1];
+  if (last && last.level === level && last.text === text) return;
+  state.logs.push({ level, text, t: Math.floor(Date.now() / 1000) });
+  if (state.logs.length > 80) state.logs.splice(0, state.logs.length - 80);
+  writeState();
+}
+
+function writeFrame(base64: string) {
+  const n = ++seq;
+  const tmp = join(CACHE, `frame-${n}.jpg.tmp`);
+  const file = join(CACHE, `frame-${n}.jpg`);
+  try {
+    writeFileSync(tmp, Buffer.from(base64, "base64"));
+    renameSync(tmp, file);
+    state.frame = file;
+    state.seq = n;
+    state.frameW = viewW;
+    state.frameH = viewH;
+    // keep only the newest few frames
+    try {
+      for (const f of readdirSync(CACHE)) {
+        if (!/^frame-\d+\.jpg(\.tmp)?$/.test(f)) continue;
+        const m = f.match(/^frame-(\d+)\.jpg/);
+        if (!m) continue;
+        const num = parseInt(m[1], 10);
+        if (num < n - 4) {
+          try {
+            unlinkSync(join(CACHE, f));
+          } catch {}
+        }
+      }
+    } catch {}
+    writeState();
+  } catch (e) {
+    log("frame write failed", e);
+  }
+}
+
+// ---------------------------------------------------------------- static files
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".jsx": "text/javascript; charset=utf-8",
+  ".ts": "text/javascript; charset=utf-8",
+  ".tsx": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".wasm": "application/wasm",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".pdf": "application/pdf",
+};
+
+const LIVE_SCRIPT = `<script>(()=>{let ws,t;const go=()=>{try{ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/__owl_live/ws");ws.onmessage=e=>{if(e.data==="reload")location.reload()};ws.onclose=()=>{t=setTimeout(go,400)}}catch(e){t=setTimeout(go,1000)}};go()})();</script>`;
+
+function injectLive(html: string): string {
+  if (/<\/body\s*>/i.test(html)) return html.replace(/<\/body\s*>/i, LIVE_SCRIPT + "</body>");
+  if (/<\/html\s*>/i.test(html)) return html.replace(/<\/html\s*>/i, LIVE_SCRIPT + "</html>");
+  return html + LIVE_SCRIPT;
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+function listingHtml(urlPath: string, dir: string): string {
+  let items = "";
+  try {
+    const list = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => !e.name.startsWith("."))
+      .sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
+    if (urlPath !== "/") items += `<li><a href="../">../</a></li>`;
+    for (const e of list) {
+      const name = e.name + (e.isDirectory() ? "/" : "");
+      items += `<li><a href="${encodeURIComponent(e.name)}${e.isDirectory() ? "/" : ""}">${esc(name)}</a></li>`;
+    }
+  } catch {}
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Index of ${esc(urlPath)}</title><style>body{font:16px system-ui,sans-serif;background:#101418;color:#e6edf3;padding:20px}h1{font-size:18px;color:#8b949e;font-weight:500}ul{list-style:none;padding:0}li{padding:9px 0;border-bottom:1px solid #21262d}a{color:#58a6ff;text-decoration:none}</style></head><body><h1>Index of ${esc(urlPath)}</h1><ul>${items}</ul>${LIVE_SCRIPT}</body></html>`;
+}
+
+function safeResolve(urlPath: string): string | null {
+  let p = urlPath;
+  try {
+    p = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  if (p.includes("\0")) return null;
+  const out = resolve(root, "." + (p.startsWith("/") ? p : "/" + p));
+  if (out !== root && !out.startsWith(root + sep)) return null;
+  return out;
+}
+
+function serveStatic(req: Request, url: URL): Response {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+  const target = safeResolve(url.pathname);
+  if (!target) return new Response("Forbidden", { status: 403 });
+  let filePath = target;
+  let isDir = false;
+  try {
+    isDir = statSync(filePath).isDirectory();
+  } catch {}
+  let listing = false;
+  if (isDir) {
+    const idx = join(filePath, "index.html");
+    if (existsSync(idx) && statSync(idx).isFile()) filePath = idx;
+    else listing = true;
+  }
+  if (listing) {
+    const dirUrl = url.pathname.endsWith("/") ? url.pathname : url.pathname + "/";
+    return new Response(req.method === "HEAD" ? null : listingHtml(dirUrl, filePath), {
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    if (url.pathname === "/favicon.ico") {
+      return new Response(null, { status: 204 });
+    }
+    // SPA fallback for extension-less HTML navigations
+    const accept = req.headers.get("accept") || "";
+    const ext = extname(url.pathname);
+    if (!ext && accept.includes("text/html")) {
+      const idx = join(root, "index.html");
+      if (existsSync(idx) && statSync(idx).isFile()) {
+        filePath = idx;
+      } else {
+        return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
+      }
+    } else {
+      return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
+    }
+  }
+  const ext = extname(filePath).toLowerCase();
+  const type = MIME[ext] || "application/octet-stream";
+  try {
+    if (type.startsWith("text/html")) {
+      const html = injectLive(readFileSync(filePath, "utf8"));
+      return new Response(req.method === "HEAD" ? null : html, {
+        headers: { "Content-Type": type, "Cache-Control": "no-store" },
+      });
+    }
+    const body = req.method === "HEAD" ? null : Bun.file(filePath);
+    return new Response(body, {
+      headers: { "Content-Type": type, "Cache-Control": "no-store" },
+    });
+  } catch (e) {
+    return new Response("Error: " + String(e), { status: 500 });
+  }
+}
+
+// ---------------------------------------------------------------- live reload websocket
+const wsClients = new Set<any>();
+
+function broadcastReload() {
+  state.clients = wsClients.size;
+  for (const ws of wsClients) {
+    try {
+      ws.send("reload");
+    } catch {}
+  }
+}
+
+function startWatcher() {
+  try {
+    watcher = watch(root, { recursive: true }, (ev, file) => {
+      if (!file) return;
+      const f = String(file);
+      if (/(^|\/)(\.git|node_modules|\.cache|\.DS_Store|\.preview)(\/|$)/.test(f)) return;
+      if (f.endsWith(".tmp") || f.endsWith("~") || f.startsWith(".owl")) return;
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        broadcastReload();
+        writeState();
+      }, 120);
+    });
+  } catch (e) {
+    log("watch failed", e);
+  }
+}
+
+// ---------------------------------------------------------------- CDP (headless Chromium)
+class CDP {
+  ws!: WebSocket;
+  nextId = 1;
+  pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+  handlers = new Map<string, ((params: any) => void)[]>();
+  ready: Promise<void>;
+
+  constructor(url: string) {
+    this.ready = new Promise((resolveReady, rejectReady) => {
+      let settled = false;
+      this.ws = new WebSocket(url);
+      this.ws.addEventListener("open", () => {
+        settled = true;
+        resolveReady();
+      });
+      this.ws.addEventListener("error", (e: any) => {
+        if (!settled) {
+          settled = true;
+          rejectReady(new Error("CDP websocket error"));
+        }
+        log("cdp ws error", e?.message ?? e);
+      });
+      this.ws.addEventListener("close", () => {
+        for (const p of this.pending.values()) p.reject(new Error("CDP closed"));
+        this.pending.clear();
+      });
+      this.ws.addEventListener("message", (ev: any) => {
+        let msg: any;
+        try {
+          msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+        } catch {
+          return;
+        }
+        if (msg.id) {
+          const p = this.pending.get(msg.id);
+          if (!p) return;
+          this.pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else p.resolve(msg.result ?? {});
+        } else if (msg.method) {
+          const list = this.handlers.get(msg.method);
+          if (list) for (const h of list) {
+            try {
+              h(msg.params ?? {});
+            } catch (e) {
+              log("handler error", msg.method, e);
+            }
+          }
+        }
+      });
+    });
+  }
+
+  on(method: string, fn: (params: any) => void) {
+    const list = this.handlers.get(method) ?? [];
+    list.push(fn);
+    this.handlers.set(method, list);
+  }
+
+  send(method: string, params: any = {}): Promise<any> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e);
+      }
+      setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error("CDP timeout: " + method));
+        }
+      }, 15000);
+    });
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {}
+  }
+}
+
+function findChromium(): string | null {
+  const env = process.env.OWL_PREVIEW_CHROMIUM;
+  if (env && existsSync(env)) return env;
+  const pw = join(homedir(), ".cache", "ms-playwright");
+  try {
+    const dirs = readdirSync(pw).sort().reverse();
+    // prefer full chromium builds, then headless shell
+    for (const d of dirs) {
+      if (!d.startsWith("chromium-")) continue;
+      const base = join(pw, d);
+      for (const sub of readdirSync(base)) {
+        if (!sub.startsWith("chrome-linux")) continue;
+        for (const bin of ["chrome", "headless_shell"]) {
+          const p = join(base, sub, bin);
+          if (existsSync(p)) return p;
+        }
+      }
+    }
+    for (const d of dirs) {
+      if (!d.startsWith("chromium_headless_shell-")) continue;
+      const base = join(pw, d);
+      for (const sub of readdirSync(base)) {
+        for (const bin of ["chrome-headless-shell", "headless_shell"]) {
+          const p = join(base, sub, bin);
+          if (existsSync(p)) return p;
+        }
+      }
+    }
+  } catch {}
+  for (const name of ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
+    const p = Bun.which(name);
+    if (p) return p;
+  }
+  return null;
+}
+
+let framebufferBusy = false;
+
+function queueFrame(data: string) {
+  pendingFrame = data;
+  if (framebufferBusy || frameTimer) return;
+  const wait = Math.max(0, 140 - (Date.now() - lastFrameWrite));
+  frameTimer = setTimeout(() => {
+    frameTimer = null;
+    if (!pendingFrame || shuttingDown) return;
+    const frame = pendingFrame;
+    pendingFrame = null;
+    lastFrameWrite = Date.now();
+    writeFrame(frame);
+  }, wait);
+}
+
+async function evaluate(expression: string): Promise<any> {
+  if (!cdp) return null;
+  try {
+    const r = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: false });
+    return r?.result?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function updateLocation() {
+  // path from state.url if known
+  try {
+    const u = new URL(state.url || "http://localhost/");
+    state.path = (u.pathname || "/") + (u.search || "");
+  } catch {
+    state.path = "/";
+  }
+}
+
+async function refreshPageInfo() {
+  const info = await evaluate(
+    `(()=>{const a=document.activeElement;const f=!!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'||a.isContentEditable));return {title:document.title||'',focus:f}})()`,
+  );
+  if (info && typeof info === "object") {
+    if (typeof info.title === "string") state.title = info.title;
+    if (typeof info.focus === "boolean") state.focused = info.focus;
+  }
+  updateLocation();
+  writeState();
+}
+
+async function startBrowser(): Promise<void> {
+  const exe = findChromium();
+  if (!exe) {
+    state.previewError = "no Chromium found for the in-app preview (open the server in a browser instead)";
+    writeState(true);
+    return;
+  }
+  try {
+    mkdirSync(PROFILE, { recursive: true });
+    const args = [
+      "--no-sandbox",
+      "--headless=new",
+      "--use-gl=swiftshader",
+      "--enable-unsafe-swiftshader",
+      "--disable-vulkan",
+      "--disable-features=Vulkan",
+      "--disable-dev-shm-usage",
+      "--hide-scrollbars",
+      "--mute-audio",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--disable-translate",
+      "--disable-component-update",
+      "--metrics-recording-only",
+      "--password-store=basic",
+      "--use-mock-keychain",
+      `--window-size=${viewW},${viewH}`,
+      `--user-data-dir=${PROFILE}`,
+      "--remote-debugging-port=0",
+      "about:blank",
+    ];
+    chrome = spawn([exe, ...args], { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: { ...process.env, DISPLAY: "" } });
+    chrome.unref?.();
+
+    // wait for DevToolsActivePort
+    const portFile = join(PROFILE, "DevToolsActivePort");
+    let debugPort = 0;
+    for (let i = 0; i < 160; i++) {
+      if (stop || shuttingDown) return;
+      if (existsSync(portFile)) {
+        try {
+          const txt = readFileSync(portFile, "utf8").split("\n");
+          debugPort = parseInt(txt[0], 10);
+          if (debugPort > 0) break;
+        } catch {}
+      }
+      await Bun.sleep(100);
+    }
+    if (!debugPort) {
+      estadoError("Chromium didn't start for the in-app preview");
+      return;
+    }
+    let target: any = null;
+    for (let i = 0; i < 80; i++) {
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+        target = (list as any[]).find((t) => t.type === "page") ?? (list as any[])[0];
+        if (target?.webSocketDebuggerUrl) break;
+      } catch {}
+      await Bun.sleep(100);
+    }
+    if (!target?.webSocketDebuggerUrl) {
+      estadoError("Chromium preview page wasn't found");
+      return;
+    }
+    cdp = new CDP(target.webSocketDebuggerUrl);
+    await cdp.ready;
+
+    cdp.on("Page.screencastFrame", (p) => {
+      if (p?.sessionId != null) {
+        cdp?.send("Page.screencastFrameAck", { sessionId: p.sessionId }).catch(() => {});
+      }
+      if (p?.data) queueFrame(p.data);
+    });
+    cdp.on("Page.frameStartedLoading", (p) => {
+      state.loading = true;
+      writeState();
+    });
+    cdp.on("Page.frameStoppedLoading", () => {
+      state.loading = false;
+      refreshPageInfo();
+    });
+    cdp.on("Page.loadEventFired", () => {
+      state.loading = false;
+      refreshPageInfo();
+    });
+    cdp.on("Page.frameNavigated", (p) => {
+      if (p?.frame && !p.frame.parentId) {
+        state.url = p.frame.url || state.url;
+        if (p.frame.name) state.title = p.frame.name;
+        updateLocation();
+        writeState();
+      }
+    });
+    cdp.on("Runtime.consoleAPICalled", (p) => {
+      const level = p?.type === "error" ? "error" : p?.type === "warning" ? "warn" : "log";
+      const text = (p?.args ?? [])
+        .map((a: any) => {
+          if (a.value !== undefined) return typeof a.value === "string" ? a.value : JSON.stringify(a.value);
+          if (a.description) return a.description;
+          if (a.type) return a.type;
+          return "";
+        })
+        .join(" ");
+      addLog(level, text);
+    });
+    cdp.on("Runtime.exceptionThrown", (p) => {
+      const d = p?.exceptionDetails;
+      const text = d?.exception?.description || d?.text || "exception";
+      addLog("error", text);
+    });
+    cdp.on("Log.entryAdded", (p) => {
+      const e = p?.entry;
+      if (!e) return;
+      if (e.level === "verbose") return;
+      let text = e.text || "";
+      if (e.url) text += ` (${e.url})`;
+      addLog(e.level === "warning" ? "warn" : e.level === "error" ? "error" : "log", text);
+    });
+    cdp.on("Page.javascriptDialogOpening", () => {
+      cdp?.send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+    });
+
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Log.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: viewW,
+      height: viewH,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    await cdp.send("Page.startScreencast", {
+      format: "jpeg",
+      quality: 72,
+      maxWidth: viewW,
+      maxHeight: viewH,
+      everyNthFrame: 1,
+    });
+    await cdp.send("Page.navigate", { url: state.url });
+  } catch (e) {
+    estadoError("preview failed: " + String(e));
+  }
+}
+
+function estadoError(msg: string) {
+  state.previewError = msg;
+  writeState(true);
+  log("preview error:", msg);
+}
+
+async function cdpReady(timeoutMs = 5000): Promise<CDP | null> {
+  if (!cdp) return null;
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      await cdp.send("Runtime.evaluate", { expression: "1", returnByValue: true });
+      return cdp;
+    } catch {
+      await Bun.sleep(80);
+    }
+  }
+  return cdp;
+}
+
+async function touchTap(x: number, y: number) {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    // A synthesized tap dispatches touch + mouse + click like a real finger, so links and buttons work.
+    await c.send("Input.synthesizeTapGesture", {
+      x,
+      y,
+      duration: 45,
+      tapCount: 1,
+      gestureSourceType: "touch",
+    });
+    await Bun.sleep(60);
+    refreshPageInfo();
+  } catch (e) {
+    log("tap gesture failed, trying mouse", e);
+    try {
+      await c.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+      await Bun.sleep(25);
+      await c.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      await Bun.sleep(60);
+      refreshPageInfo();
+    } catch (e2) {
+      log("tap failed", e2);
+    }
+  }
+}
+
+async function touchSwipe(x1: number, y1: number, x2: number, y2: number, ms = 220) {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    const steps = Math.max(4, Math.min(24, Math.round(ms / 16)));
+    await c.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: x1, y: y1, radiusX: 1, radiusY: 1, force: 1, id: 1 }],
+    });
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const x = x1 + (x2 - x1) * t;
+      const y = y1 + (y2 - y1) * t;
+      await c.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x, y, radiusX: 1, radiusY: 1, force: 1, id: 1 }],
+      });
+      await Bun.sleep(Math.max(8, Math.round(ms / steps)));
+    }
+    await c.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await Bun.sleep(80);
+    refreshPageInfo();
+  } catch (e) {
+    log("swipe failed", e);
+  }
+}
+
+async function smoothScroll(x: number, y: number, dx: number, dy: number) {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    const expr = `(() => {
+      const x = ${Number(x) || 0}, y = ${Number(y) || 0}, sdx = ${Number(dx) || 0}, sdy = ${Number(dy) || 0};
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const doc = document.scrollingElement || document.documentElement;
+      let el = document.elementFromPoint(x, y);
+      let picked = null;
+      while (el && el !== document.body && el !== document.documentElement) {
+        const cs = getComputedStyle(el);
+        const oy = cs.overflowY, ox = cs.overflowX;
+        const canY = (oy === "auto" || oy === "scroll" || oy === "overlay") && el.scrollHeight > el.clientHeight + 1;
+        const canX = (ox === "auto" || ox === "scroll" || ox === "overlay") && el.scrollWidth > el.clientWidth + 1;
+        if ((Math.abs(sdy) >= Math.abs(sdx) && canY) || (Math.abs(sdx) > Math.abs(sdy) && canX)) {
+          picked = { node: el, vertical: canY, horizontal: canX };
+          break;
+        }
+        el = el.parentElement;
+      }
+      if (!picked) picked = { node: doc, vertical: true, horizontal: true };
+      const target = picked.node;
+      const maxY = Math.max(0, target.scrollHeight - target.clientHeight);
+      const maxX = Math.max(0, target.scrollWidth - target.clientWidth);
+      const fromY = target.scrollTop;
+      const fromX = target.scrollLeft;
+      const toY = clamp(fromY + (picked.vertical ? sdy : 0), 0, maxY);
+      const toX = clamp(fromX + (picked.horizontal ? sdx : 0), 0, maxX);
+      if (Math.abs(toY - fromY) < 1 && Math.abs(toX - fromX) < 1) return false;
+      const token = (window.__owlScrollToken = (window.__owlScrollToken || 0) + 1);
+      const duration = clamp(Math.hypot(toX - fromX, toY - fromY) * 1.1, 200, 520);
+      const t0 = performance.now();
+      const step = (t) => {
+        if (window.__owlScrollToken !== token) return;
+        const p = Math.min(1, (t - t0) / duration);
+        const e = 1 - Math.pow(1 - p, 3);
+        target.scrollTo({ left: fromX + (toX - fromX) * e, top: fromY + (toY - fromY) * e, behavior: "instant" });
+        if (p < 1) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+      return true;
+    })()`;
+    await c.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+    await Bun.sleep(90);
+    refreshPageInfo();
+  } catch (e) {
+    log("scroll failed", e);
+  }
+}
+
+async function wheel(dy: number, dx = 0) {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    await c.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: viewW / 2,
+      y: viewH / 2,
+      deltaX: dx,
+      deltaY: dy,
+    });
+  } catch (e) {
+    log("wheel failed", e);
+  }
+}
+
+const KEYS: Record<string, { key: string; code: string; vk: number; text?: string }> = {
+  enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+  tab: { key: "Tab", code: "Tab", vk: 9 },
+  escape: { key: "Escape", code: "Escape", vk: 27 },
+  esc: { key: "Escape", code: "Escape", vk: 27 },
+  delete: { key: "Delete", code: "Delete", vk: 46 },
+  arrowup: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  up: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  arrowdown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  down: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  left: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  arrowright: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  right: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  space: { key: " ", code: "Space", vk: 32, text: " " },
+};
+
+async function pressKey(name: string) {
+  const c = await cdpReady();
+  if (!c) return;
+  const k = KEYS[name.toLowerCase()];
+  if (!k) return;
+  try {
+    const down: any = {
+      type: "keyDown",
+      key: k.key,
+      code: k.code,
+      windowsVirtualKeyCode: k.vk,
+      nativeVirtualKeyCode: k.vk,
+    };
+    if (k.text) down.text = k.text;
+    await c.send("Input.dispatchKeyEvent", down);
+    await c.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: k.key,
+      code: k.code,
+      windowsVirtualKeyCode: k.vk,
+      nativeVirtualKeyCode: k.vk,
+    });
+    await Bun.sleep(30);
+    refreshPageInfo();
+  } catch (e) {
+    log("key failed", e);
+  }
+}
+
+async function insertText(text: string) {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    await c.send("Input.insertText", { text });
+    await Bun.sleep(40);
+    refreshPageInfo();
+  } catch (e) {
+    log("type failed", e);
+  }
+}
+
+async function goBack() {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    await c.send("Runtime.evaluate", { expression: "history.back()" });
+  } catch {}
+}
+
+async function goForward() {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    await c.send("Runtime.evaluate", { expression: "history.forward()" });
+  } catch {}
+}
+
+async function reload() {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    await c.send("Page.reload", { ignoreCache: true });
+  } catch {}
+}
+
+async function navigate(url: string) {
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    state.loading = true;
+    await c.send("Page.navigate", { url });
+  } catch {}
+}
+
+async function setViewport(w: number, h: number) {
+  viewW = Math.max(200, Math.min(2000, Math.round(w) || viewW));
+  viewH = Math.max(200, Math.min(3000, Math.round(h) || viewH));
+  state.w = viewW;
+  state.h = viewH;
+  writeState(true);
+  const c = await cdpReady();
+  if (!c) return;
+  try {
+    await c.send("Emulation.setDeviceMetricsOverride", {
+      width: viewW,
+      height: viewH,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await c.send("Page.stopScreencast").catch(() => {});
+    await c.send("Page.startScreencast", {
+      format: "jpeg",
+      quality: 72,
+      maxWidth: viewW,
+      maxHeight: viewH,
+      everyNthFrame: 1,
+    });
+  } catch (e) {
+    log("viewport failed", e);
+  }
+}
+
+// ---------------------------------------------------------------- control + server startup
+function localControl(req: Request): boolean {
+  const host = (req.headers.get("host") || "").split(":")[0];
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+}
+
+async function handleControl(req: Request, url: URL): Promise<Response> {
+  if (!localControl(req)) return new Response("Forbidden", { status: 403 });
+  const p = url.pathname.slice("/__owl/".length);
+  const q = url.searchParams;
+  const num = (k: string, d = 0) => {
+    const v = parseFloat(q.get(k) || "");
+    return Number.isFinite(v) ? v : d;
+  };
+  const json = (o: any = { ok: true }) => new Response(JSON.stringify(o), { headers: { "Content-Type": "application/json" } });
+  try {
+    switch (p) {
+      case "tap":
+        await touchTap(num("x"), num("y"));
+        return json();
+      case "swipe":
+        await touchSwipe(num("x1"), num("y1"), num("x2"), num("y2"), num("ms", 220));
+        return json();
+      case "scroll":
+        await smoothScroll(num("x"), num("y"), num("dx"), num("dy"));
+        return json();
+      case "wheel":
+        await wheel(num("dy"), num("dx"));
+        return json();
+      case "type":
+        await insertText(q.get("text") || "");
+        return json();
+      case "key":
+        await pressKey(q.get("key") || "enter");
+        return json();
+      case "back":
+        await goBack();
+        return json();
+      case "forward":
+        await goForward();
+        return json();
+      case "reload":
+        await reload();
+        return json();
+      case "home":
+        await navigate(state.url);
+        return json();
+      case "navigate": {
+        const to = q.get("to") || "/";
+        let dest: string;
+        if (/^https?:\/\//i.test(to)) dest = to;
+        else dest = `http://127.0.0.1:${currentPort}${to.startsWith("/") ? to : "/" + to}`;
+        await navigate(dest);
+        return json();
+      }
+      case "viewport":
+        await setViewport(num("w"), num("h"));
+        return json({ ok: true, w: viewW, h: viewH });
+      case "state":
+        return json(state);
+      case "stop":
+        setTimeout(() => shutdown(), 10);
+        return json();
+      default:
+        return new Response("Not Found", { status: 404 });
+    }
+  } catch (e) {
+    return json({ ok: false, error: String(e) });
+  }
+}
+
+async function startServer(): Promise<number> {
+  // find a free port starting from wantPort
+  let port = wantPort;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      const s = Bun.serve({
+        port,
+        hostname: "127.0.0.1",
+        idleTimeout: 60,
+        fetch(req, srv) {
+          const url = new URL(req.url);
+          if (url.pathname === "/__owl_live/ws") {
+            if (srv.upgrade(req)) return;
+            return new Response("upgrade failed", { status: 400 });
+          }
+          if (url.pathname.startsWith("/__owl/")) return handleControl(req, url);
+          return serveStatic(req, url);
+        },
+        websocket: {
+          open(ws) {
+            wsClients.add(ws);
+            state.clients = wsClients.size;
+          },
+          close(ws) {
+            wsClients.delete(ws);
+            state.clients = wsClients.size;
+          },
+          message() {},
+        },
+      });
+      currentPort = s.port;
+      return s.port;
+    } catch (e: any) {
+      if (String(e).toLowerCase().includes("address") || String(e).includes("EADDRINUSE")) {
+        port++;
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw new Error("no free port");
+}
+
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stop = true;
+  log("shutting down");
+  try {
+    if (reloadTimer) clearTimeout(reloadTimer);
+    if (frameTimer) clearTimeout(frameTimer);
+    if (stateTimer) clearTimeout(stateTimer);
+    watcher?.close();
+  } catch {}
+  try {
+    cdp?.close();
+  } catch {}
+  try {
+    chrome?.kill();
+  } catch {}
+  try {
+    spawnSync(["pkill", "-f", PROFILE]);
+  } catch {}
+  try {
+    server?.stop(true);
+  } catch {}
+  try {
+    if (existsSync(PIDFILE) && readFileSync(PIDFILE, "utf8").trim() === String(process.pid)) unlinkSync(PIDFILE);
+  } catch {}
+  // leave state file as not running so the app shows it stopped
+  try {
+    state.running = false;
+    state.frame = null;
+    state.t = Math.floor(Date.now() / 1000);
+    const tmp = STATE + ".tmp";
+    writeFileSync(tmp, JSON.stringify(state));
+    renameSync(tmp, STATE);
+  } catch {}
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());
+process.on("SIGHUP", () => void shutdown());
+
+async function main() {
+  writeFileSync(PIDFILE, String(process.pid));
+  try {
+    utimesSync(HB, new Date(), new Date());
+  } catch {}
+
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    state.running = false;
+    state.error = `not a directory: ${root}`;
+    writeState(true);
+    log("not a directory", root);
+    return;
+  }
+
+  try {
+    const port = await startServer();
+    state.port = port;
+    state.url = `http://127.0.0.1:${port}/`;
+    state.running = true;
+    state.error = "";
+    writeState(true);
+    log("serving", root, "on", port);
+  } catch (e) {
+    state.running = false;
+    state.error = "server failed: " + String(e);
+    writeState(true);
+    log("server failed", e);
+    return;
+  }
+
+  startWatcher();
+  void startBrowser();
+
+  // heartbeat from the owl app (every 5s while the app is open); stop if it goes away for 5 minutes
+  setInterval(() => {
+    if (stop) return;
+    try {
+      const m = statSync(HB).mtimeMs;
+      if (Date.now() - m > 5 * 60 * 1000) {
+        log("heartbeat lost, shutting down");
+        void shutdown();
+      }
+    } catch {}
+  }, 5000);
+
+  // keep state's t fresh so the app can tell the server is alive
+  setInterval(() => {
+    if (stop) return;
+    writeState(true);
+  }, 1500);
+}
+
+void main();
+"""
+  let SCRIPT = "~/.cache/owl-live-preview/server.ts"
+  let ENSURE = "mkdir -p ~/.cache/owl-live-preview && printf '%s' " + sh(SERVER_SRC) + " > ~/.cache/owl-live-preview/server.ts"
+
+  // Keeps the Bun server alive while this app is open (it stops itself a few minutes after the app closes).
+  source hb = cmd("mkdir -p ~/.cache/owl-live-preview && touch ~/.cache/owl-live-preview/hb") every 30s
+  source now = clock every 1s
+  on now first { run(ENSURE) }
+  source st = file("~/.cache/owl-live-preview/state.json") json
+  source hblog = file("~/.cache/owl-live-preview/server.log")
+
+  state dir = "~" persist
+  state portText = "3000" persist
+  state recents = [] persist
+  state browse = "~"
+  state view = "setup"
+
+  state starting = false
+  state startAt = 0
+  state startError = ""
+
+  // Input for the page's focused field
+  state typing = false
+
+  // Drag tracking for swiping the page
+  state dragFromX = 0
+  state dragFromY = 0
+  state dragX = 0
+  state dragY = 0
+  state dragDX = 0
+  state dragDY = 0
+
+  let vw = round(screenWidth ?? 400)
+  let vh = round(screenHeight ?? 800)
+  let alive = st != null && st.running == true && now - (st.t ?? 0) < 15
+  let hostPath = alive ? "localhost:${st.port}${st.path ?? "/"}" : ""
+  let logLines = st != null && st.logs != null ? st.logs : []
+  let logLast = last(lines(hblog ?? "")) ?? ""
+
+  // Directory listing for the folder browser (Bun lists folders and marks ones with an index.html)
+  source listing = cmd("for i in $(seq 1 50); do [ -s ~/.cache/owl-live-preview/server.ts ] && break; sleep 0.1; done; bun ~/.cache/owl-live-preview/server.ts --list ${sh(browse)}") every 20s json
+  let lister = listing != null && listing.ok == true ? listing : null
+
+  when alive {
+    view = "preview"
+    starting = false
+    startError = ""
+    typing = false
+  }
+
+  when st != null && st.running == false && st.error != "" && starting {
+    starting = false
+    startError = st.error
+  }
+
+  when starting && !alive && now > startAt + 12 {
+    starting = false
+    startError = logLast != "" ? "couldn't start — " + logLast : "couldn't start the live server"
+  }
+
+  // Keep the headless preview viewport in step with the app view (rotation, keyboard opening).
+  when alive && (abs((st.w ?? 0) - vw) > 1 || abs((st.h ?? 0) - vh) > 1) {
+    run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/viewport?w=${vw}&h=${vh}") + " >/dev/null 2>&1")
+  }
+
+  Column {
+    width: screenWidth ?? 400
+    height: screenHeight ?? 800
+    background: background
+
+    if alive && view == "logs" {
+      // ---------------- console logs ----------------
+      Column {
+        gap: 10
+        padding: [14, 12]
+        Row {
+          gap: 8
+          align: center
+          Box {
+            width: 92
+            height: 34
+            align: center
+            radius: 8 * corners
+            background: surface
+            border: 1
+            borderColor: border
+            onTap: view = "preview"
+            Text { text: "‹ preview"; style: small; color: foreground; fill: width; align: center }
+          }
+          Column {
+            gap: 0
+            weight: 1
+            Text { text: "console"; style: title; fontSize: 20; maxLines: 1 }
+            Text { text: hostPath; style: small; color: muted; maxLines: 1 }
+          }
+          Box {
+            size: 38
+            align: center
+            radius: 19
+            background: alpha(red, 0.18)
+            onTap: {
+              typing = false
+              view = "setup"
+              run("bun ~/.cache/owl-live-preview/server.ts --stop")
+            }
+            Text { text: "■"; color: red; fontSize: 15 }
+          }
+        }
+        Row {
+          gap: 8
+          align: center
+          padding: [10, 8]
+          radius: 8 * corners
+          background: surface
+          border: 1
+          borderColor: border
+          fill: width
+          Text { text: "folder"; style: label; color: muted; width: 54 }
+          Text { text: st.dir ?? ""; style: small; font: mono; weight: 1; maxLines: 1 }
+        }
+        Text { text: "${st.title ?? ""}"; style: small; color: accent; maxLines: 1 }
+        if st.previewError != null && st.previewError != "" {
+          Text { text: st.previewError; style: small; color: red }
+        }
+        if len(logLines) == 0 {
+          Text { text: "no console output yet"; style: body; color: muted }
+          Spacer { weight: 1 }
+        } else {
+          Column {
+            gap: 6
+            weight: 1
+            scroll: true
+            for l, i in reverse(logLines) key i {
+              Row {
+                gap: 8
+                align: top
+                Text {
+                  text: l.level == "error" ? "●" : l.level == "warn" ? "▲" : "·"
+                  style: small
+                  color: l.level == "error" ? red : l.level == "warn" ? yellow : muted
+                  width: 14
+                }
+                Text {
+                  text: l.text
+                  style: small
+                  font: mono
+                  weight: 1
+                  color: l.level == "error" ? red : l.level == "warn" ? yellow : foreground
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if alive {
+      // ---------------- live preview ----------------
+      Box {
+        width: screenWidth ?? 400
+        height: screenHeight ?? 800
+
+        if st.frame != null {
+          Image {
+            src: st.frame
+            width: screenWidth ?? 400
+            height: screenHeight ?? 800
+            fit: fill
+            onPress: {
+              dragFromX = x
+              dragFromY = y
+              dragX = x
+              dragY = y
+              dragDX = 0
+              dragDY = 0
+            }
+            onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/tap?x=${round(x)}&y=${round(y)}") + " >/dev/null 2>&1")
+            onDrag: {
+              dragX = x
+              dragY = y
+              dragDX = dragDX + dx
+              dragDY = dragDY + dy
+            }
+            onDragEnd: {
+              if abs(dragDX) > 10 || abs(dragDY) > 10 {
+                let sx = round(-dragDX)
+                let sy = round(-dragDY)
+                run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/scroll?x=${round(dragFromX)}&y=${round(dragFromY)}&dx=${sx}&dy=${sy}") + " >/dev/null 2>&1")
+              }
+            }
+          }
+        } else {
+          Column {
+            gap: 10
+            align: center
+            justify: center
+            width: screenWidth ?? 400
+            height: screenHeight ?? 800
+            padding: [24, 24]
+            if st.previewError != null && st.previewError != "" {
+              Text { text: "preview unavailable"; style: title; color: red; align: center }
+              Text { text: st.previewError; style: body; color: muted; align: center }
+              Box {
+                padding: [14, 10]
+                radius: 8 * corners
+                background: accent
+                onTap: {
+                  let u = "http://localhost:${st.port}/"
+                  run("xdg-open " + sh(u))
+                }
+                Text { text: "open in browser ↗"; color: background; bold: true }
+              }
+            } else {
+              Text { text: "starting preview…"; style: title; color: muted; fill: width; align: center }
+              Text { text: "localhost:${st.port}"; style: small; font: mono; color: muted; fill: width; align: center }
+            }
+          }
+        }
+
+        // top toolbar + bottom toolbar over the page
+        Column {
+          width: screenWidth ?? 400
+          height: screenHeight ?? 800
+          Box {
+            padding: [8, 8, 8, 0]
+            Row {
+              gap: 4
+              align: center
+              padding: [4, 4]
+              radius: 8 * corners
+              background: alpha(background, 0.88)
+              border: 1
+              borderColor: border
+              fill: width
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/back") + " >/dev/null 2>&1")
+                Text { text: "‹"; fontSize: 21; bold: true; color: foreground }
+              }
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/forward") + " >/dev/null 2>&1")
+                Text { text: "›"; fontSize: 21; bold: true; color: foreground }
+              }
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/reload") + " >/dev/null 2>&1")
+                Text { text: "⟳"; fontSize: 18; bold: true; color: foreground }
+              }
+              Text {
+                text: hostPath
+                style: small
+                font: mono
+                color: muted
+                weight: 1
+                maxLines: 1
+                align: center
+              }
+              if st.loading == true {
+                Text { text: "●"; style: small; color: accent }
+              } else {
+                Text { text: "●"; style: small; color: green }
+              }
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                background: alpha(red, 0.16)
+                onTap: {
+                  typing = false
+                  view = "setup"
+                  run("bun ~/.cache/owl-live-preview/server.ts --stop")
+                }
+                Text { text: "■"; fontSize: 14; color: red }
+              }
+            }
+          }
+
+          Spacer { weight: 1 }
+
+          if typing {
+            Box {
+              padding: [8, 8, 8, 6]
+              Row {
+                gap: 4
+                align: center
+                padding: [4, 4]
+                radius: 8 * corners
+                background: alpha(background, 0.96)
+                border: 1
+                borderColor: accent
+                fill: width
+                Input {
+                  weight: 1
+                  placeholder: st.focused == true ? "type into page…" : "tap a field first"
+                  underline: false
+                  clear: true
+                  focus: true
+                  onSubmit: {
+                    let u = "http://127.0.0.1:${st.port}/__owl/type?text=${enc(value)}"
+                    run("curl -s -m 2 " + sh(u) + " >/dev/null 2>&1")
+                  }
+                }
+                Box {
+                  size: 34
+                  align: center
+                  radius: 17
+                  onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/key?key=backspace") + " >/dev/null 2>&1")
+                  Text { text: "⌫"; fontSize: 16; color: foreground }
+                }
+                Box {
+                  size: 34
+                  align: center
+                  radius: 17
+                  onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/key?key=enter") + " >/dev/null 2>&1")
+                  Text { text: "↵"; fontSize: 18; color: accent; bold: true }
+                }
+                Box {
+                  size: 34
+                  align: center
+                  radius: 17
+                  onTap: typing = false
+                  Text { text: "✕"; fontSize: 15; color: muted }
+                }
+              }
+            }
+          }
+
+          Box {
+            padding: [8, 0, 8, 8]
+            Row {
+              gap: 4
+              align: center
+              padding: [4, 4]
+              radius: 8 * corners
+              background: alpha(background, 0.88)
+              border: 1
+              borderColor: border
+              fill: width
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                onTap: run("curl -s -m 2 " + sh("http://127.0.0.1:${st.port}/__owl/home") + " >/dev/null 2>&1")
+                Text { text: "⌂"; fontSize: 19; color: foreground }
+              }
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                background: typing ? alpha(accent, 0.22) : transparent
+                onTap: typing = !typing
+                Text { text: "⌨"; fontSize: 16; color: typing ? accent : foreground }
+              }
+              Box {
+                weight: 1
+                padding: [10, 7]
+                radius: 8 * corners
+                background: alpha(accent, 0.10)
+                onTap: view = "logs"
+                Text { text: "logs ${len(logLines)}"; style: small; color: logLines != null && len(logLines.filter(l => l.level == "error")) > 0 ? red : foreground }
+              }
+              Box {
+                size: 34
+                align: center
+                radius: 17
+                onTap: {
+                  let u = "http://localhost:${st.port}/"
+                  run("xdg-open " + sh(u))
+                }
+                Text { text: "↗"; fontSize: 18; color: foreground }
+              }
+            }
+          }
+        }
+      }
+    } else if view == "browse" {
+      // ---------------- folder browser ----------------
+      Column {
+        gap: 10
+        padding: [14, 12]
+        Row {
+          gap: 8
+          align: center
+          Box {
+            width: 76
+            height: 34
+            align: center
+            radius: 8 * corners
+            background: surface
+            border: 1
+            borderColor: border
+            onTap: view = "setup"
+            Text { text: "‹ back"; style: small; color: foreground; fill: width; align: center }
+          }
+          Text { text: "choose folder"; style: title; fontSize: 20; weight: 1; maxLines: 1 }
+        }
+        Column {
+          gap: 4
+          padding: [10, 8]
+          radius: 8 * corners
+          background: surface
+          border: 1
+          borderColor: border
+          fill: width
+          Text { text: lister != null ? lister.dir : "…"; style: small; font: mono; fill: width; maxLines: 1 }
+          if lister != null {
+            Text {
+              text: lister.hasIndex == true ? "index.html found here" : "no index.html here — pick a site folder below"
+              style: small
+              color: lister.hasIndex == true ? green : muted
+              fill: width
+              maxLines: 2
+            }
+          }
+        }
+        Row {
+          gap: 8
+          align: center
+          justify: spaceBetween
+          Text {
+            text: "↑ parent"
+            style: small
+            color: foreground
+            background: surface
+            border: 1
+            borderColor: border
+            radius: 8 * corners
+            padding: [12, 9]
+            onTap: {
+              if lister != null && lister.parent != null && lister.parent != "" {
+                browse = lister.parent
+              }
+            }
+          }
+          Text {
+            text: "use this folder ✓"
+            style: small
+            color: background
+            bold: true
+            background: accent
+            radius: 8 * corners
+            padding: [14, 9]
+            onTap: {
+              if lister != null && lister.ok == true {
+                dir = lister.dir
+                view = "setup"
+              }
+            }
+          }
+        }
+        if lister == null {
+          Text { text: listing == null ? "loading…" : (listing.error ?? "can't read this folder"); style: body; color: muted }
+          Spacer { weight: 1 }
+        } else {
+          Column {
+            gap: 2
+            weight: 1
+            scroll: true
+            let dirs = lister.entries.filter(e => e.dir == true)
+            if len(dirs) == 0 {
+              Text { text: "no subfolders here"; style: body; color: muted; padding: [8, 8] }
+            }
+            for e in dirs key e.name {
+              Row {
+                gap: 10
+                align: center
+                padding: [11, 8]
+                radius: 8 * corners
+                background: e.web == true ? alpha(accent, 0.12) : transparent
+                onTap: browse = (lister.dir == "/" ? "" : lister.dir) + "/" + e.name
+                Text { text: "▸"; style: body; color: e.web == true ? accent : muted }
+                Text { text: e.name; style: body; weight: 1; maxLines: 1; color: foreground }
+                if e.web == true {
+                  Text { text: "index.html"; style: label; color: accent }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // ---------------- setup ----------------
+      Column {
+        gap: 12
+        padding: [16, 12]
+        scroll: true
+        Row {
+          gap: 12
+          align: center
+          Column {
+            gap: 2
+            weight: 1
+            Text { text: "live server"; style: title; fontSize: 26; color: accent; maxLines: 1 }
+            Text { text: "live reload · rendered here"; style: small; color: muted; maxLines: 1 }
+          }
+          Box {
+            size: 42
+            align: center
+            radius: 8 * corners
+            background: alpha(accent, 0.14)
+            Text { text: "</>"; style: small; bold: true; color: accent }
+          }
+        }
+
+        Column {
+          gap: 6
+          padding: 12
+          radius: 8 * corners
+          background: surface
+          border: 1
+          borderColor: border
+          fill: width
+          Row {
+            align: center
+            Text { text: "target directory"; style: label; color: muted; weight: 1 }
+            Text { text: "browse ›"; style: small; color: accent; onTap: { browse = trim(dir) == "" ? "~" : trim(dir); view = "browse" } }
+          }
+          Input {
+            text: dir
+            placeholder: "~/projects/my-site"
+            onChange: dir = value
+            onSubmit: dir = trim(value)
+          }
+        }
+
+        Column {
+          gap: 6
+          padding: 12
+          radius: 8 * corners
+          background: surface
+          border: 1
+          borderColor: border
+          fill: width
+          Row {
+            gap: 10
+            align: center
+            Column {
+              gap: 0
+              weight: 1
+              Text { text: "port"; style: label; color: muted }
+              Text { text: "http://localhost:${portText}"; style: small; font: mono; color: muted; maxLines: 1 }
+            }
+            Input {
+              text: portText
+              placeholder: "3000"
+              width: 96
+              onChange: portText = value
+              onSubmit: portText = value
+            }
+          }
+        }
+
+        if startError != "" {
+          Column {
+            gap: 4
+            padding: [10, 8]
+            radius: 8 * corners
+            background: alpha(red, 0.14)
+            border: 1
+            borderColor: alpha(red, 0.4)
+            fill: width
+            Text { text: startError; style: small; color: red }
+            if hblog != null && hblog != "" {
+              Text { text: take(hblog, 300); style: small; font: mono; color: muted; maxLines: 5 }
+            }
+          }
+        }
+
+        if starting {
+          Column {
+            gap: 6
+            align: center
+            padding: [16, 12]
+            radius: 8 * corners
+            background: alpha(accent, 0.12)
+            border: 1
+            borderColor: alpha(accent, 0.35)
+            fill: width
+            Text { text: "starting Bun live server…"; style: body; color: accent }
+            Text { text: "booting the headless preview"; style: small; color: muted }
+          }
+        } else {
+          Box {
+            padding: [16, 13]
+            radius: 8 * corners
+            background: accent
+            fill: width
+            onTap: {
+              let d = trim(dir)
+              if d == "" {
+                startError = "enter a directory first"
+              } else {
+                let p = clamp(round(num(portText, 3000)), 1, 65535)
+                let w = round(screenWidth ?? 400)
+                let h = round(screenHeight ?? 800)
+                starting = true
+                startAt = now
+                startError = ""
+                typing = false
+                portText = "${p}"
+                recents = take([d] + recents.filter(r => r != d), 6)
+                run("bun ~/.cache/owl-live-preview/server.ts --stop >/dev/null 2>&1; mkdir -p ~/.cache/owl-live-preview; touch ~/.cache/owl-live-preview/hb; setsid bun ~/.cache/owl-live-preview/server.ts --dir " + sh(d) + " --port ${sh(p)} --width ${sh(w)} --height ${sh(h)} > ~/.cache/owl-live-preview/server.log 2>&1 &")
+              }
+            }
+            Row {
+              align: center
+              justify: center
+              gap: 8
+              Text { text: "▶"; style: body; color: background }
+              Text { text: "start live server"; style: body; color: background; bold: true }
+            }
+          }
+        }
+
+        if len(recents) > 0 {
+          Column {
+            gap: 6
+            Text { text: "recent"; style: label; color: muted }
+            Flow {
+              gap: 6
+              for r in recents key r {
+                Text {
+                  text: r
+                  style: small
+                  font: mono
+                  color: foreground
+                  maxLines: 1
+                  background: surface
+                  border: 1
+                  borderColor: border
+                  radius: 8 * corners
+                  padding: [10, 6]
+                  onTap: dir = r
+                }
+              }
+            }
+          }
+        }
+
+        Column {
+          gap: 6
+          padding: [10, 8]
+          radius: 8 * corners
+          background: alpha(foreground, 0.04)
+          fill: width
+          Text { text: "how it works"; style: label; color: muted }
+          Text { text: "Bun serves the folder with live reload. The rendered page is drawn on this screen — tap links, drag to scroll, and use ⌨ to type into fields. ↗ opens it in your browser."; style: small; color: muted }
+        }
+        Spacer { height: screenInset + 8 }
+      }
+    }
+  }
+}
+
